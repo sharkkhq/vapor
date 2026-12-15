@@ -35,9 +35,10 @@ export struct VaporEngine
 	fail_cap_id:      u32
 	fail_inv_code:    i32
 	fail_step:        u32
+	cure_gen:         u64
 end
 
-const assert(sizeof(VaporEngine) == 160)
+const assert(sizeof(VaporEngine) == 168)
 
 region text
 
@@ -67,9 +68,17 @@ export function engine_init(
 )
 	smem.zero(eng as *u8, sizeof(VaporEngine))
 	eng.caps = caps
-	eng.cap_cap = cap_cap
+	if (caps as u64) == 0 then
+		eng.cap_cap = 0
+	else
+		eng.cap_cap = cap_cap
+	end
 	eng.events = events
-	eng.event_cap = event_cap
+	if (events as u64) == 0 then
+		eng.event_cap = 0
+	else
+		eng.event_cap = event_cap
+	end
 	eng.step_dt_ns = 1000000 // 1 ms default step duration
 end
 
@@ -106,6 +115,7 @@ export function engine_register_net(eng: *VaporEngine, id: u32, net: *vnet.Vapor
 end
 
 export function engine_register_storage(eng: *VaporEngine, id: u32, st: *vsto.VaporStorage): i32
+	vsto.storage_set_cap_id(st, id)
 	local cap: vt.VaporCapability
 	smem.zero(&cap as *u8, sizeof(vt.VaporCapability))
 	cap.id = id
@@ -170,16 +180,17 @@ export function engine_pop_event(eng: *VaporEngine, out_ev: *vt.VaporEvent): boo
 	eng.event_count -= 1
 	if eng.event_count > 0 then
 		smem.copy(&eng.events[0] as *u8, &eng.events[eng.event_count] as *const u8, sizeof(vt.VaporEvent))
-		// Sift down
-		local idx: u32 = 0
+		// Sift down (widened usize arithmetic avoids u32 child-index overflow)
+		local idx: usize = 0
+		local cnt: usize = eng.event_count as usize
 		while true do
-			local left: u32 = (idx << 1) + 1
-			if left >= eng.event_count then
+			local left: usize = (idx * 2) + 1
+			if left >= cnt then
 				break
 			end
-			local best: u32 = left
-			local right: u32 = left + 1
-			if right < eng.event_count and event_less(&eng.events[right], &eng.events[left]) then
+			local best: usize = left
+			local right: usize = left + 1
+			if right < cnt and event_less(&eng.events[right], &eng.events[left]) then
 				best = right
 			end
 			if event_less(&eng.events[best], &eng.events[idx]) then
@@ -203,7 +214,9 @@ function cap_dispatch_reset(eng: *VaporEngine, cap: *vt.VaporCapability, seed: u
 		return vt.VAPOR_OK
 	elseif cap.kind == vt.CAP_KIND_STORAGE then
 		local st: *vsto.VaporStorage = cap.user_ctx as *vsto.VaporStorage
-		return vsto.storage_reset(st)
+		local rc: i32 = vsto.storage_reset(st)
+		vsto.storage_set_seed(st, seed)
+		return rc
 	elseif cap.kind == vt.CAP_KIND_CLOCK then
 		local clk: *vclk.VaporClock = cap.user_ctx as *vclk.VaporClock
 		return vclk.clock_reset(clk)
@@ -294,6 +307,7 @@ export function engine_reset_all(eng: *VaporEngine, seed: u64): i32
 	eng.fail_cap_id = 0
 	eng.fail_inv_code = 0
 	eng.fail_step = 0
+	eng.cure_gen = 0
 
 	local i: u32 = 0
 	while i < eng.cap_count do
@@ -308,6 +322,7 @@ end
 
 export function engine_apply_move(eng: *VaporEngine, mv: *const vt.VaporMove): i32
 	local is_exp: bool = (mv.flags & vt.MOVE_FLAG_EXPIRE) ~= 0
+	local is_internal: bool = (mv.flags & vt.MOVE_FLAG_INTERNAL) ~= 0
 
 	// Mix deterministic move descriptor into ASLR-independent trace_hash
 	eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, ((eng.cur_step as u64) << 32) | (mv.kind as u64))
@@ -315,10 +330,14 @@ export function engine_apply_move(eng: *VaporEngine, mv: *const vt.VaporMove): i
 	eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, ((mv.cap_id as u64) << 32) | (mv.target_node as u64))
 	eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, ((mv.intensity_pct as u64) << 32) | (mv.flags as u64))
 
-	if not is_exp then
-		eng.moves_applied += 1
+	if not is_exp and not is_internal then
+		eng.moves_applied = vt.sat_add_u64(eng.moves_applied, 1)
 		if vt.move_is_cause(mv.kind) then
-			eng.faults_injected += 1
+			eng.faults_injected = vt.sat_add_u64(eng.faults_injected, 1)
+		end
+		// Advance cure generation on healing/recovery moves to invalidate stale expiries & PerishSong kills
+		if mv.kind == vt.MOVE_REFRESH or mv.kind == vt.MOVE_HEAL_BELL or mv.kind == vt.MOVE_HAZE or mv.kind == vt.MOVE_RECOVER then
+			eng.cure_gen += 1
 		end
 	end
 
@@ -340,10 +359,10 @@ export function engine_apply_move(eng: *VaporEngine, mv: *const vt.VaporMove): i
 	end
 
 	// Special verification semantics for Mist (snapshot checkpoint) and Safeguard (immediate invariant check)
-	if not is_exp and mv.kind == vt.MOVE_MIST then
+	if not is_exp and not is_internal and mv.kind == vt.MOVE_MIST then
 		local snap: u64 = compute_combined_snap(eng)
 		eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, snap)
-	elseif not is_exp and mv.kind == vt.MOVE_SAFEGUARD then
+	elseif not is_exp and not is_internal and mv.kind == vt.MOVE_SAFEGUARD then
 		local j: u32 = 0
 		while j < eng.cap_count do
 			if mv.cap_id == vt.CAP_ID_ALL or eng.caps[j].id == mv.cap_id then
@@ -362,12 +381,13 @@ export function engine_apply_move(eng: *VaporEngine, mv: *const vt.VaporMove): i
 	end
 
 	// Schedule automatic expiry or PerishSong kill event when duration_steps > 0
-	if not is_exp and mv.duration_steps > 0 and vt.move_is_cause(mv.kind) then
+	if not is_exp and not is_internal and mv.duration_steps > 0 and vt.move_is_cause(mv.kind) then
 		local ev: vt.VaporEvent
 		smem.zero(&ev as *u8, sizeof(vt.VaporEvent))
 		ev.cap_id = mv.cap_id
 		ev.dst_node = mv.target_node
-		local delay_ns: u64 = (mv.duration_steps as u64) * eng.step_dt_ns
+		ev.a3 = eng.cure_gen
+		local delay_ns: u64 = vt.sat_mul_u64(mv.duration_steps as u64, eng.step_dt_ns)
 		if mv.kind == vt.MOVE_PERISH_SONG then
 			ev.kind = vt.EVENT_KIND_PERISH_KILL
 			ev.src_node = vt.MOVE_PERISH_SONG
@@ -376,11 +396,19 @@ export function engine_apply_move(eng: *VaporEngine, mv: *const vt.VaporMove): i
 			ev.kind = vt.EVENT_KIND_MOVE_EXPIRE
 			ev.src_node = mv.kind
 		end
-		engine_schedule_event(eng, delay_ns, &ev)
+		local src: i32 = engine_schedule_event(eng, delay_ns, &ev)
+		if src ~= vt.VAPOR_OK then
+			eng.fail_kind = vt.FAIL_MOVE_ERROR
+			eng.fail_cap_id = mv.cap_id
+			eng.fail_inv_code = src
+			eng.fail_step = eng.cur_step
+			eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, src as u64)
+			return src
+		end
 	end
 
-	// Coverage transition telemetry
-	if not is_exp and (eng.cov as u64) ~= 0 then
+	// Coverage transition telemetry (skip internal expiries & PERISH_KILL)
+	if not is_exp and not is_internal and (eng.cov as u64) ~= 0 then
 		local snap2: u64 = compute_combined_snap(eng)
 		vcov.coverage_record_transition(eng.cov, eng.last_move_kind, mv.kind, snap2)
 		eng.last_move_kind = mv.kind
@@ -398,11 +426,14 @@ function drain_due_events(eng: *VaporEngine): i32
 		if not engine_pop_event(eng, &ev) then
 			break
 		end
-		eng.events_processed += 1
+		eng.events_processed = vt.sat_add_u64(eng.events_processed, 1)
 		eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, ((ev.kind as u64) << 32) | (ev.cap_id as u64))
 		eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, ev.deliver_at_ns)
 
 		if ev.kind == vt.EVENT_KIND_MOVE_EXPIRE then
+			if ev.a3 ~= eng.cure_gen then
+				continue
+			end
 			local emv: vt.VaporMove
 			vt.move_init(&emv)
 			emv.kind = ev.src_node
@@ -414,6 +445,9 @@ function drain_due_events(eng: *VaporEngine): i32
 				return rc
 			end
 		elseif ev.kind == vt.EVENT_KIND_PERISH_KILL then
+			if ev.a3 ~= eng.cure_gen then
+				continue
+			end
 			local kmv: vt.VaporMove
 			vt.move_init(&kmv)
 			kmv.kind = vt.MOVE_PERISH_SONG
@@ -421,6 +455,7 @@ function drain_due_events(eng: *VaporEngine): i32
 			kmv.target_node = ev.dst_node
 			kmv.duration_steps = 0
 			kmv.move_seed = ev.a0
+			kmv.flags = vt.MOVE_FLAG_INTERNAL
 			local rc: i32 = engine_apply_move(eng, &kmv)
 			if rc ~= 0 then
 				return rc
@@ -481,13 +516,13 @@ function accumulate_cap_faults(eng: *const VaporEngine): u64
 	while i < eng.cap_count do
 		if eng.caps[i].kind == vt.CAP_KIND_NET then
 			local net: *const vnet.VaporNet = eng.caps[i].user_ctx as *const vnet.VaporNet
-			total += net.faults_injected
+			total = vt.sat_add_u64(total, net.faults_injected)
 		elseif eng.caps[i].kind == vt.CAP_KIND_STORAGE then
 			local st: *const vsto.VaporStorage = eng.caps[i].user_ctx as *const vsto.VaporStorage
-			total += st.faults_injected
+			total = vt.sat_add_u64(total, st.faults_injected)
 		elseif eng.caps[i].kind == vt.CAP_KIND_CLOCK then
 			local clk: *const vclk.VaporClock = eng.caps[i].user_ctx as *const vclk.VaporClock
-			total += clk.faults_injected
+			total = vt.sat_add_u64(total, clk.faults_injected)
 		end
 		i += 1
 	end
@@ -517,22 +552,29 @@ export function engine_run_steps(
 		eng.cur_step = step
 		steps_done = step + 1
 
-		// 1. Apply all moves scheduled for this step in strict (order_idx, idx) order
+		// Phase 0: Drain discrete events already due at start of step `step` (expiries/kills from prior steps)
+		// BEFORE applying new moves at `step`, so expiring moves never clobber fresh moves at the same step.
+		local erc0: i32 = drain_due_events(eng)
+		if erc0 ~= 0 then
+			failed = true
+			break
+		end
+
+		// Phase 1: Apply all moves scheduled for this step in strict (order_idx, idx) order
 		local mrc: i32 = apply_step_moves(eng, step, moves, move_count)
 		if mrc ~= 0 then
 			failed = true
 			break
 		end
 
-		// 2. Advance causal clock & drain due discrete events
-		eng.now_ns = vt.sat_add_u64(eng.now_ns, eng.step_dt_ns)
+		// Phase 2: Drain any zero-delay events scheduled during Phase 1 (deliver_at_ns <= eng.now_ns)
 		local erc: i32 = drain_due_events(eng)
 		if erc ~= 0 then
 			failed = true
 			break
 		end
 
-		// 3. Step all registered capabilities
+		// Phase 3: Step all registered capabilities (duration_steps=1 moves & Safeguard are active during step!)
 		local i: u32 = 0
 		while i < eng.cap_count do
 			local src: i32 = cap_dispatch_step(eng, &eng.caps[i], eng.now_ns)
@@ -551,7 +593,7 @@ export function engine_run_steps(
 			break
 		end
 
-		// 4. Check invariants across all capabilities
+		// Phase 4: Check invariants across all capabilities
 		local j: u32 = 0
 		while j < eng.cap_count do
 			local irc: i32 = cap_dispatch_check_inv(eng, &eng.caps[j])
@@ -570,13 +612,24 @@ export function engine_run_steps(
 			break
 		end
 
-		// 5. Record state coverage snapshot if coverage tracker attached
+		// Record state coverage snapshot if coverage tracker attached
 		if (eng.cov as u64) ~= 0 then
 			local snap: u64 = compute_combined_snap(eng)
 			vcov.coverage_record_state(eng.cov, snap)
 		end
 
+		// Advance causal clock & step counter at end of step
+		eng.now_ns = vt.sat_add_u64(eng.now_ns, eng.step_dt_ns)
 		step += 1
+		eng.cur_step = step
+	end
+
+	// Drain any remaining expiries / kills due at final eng.now_ns cleanly
+	if not failed then
+		local erc_end: i32 = drain_due_events(eng)
+		if erc_end ~= 0 then
+			failed = true
+		end
 	end
 
 	// Final snapshot fold into trace_hash for strong end-state determinism verification
@@ -593,8 +646,16 @@ export function engine_run_steps(
 		out_result.fail_inv_code = eng.fail_inv_code
 		out_result.fail_step = eng.fail_step
 		out_result.steps_run = steps_done
-		out_result.moves_applied = eng.moves_applied as u32
-		out_result.events_processed = eng.events_processed as u32
+		if eng.moves_applied > 0xFFFFFFFF then
+			out_result.moves_applied = 0xFFFFFFFF
+		else
+			out_result.moves_applied = eng.moves_applied as u32
+		end
+		if eng.events_processed > 0xFFFFFFFF then
+			out_result.events_processed = 0xFFFFFFFF
+		else
+			out_result.events_processed = eng.events_processed as u32
+		end
 		out_result.trace_hash = eng.trace_hash
 		out_result.final_now_ns = eng.now_ns
 		out_result.seed = eng.seed

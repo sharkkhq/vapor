@@ -11,7 +11,7 @@ contract cb_apply_move
 	callback
 	inputs    abi.arg0, abi.arg1, abi.arg2
 	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.farg0, abi.farg1, flags
+	clobbers  abi.volatile, flags
 	stack_net 0
 end
 
@@ -19,7 +19,7 @@ contract cb_step
 	callback
 	inputs    abi.arg0, abi.arg1, abi.arg2
 	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.farg0, abi.farg1, flags
+	clobbers  abi.volatile, flags
 	stack_net 0
 end
 
@@ -27,7 +27,7 @@ contract cb_check_inv
 	callback
 	inputs    abi.arg0, abi.arg1
 	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.farg0, abi.farg1, flags
+	clobbers  abi.volatile, flags
 	stack_net 0
 end
 
@@ -35,7 +35,7 @@ contract cb_snap_hash
 	callback
 	inputs    abi.arg0, abi.arg1
 	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.farg0, abi.farg1, flags
+	clobbers  abi.volatile, flags
 	stack_net 0
 end
 
@@ -43,7 +43,7 @@ contract cb_reset
 	callback
 	inputs    abi.arg0, abi.arg1
 	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.farg0, abi.farg1, flags
+	clobbers  abi.volatile, flags
 	stack_net 0
 end
 
@@ -51,7 +51,7 @@ contract cb_net_deliver
 	callback
 	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
 	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.farg0, abi.farg1, flags
+	clobbers  abi.volatile, flags
 	stack_net 0
 end
 
@@ -63,7 +63,7 @@ end
 contract call_apply_move
 	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
 	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.farg0, abi.farg1, flags
+	clobbers  abi.volatile, flags
 	stack_net 0
 end
 
@@ -71,7 +71,7 @@ end
 contract call_step
 	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
 	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.farg0, abi.farg1, flags
+	clobbers  abi.volatile, flags
 	stack_net 0
 end
 
@@ -79,7 +79,7 @@ end
 contract call_check_inv
 	inputs    abi.arg0, abi.arg1, abi.arg2
 	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.farg0, abi.farg1, flags
+	clobbers  abi.volatile, flags
 	stack_net 0
 end
 
@@ -87,7 +87,7 @@ end
 contract call_snap_hash
 	inputs    abi.arg0, abi.arg1, abi.arg2
 	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.farg0, abi.farg1, flags
+	clobbers  abi.volatile, flags
 	stack_net 0
 end
 
@@ -95,7 +95,7 @@ end
 contract call_reset
 	inputs    abi.arg0, abi.arg1, abi.arg2
 	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.farg0, abi.farg1, flags
+	clobbers  abi.volatile, flags
 	stack_net 0
 end
 
@@ -103,7 +103,7 @@ end
 contract call_net_deliver
 	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
 	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.farg0, abi.farg1, flags
+	clobbers  abi.volatile, flags
 	stack_net 0
 end
 

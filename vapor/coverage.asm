@@ -26,49 +26,65 @@ assert VaporCoverage.last_move_kind == 48
 assert VaporCoverage._pad == 52
 
 // hydro: function coverage_init(cov: *VaporCoverage, state_bits: *u64, state_words: u32, trans_bits: *u64, trans_words: u32)
+if_abi win64_x64
+    contract coverage_init
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+        outputs   none
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract coverage_init
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
+end
 end
 // hydro: function coverage_reset(cov: *VaporCoverage)
 contract coverage_reset
     inputs    abi.arg0
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function coverage_record_state(cov: *VaporCoverage, state_hash: u64): bool
 contract coverage_record_state
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function coverage_record_transition(cov: *VaporCoverage, prev_move_kind: u32, cur_move_kind: u32, state_hash: u64): bool
 contract coverage_record_transition
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 region text
 align 4
 coverage_init:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
+        if_abi win64_x64
+            mov @t0, [rsp + 40]
+        elseif_arch x86_64
+            mov @t0, r8
+        elseif_arch aarch64
+            mov @t0, x4
+        end
         frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(e0: u64), align 16
+            t0:32 := t0:32
+            r_s4 := t0
             r_s0 := a0
             r_s1 := a1
-            r_s2 := a2
-            r_s2:32 := r_s2:32
-            r_s3 := a3
-            r_s4 := a4
-            r_s4:32 := r_s4:32
+            r_s3 := a2
+            r_s3:32 := r_s3:32
+            r_s2 := a3
             t0 := r_s0
             a0 := t0
             a1 = 56
@@ -76,12 +92,24 @@ coverage_init:
             t0 := r0
             t0 := r_s1
             mem64[r_s0] = t0
-            t0 := r_s2
+            t0 := r_s1
+            if t0 == 0 then
+            t0 = 0
             mem32[r_s0 + 40] = t0
+            else
             t0 := r_s3
+            mem32[r_s0 + 40] = t0
+            end
+            t0 := r_s2
             mem64[r_s0 + 8] = t0
+            t0 := r_s2
+            if t0 == 0 then
+            t0 = 0
+            mem32[r_s0 + 44] = t0
+            else
             t0 := r_s4
             mem32[r_s0 + 44] = t0
+            end
             a0 := r_s0
             invoke coverage_reset
         .ret:
@@ -92,7 +120,7 @@ coverage_init:
 align 4
 coverage_reset:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0
@@ -146,7 +174,7 @@ coverage_reset:
 align 4
 coverage_record_state:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
@@ -268,7 +296,7 @@ coverage_record_state:
 align 4
 coverage_record_transition:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
@@ -399,7 +427,7 @@ end
 
 // @hydro-provenance v1
 // @hydro-tool ver=0.1.0 commit=dev blake3=5abb370a78a4aa33746612c852d2134ac341ed4f0044608e4f542262660ee4b0 target=portable
-// @hydro-input kind=hydro path=coverage.hydro ver=1.0.0 blake3=17624ad1207cdc8b5cdd8625526fb970412478faa86f5cb3f59ba7686707150c
+// @hydro-input kind=hydro path=coverage.hydro ver=1.0.0 blake3=624b153435a3ccdb96b87f84071eb9b13e89d654fed0ee3dd5d5457ce030cee2
 // @hydro-input kind=asm path=std/mem.asm ver=1.0.0 blake3=fd1f6813a4ebc53f61a3d3b344443c6f9a4699fafd712cd1757ffbb641b735e3
-// @hydro-input kind=asm path=vapor/types.asm ver=1.0.0 blake3=cf9dc2370f325f883808bd44d6712fc7357028b6e0190e9ac4497811b6301fef
+// @hydro-input kind=asm path=vapor/types.asm ver=1.0.0 blake3=ae7c26e13374246a89f98f4c0f1ae0af5dc79dbb27b824deb2264e206e6b577e
 // @hydro-provenance-end

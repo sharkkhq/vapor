@@ -14,6 +14,9 @@ import "std/os/io.asm" as osio
 import "std/os/fs.asm" as osfs
 import "std/os/proc.asm" as osproc
 
+_O_TEMP_EXCL = osabi.O_WRONLY | osabi.O_CREAT | osabi.O_EXCL | osabi.O_NOFOLLOW | osabi.O_CLOEXEC
+_MODE_0600   = 0x180
+
 // ============================================================================
 // Hydro FFI Declarations & Machine-Checked Contracts
 // ============================================================================
@@ -27,10 +30,10 @@ contract set_envp
 	stack_net 0
 end
 
-// hydro: function write_stdout(ptr: *const u8, len: usize)
+// hydro: function write_stdout(ptr: *const u8, len: usize): i64
 contract write_stdout
 	inputs    abi.arg0, abi.arg1
-	outputs   none
+	outputs   abi.ret0
 	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
 	stack_max 128
 	stack_net 0
@@ -63,8 +66,17 @@ contract write_file
 	stack_net 0
 end
 
-// hydro: function exec_oracle(cmd_cstr: *const u8, arg1_cstr: *const u8, arg2_cstr: *const u8): i32
-contract exec_oracle
+// hydro: function get_pid(): u64
+contract get_pid
+	inputs    none
+	outputs   abi.ret0
+	clobbers  abi.ret1, abi.syscall_clobbers, flags
+	stack_max 0
+	stack_net 0
+end
+
+// hydro: function write_temp_file_excl(path_cstr: *const u8, buf: *const u8, len: usize): i64
+contract write_temp_file_excl
 	inputs    abi.arg0, abi.arg1, abi.arg2
 	outputs   abi.ret0
 	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
@@ -72,13 +84,22 @@ contract exec_oracle
 	stack_net 0
 end
 
-// hydro: function exit_proc(code: i32)
-contract exit_proc
+// hydro: function unlink_file(path_cstr: *const u8): i64
+contract unlink_file
 	inputs    abi.arg0
-	outputs   none
-	clobbers  abi.volatile_gp, abi.syscall_clobbers, abi.lr, flags
-	stack_max 16
-	noreturn
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+	stack_max 64
+	stack_net 0
+end
+
+// hydro: function exec_oracle(cmd_cstr: *const u8, arg1_cstr: *const u8, arg2_cstr: *const u8): i32
+contract exec_oracle
+	inputs    abi.arg0, abi.arg1, abi.arg2
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
+	stack_max 256
+	stack_net 0
 end
 
 // ============================================================================
@@ -160,6 +181,81 @@ write_file:
 			if r0 == 0 then
 				r0 := s_len
 			end
+		end
+		ret
+	end
+
+// get_pid() -> ret0 = current process ID (u64)
+align 4
+get_pid:
+if_abi darwin_a64
+	mov x16, osabi.SYS_GETPID
+	svc 0x80
+	ret
+else
+	do
+		sys_trap osabi.SYS_GETPID
+		ret
+	end
+end
+
+// write_temp_file_excl(arg0=path_cstr, arg1=buf, arg2=len) -> ret0 = bytes written (>=0) or -errno (-17 on EEXIST)
+align 4
+write_temp_file_excl:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		let r0 @ abi.ret0
+		let s_path @ abi.s0, s_buf @ abi.s1, s_len @ abi.s2, s_fd @ abi.s3, s_wrc @ abi.s4
+		frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, align 16
+			s_path := a0
+			s_buf  := a1
+			s_len  := a2
+
+			movi @a0, osabi.AT_FDCWD
+			a1 := s_path
+			movi @a2, _O_TEMP_EXCL
+			movi @a3, _MODE_0600
+			invoke osfs.openat
+			if r0 <s 0 then
+				goto .done
+			end
+			s_fd := r0
+
+			if s_len == 0 then
+				s_wrc = 0
+			else
+				a0 := s_fd
+				a1 := s_buf
+				a2 := s_len
+				invoke osio.write_all
+				s_wrc := r0
+			end
+
+			a0 := s_fd
+			invoke osfs.close
+			if s_wrc <s 0 then
+				a0 := s_path
+				invoke osfs.unlink
+				r0 := s_wrc
+			elseif r0 <s 0 then
+				s_wrc := r0
+				a0 := s_path
+				invoke osfs.unlink
+				r0 := s_wrc
+			else
+				r0 := s_wrc
+			end
+		.done:
+		end
+		ret
+	end
+
+// unlink_file(arg0=path_cstr) -> ret0 = 0 or -errno
+align 4
+unlink_file:
+	do
+		frame save abi.lr, align 16
+			invoke osfs.unlink
 		end
 		ret
 	end
@@ -262,13 +358,6 @@ exec_oracle:
 		.done:
 		end
 		ret
-	end
-
-// exit_proc(arg0=code)
-align 4
-exit_proc:
-	do
-		invoke osproc.exit
 	end
 
 end

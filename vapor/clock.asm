@@ -39,66 +39,84 @@ assert VaporClock.cur_step == 36
 assert VaporClock.safeguard_until_step == 40
 assert VaporClock._pad == 44
 
+if_abi win64_x64
+    contract is_safeguarded
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract is_safeguarded
     inputs    abi.arg0
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
+end
 // hydro: function clock_init(clk: *VaporClock, nodes: *VaporClockNode, node_cap: u32)
 contract clock_init
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function clock_reset(clk: *VaporClock): i32
 contract clock_reset
     inputs    abi.arg0
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function clock_now_ns(clk: *const VaporClock, causal_now_ns: u64, node: u32): u64
 contract clock_now_ns
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function clock_apply_move(clk: *VaporClock, mv: *const vt.VaporMove, causal_now_ns: u64): i32
 contract clock_apply_move
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function clock_step(clk: *VaporClock, now_ns: u64): i32
 contract clock_step
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function clock_check_inv(clk: *const VaporClock): i32
+if_abi win64_x64
+    contract clock_check_inv
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract clock_check_inv
     inputs    abi.arg0
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
+end
 // hydro: function clock_snap_hash(clk: *const VaporClock): u64
 contract clock_snap_hash
     inputs    abi.arg0
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 region text
 align 4
 is_safeguarded:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0
@@ -134,7 +152,7 @@ is_safeguarded:
 align 4
 clock_init:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
@@ -150,8 +168,14 @@ clock_init:
             t0 := r0
             t0 := r_s1
             mem64[r_s0] = t0
+            t0 := r_s1
+            if t0 == 0 then
+            t0 = 0
+            mem32[r_s0 + 32] = t0
+            else
             t0 := r_s2
             mem32[r_s0 + 32] = t0
+            end
             a0 := r_s0
             invoke clock_reset
             t0 := r0
@@ -164,7 +188,7 @@ clock_init:
 align 4
 clock_reset:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0
@@ -206,7 +230,7 @@ clock_reset:
 align 4
 clock_now_ns:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3
@@ -241,11 +265,7 @@ clock_now_ns:
             r0 := t0
             goto .ret
             .L2:
-            a0 := r_s3
             t0 = mem64[r_s0 + 8]
-            a1 := t0
-            invoke vt.sat_add_u64_i64
-            t0 := r0
             r_s2 := t0
             t0 = mem32[r_s0 + 32]
             if r_s1 <u t0 then
@@ -259,12 +279,13 @@ clock_now_ns:
             t0 += t1
             t0 = mem64[t0]
             a1 := t0
-            invoke vt.sat_add_u64_i64
+            invoke vt.sat_add_i64
             t0 := r0
             r_s2 := t0
             end
-            t0 := r_s2
-            r0 := t0
+            a0 := r_s3
+            a1 := r_s2
+            invoke vt.sat_add_u64_i64
         .ret:
         end
         ret
@@ -273,7 +294,7 @@ clock_now_ns:
 align 4
 clock_apply_move:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
@@ -358,6 +379,18 @@ clock_apply_move:
             t0 *= t1
             t1 = mem64[stack + frame.e0]
             t0 += t1
+            t0 += 8
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l5]
+            t1 = 32
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
             t0 += 20
             mem64[stack + frame.e0] = t0
             t0 = 0
@@ -388,6 +421,18 @@ clock_apply_move:
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 = mem32[r_s1 + 16]
+            t1 = 32
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 8
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
             t0 = mem32[r_s1 + 16]
@@ -477,11 +522,11 @@ clock_apply_move:
             t0 = mem32[r_s1 + 12]
             if t0 >u 0 then
             t0 = mem32[r_s0 + 36]
-            mem64[stack + frame.e0] = t0
+            a0 := t0
             t0 = mem32[r_s1 + 12]
-            t1 := t0
-            t0 = mem64[stack + frame.e0]
-            t0 += t1
+            a1 := t0
+            invoke vt.sat_add_u32
+            t0 := r0
             t0:32 := t0:32
             mem64[stack + frame.l6] = t0
             end
@@ -627,6 +672,18 @@ clock_apply_move:
             t0 *= t1
             t1 = mem64[stack + frame.e0]
             t0 += t1
+            t0 += 8
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s3
+            t1 = 32
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
             t0 += 20
             mem64[stack + frame.e0] = t0
             t0 = 0
@@ -666,6 +723,18 @@ clock_apply_move:
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 = mem32[r_s1 + 16]
+            t1 = 32
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 8
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
             t0 = mem32[r_s1 + 16]
@@ -717,6 +786,18 @@ clock_apply_move:
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem8[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l9]
+            t1 = 32
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 8
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
             t0 = mem64[stack + frame.l9]
@@ -776,6 +857,18 @@ clock_apply_move:
             t0 *= t1
             t1 = mem64[stack + frame.e0]
             t0 += t1
+            t0 += 8
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s4
+            t1 = 32
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
             t0 += 20
             mem64[stack + frame.e0] = t0
             t0 = 0
@@ -796,8 +889,10 @@ clock_apply_move:
             mem64[stack + frame.l11] = t0
             end
             t0 = mem32[r_s0 + 36]
-            t1 = mem64[stack + frame.l11]
-            t0 += t1
+            a0 := t0
+            a1 = mem64[stack + frame.l11]
+            invoke vt.sat_add_u32
+            t0 := r0
             t0:32 := t0:32
             mem32[r_s0 + 40] = t0
             end
@@ -816,23 +911,15 @@ clock_apply_move:
 align 4
 clock_step:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
-        frame save abi.s0, abi.s1, abi.s2, locals(e0: u64, e1: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(e0: u64, e1: u64), align 16
             r_s1 := a0
             r_s2 := a1
             t0 := r_s2
             mem64[r_s1 + 16] = t0
-            t0 := r_s1
-            t0 += 36
-            mem64[stack + frame.e0] = t0
-            t0 = mem32[t0]
-            t0 += 1
-            t0:32 := t0:32
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
             r_s0 = 0
             .L17:
             t0 = mem32[r_s1 + 32]
@@ -884,6 +971,18 @@ clock_step:
             t0 *= t1
             t1 = mem64[stack + frame.e0]
             t0 += t1
+            t0 += 8
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            t0 = mem64[r_s1]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s0
+            t1 = 32
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
             t0 += 20
             mem64[stack + frame.e0] = t0
             t0 = 0
@@ -894,6 +993,13 @@ clock_step:
             r_s0:32 := r_s0:32
             goto .L17
             .L18:
+            t0 = mem32[r_s1 + 36]
+            a0 := t0
+            a1 = 1
+            invoke vt.sat_add_u32
+            t0 := r0
+            t0:32 := t0:32
+            mem32[r_s1 + 36] = t0
             t0 = 0
             r0 := t0
         .ret:
@@ -904,7 +1010,7 @@ clock_step:
 align 4
 clock_check_inv:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0
@@ -922,11 +1028,11 @@ clock_check_inv:
 align 4
 clock_snap_hash:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(e0: u64, e1: u64, e2: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(e0: u64), align 16
             r_s2 := a0
             movi @r_s1, 4849333719938453553
             a0 := r_s1
@@ -954,34 +1060,42 @@ clock_snap_hash:
             invoke vt.hash_mix_u64
             t0 := r0
             r_s1 := t0
-            t0 := r_s1
-            mem64[stack + frame.e0] = t0
+            a0 := r_s1
             t0 = mem64[r_s2]
-            mem64[stack + frame.e1] = t0
+            mem64[stack + frame.e0] = t0
             t0 := r_s0
             t1 = 32
             t0 *= t1
-            t1 = mem64[stack + frame.e1]
+            t1 = mem64[stack + frame.e0]
             t0 += t1
             t0 = mem8[t0 + 16]
-            t0 <<= 56
-            mem64[stack + frame.e1] = t0
-            t0 = mem64[r_s2]
-            mem64[stack + frame.e2] = t0
-            t0 := r_s0
-            t1 = 32
-            t0 *= t1
-            t1 = mem64[stack + frame.e2]
-            t0 += t1
-            t0 = mem64[t0 + 8]
-            t1 := t0
-            t0 = mem64[stack + frame.e1]
-            t0 ~= t1
             a1 := t0
-            a0 = mem64[stack + frame.e0]
             invoke vt.hash_mix_u64
             t0 := r0
             r_s1 := t0
+            t0 = mem64[r_s2]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s0
+            t1 = 32
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem8[t0 + 16]
+            if t0 ~= 0 then
+            a0 := r_s1
+            t0 = mem64[r_s2]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s0
+            t1 = 32
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem64[t0 + 8]
+            a1 := t0
+            invoke vt.hash_mix_u64
+            t0 := r0
+            r_s1 := t0
+            end
             r_s0 += 1
             r_s0:32 := r_s0:32
             goto .L20
@@ -997,7 +1111,7 @@ end
 
 // @hydro-provenance v1
 // @hydro-tool ver=0.1.0 commit=dev blake3=5abb370a78a4aa33746612c852d2134ac341ed4f0044608e4f542262660ee4b0 target=portable
-// @hydro-input kind=hydro path=clock.hydro ver=1.0.0 blake3=05f907b1bd3732d536e4dd5c4967818fe2e7051b37ec2f3651afb6837f4f22c1
+// @hydro-input kind=hydro path=clock.hydro ver=1.0.0 blake3=8c69068f647af2823294e9a8cda6c74293ad58fe0ed7e6b1648f2d27c98c3fcb
 // @hydro-input kind=asm path=std/mem.asm ver=1.0.0 blake3=fd1f6813a4ebc53f61a3d3b344443c6f9a4699fafd712cd1757ffbb641b735e3
-// @hydro-input kind=asm path=vapor/types.asm ver=1.0.0 blake3=cf9dc2370f325f883808bd44d6712fc7357028b6e0190e9ac4497811b6301fef
+// @hydro-input kind=asm path=vapor/types.asm ver=1.0.0 blake3=ae7c26e13374246a89f98f4c0f1ae0af5dc79dbb27b824deb2264e206e6b577e
 // @hydro-provenance-end

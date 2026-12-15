@@ -157,26 +157,17 @@ assert MwrVaporCluster.double_team_seen == 6984
 assert MwrVaporCluster.bug_triggered == 6988
 assert MwrVaporCluster.state_accum == 6992
 
-if_abi win64_x64
-    contract derive_key32
-        inputs    abi.arg0, abi.arg1, abi.arg2
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract derive_key32
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
-end
 end
 if_abi win64_x64
     contract fill_chan_payload
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
@@ -191,7 +182,7 @@ if_abi win64_x64
     contract read_u64_le
         inputs    abi.arg0
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
@@ -206,7 +197,7 @@ if_abi win64_x64
     contract full_mask_for
         inputs    abi.arg0
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
@@ -221,7 +212,7 @@ if_abi win64_x64
     contract apply_ack_block_to_mask
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
@@ -325,7 +316,7 @@ if_abi win64_x64
     contract mwr_cap_apply_move
         inputs    abi.arg0, abi.arg1, abi.arg2
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
@@ -348,7 +339,7 @@ if_abi win64_x64
     contract mwr_cap_check_inv
         inputs    abi.arg0, abi.arg1
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
@@ -360,20 +351,11 @@ contract mwr_cap_check_inv
 end
 end
 // hydro: function mwr_cap_snap_hash(eng_raw: *u8, cap_raw: *u8): u64
-if_abi win64_x64
-    contract mwr_cap_snap_hash
-        inputs    abi.arg0, abi.arg1
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract mwr_cap_snap_hash
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
-end
 end
 struct HarnessPtrs, layout=c
     eng: u64 // hydro: *veng.VaporEngine
@@ -391,20 +373,11 @@ assert HarnessPtrs.cov == 24
 assert HarnessPtrs.cluster == 32
 assert HarnessPtrs.moves == 40
 
-if_abi win64_x64
-    contract setup_harness
-        inputs    abi.arg0, abi.arg1, abi.arg2
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract setup_harness
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
-end
 end
 // hydro: function test_1_sandstorm_chaos(arena: *u8, cbs: *const MwrCbTable, hash_acc: *u64): i32
 contract test_1_sandstorm_chaos
@@ -7575,12 +7548,12 @@ end
 // @hydro-input kind=asm path=std/crypto/x25519.asm ver=1.0.0 blake3=9ef592ab9c35aa741d82fc019183993bb20631e30b5f052a8150cfe8b45d1790
 // @hydro-input kind=asm path=std/mem.asm ver=1.0.0 blake3=fd1f6813a4ebc53f61a3d3b344443c6f9a4699fafd712cd1757ffbb641b735e3
 // @hydro-input kind=asm path=std/toml.asm ver=1.0.0 blake3=e828e2f8c281b49a724d2142835014482a887075c562d20a4d7d0acf2a8f3af7
-// @hydro-input kind=asm path=vapor/clock.asm ver=1.0.0 blake3=049516b046b20446ed272bc694bf799a5af02676879ca1f882dd5ba34dcb29be
-// @hydro-input kind=asm path=vapor/coverage.asm ver=1.0.0 blake3=fddba3a4d9994d673e52c8b02130f830d593950ae521c831d0ebff967524e118
-// @hydro-input kind=asm path=vapor/dispatch.asm ver=1.0.0 blake3=765057525b72cfda72f72e61e17fca685a1529da602558578935a24d2e30ea7e
-// @hydro-input kind=asm path=vapor/engine.asm ver=1.0.0 blake3=54d4513a1a8d8b78b38fcdfd70664ea6de1e0ca616370aa7a010fd30a2b55a4c
-// @hydro-input kind=asm path=vapor/net.asm ver=1.0.0 blake3=ec45ffe3395386716732f98ec011000f6a8339d29fddd8739f8e433c9ccec2c4
-// @hydro-input kind=asm path=vapor/scenario.asm ver=1.0.0 blake3=18f7652d11d45157ea003b9aedcf4481b9c9f250e5d24d2af3da7927388b65c0
-// @hydro-input kind=asm path=vapor/storage.asm ver=1.0.0 blake3=f35868ed060922318819bbbeb509be9c9fcb8996e6806eab9c2aa830e1c5c004
-// @hydro-input kind=asm path=vapor/types.asm ver=1.0.0 blake3=cf9dc2370f325f883808bd44d6712fc7357028b6e0190e9ac4497811b6301fef
+// @hydro-input kind=asm path=vapor/clock.asm ver=1.0.0 blake3=1e8e5499dbf2aeed4707ae503cbb8a4b0a0598294e1336289cc8fabb29eb6e63
+// @hydro-input kind=asm path=vapor/coverage.asm ver=1.0.0 blake3=53383d9b177e58834acf04f32956504e994977ab2fcc007535ce99b7411bc82c
+// @hydro-input kind=asm path=vapor/dispatch.asm ver=1.0.0 blake3=87afd23dce5e4e622f26e0b99d4779e0aaf04bee07f54ba01841a2856bfac83a
+// @hydro-input kind=asm path=vapor/engine.asm ver=1.0.0 blake3=8d6a094189d125ad786668f8599304daa32ceef9826f98b1180730f56274709b
+// @hydro-input kind=asm path=vapor/net.asm ver=1.0.0 blake3=51d7fcb0024dfe7ee35a60c21ee63d46faf6d7f1bfed06e7a3a854dc6e47d669
+// @hydro-input kind=asm path=vapor/scenario.asm ver=1.0.0 blake3=3aa773a4970a7a4fb3149f6a1819351d63c448589ff0ad2a03c8030c6b5588c9
+// @hydro-input kind=asm path=vapor/storage.asm ver=1.0.0 blake3=ef8d6e8770d3160797a25f301ec16ff7d75f55feaffc7d57cbaa98e7e19166ef
+// @hydro-input kind=asm path=vapor/types.asm ver=1.0.0 blake3=ae7c26e13374246a89f98f4c0f1ae0af5dc79dbb27b824deb2264e206e6b577e
 // @hydro-provenance-end

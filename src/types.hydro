@@ -42,7 +42,9 @@ export const CAP_KIND_NET:     u32 = 1
 export const CAP_KIND_STORAGE: u32 = 2
 export const CAP_KIND_CLOCK:   u32 = 3
 
-export const MOVE_FLAG_EXPIRE: u32 = 1
+export const MOVE_FLAG_EXPIRE:    u32 = 1 // 1 << 0: auto-expiry of timed cause move
+export const MOVE_FLAG_INTERNAL:  u32 = 2 // 1 << 1: internal PERISH_KILL dispatch (not user-counted)
+export const MOVE_FLAG_AUTO_SEED: u32 = 4 // 1 << 2: move_seed omitted in TOML (re-derivable per seed)
 
 export const EVENT_KIND_CUSTOM:      u32 = 0
 export const EVENT_KIND_MOVE_EXPIRE: u32 = 1
@@ -277,10 +279,41 @@ export function hash_bytes(data: *const u8, len: usize): u64
 	return splitmix64_mix(h ^ (len as u64))
 end
 
+export function sat_add_u32(a: u32, b: u32): u32
+	local max_u32: u32 = 0xFFFFFFFF
+	if a > max_u32 - b then
+		return max_u32
+	end
+	return a + b
+end
+
 export function sat_add_u64(a: u64, b: u64): u64
 	local max_u64: u64 = 0xFFFFFFFFFFFFFFFF
 	if a > max_u64 - b then
 		return max_u64
+	end
+	return a + b
+end
+
+export function sat_mul_u64(a: u64, b: u64): u64
+	if a == 0 or b == 0 then
+		return 0
+	end
+	local max_u64: u64 = 0xFFFFFFFFFFFFFFFF
+	if a > max_u64 / b then
+		return max_u64
+	end
+	return a * b
+end
+
+export function sat_add_i64(a: i64, b: i64): i64
+	local max_i64: i64 = 0x7FFFFFFFFFFFFFFF
+	local min_i64: i64 = (0x8000000000000000 as u64) as i64
+	if b > 0 and a > max_i64 - b then
+		return max_i64
+	end
+	if b < 0 and a < min_i64 - b then
+		return min_i64
 	end
 	return a + b
 end

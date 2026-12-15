@@ -56,9 +56,13 @@ struct VaporStorage, layout=c
     disable_active: u32
     safeguard_until_step: u32
     cur_step: u32
+    disable_pct: u32
+    master_seed: u64
+    op_seq: u64
+    cap_id: u32
     _pad: u32
 end
-assert VaporStorage.SIZE == 120
+assert VaporStorage.SIZE == 144
 assert VaporStorage.entries == 0
 assert VaporStorage.data_buf == 8
 assert VaporStorage.write_count == 16
@@ -79,144 +83,255 @@ assert VaporStorage.disable_err == 100
 assert VaporStorage.disable_active == 104
 assert VaporStorage.safeguard_until_step == 108
 assert VaporStorage.cur_step == 112
-assert VaporStorage._pad == 116
+assert VaporStorage.disable_pct == 116
+assert VaporStorage.master_seed == 120
+assert VaporStorage.op_seq == 128
+assert VaporStorage.cap_id == 136
+assert VaporStorage._pad == 140
 
+if_abi win64_x64
+    contract node_bit
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract node_bit
     inputs    abi.arg0
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
+end
+if_abi win64_x64
+    contract is_safeguarded
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract is_safeguarded
     inputs    abi.arg0
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
+end
 // hydro: function storage_is_crashed(st: *const VaporStorage, node: u32): bool
+if_abi win64_x64
+    contract storage_is_crashed
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract storage_is_crashed
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
+end
 contract storage_compact
     inputs    abi.arg0
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 contract alloc_data
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0, abi.ret1
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
+if_abi win64_x64
+    contract find_entry
+        inputs    abi.arg0, abi.arg1, abi.arg2
+        outputs   abi.ret0
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract find_entry
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
+end
 contract find_or_alloc_entry
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function storage_init(st: *VaporStorage, entries: *VaporStorageEntry, entry_cap: u32, data_buf: *u8, data_cap: u32)
+if_abi win64_x64
+    contract storage_init
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+        outputs   none
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract storage_init
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+end
+// hydro: function storage_set_seed(st: *VaporStorage, master_seed: u64)
+if_abi win64_x64
+    contract storage_set_seed
+        inputs    abi.arg0, abi.arg1
+        outputs   none
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
+contract storage_set_seed
+    inputs    abi.arg0, abi.arg1
+    outputs   none
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
+end
+end
+// hydro: function storage_set_cap_id(st: *VaporStorage, cap_id: u32)
+if_abi win64_x64
+    contract storage_set_cap_id
+        inputs    abi.arg0, abi.arg1
+        outputs   none
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
+contract storage_set_cap_id
+    inputs    abi.arg0, abi.arg1
+    outputs   none
+    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    stack_net 0
+end
 end
 // hydro: function storage_reset(st: *VaporStorage): i32
 contract storage_reset
     inputs    abi.arg0
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function storage_crash(st: *VaporStorage, node: u32)
+if_abi win64_x64
+    contract storage_crash
+        inputs    abi.arg0, abi.arg1
+        outputs   none
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract storage_crash
     inputs    abi.arg0, abi.arg1
     outputs   none
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
+end
 // hydro: function storage_recover(st: *VaporStorage, node: u32): i32
 contract storage_recover
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function storage_put(st: *VaporStorage, node: u32, key: u64, data: *const u8, len: u32): i32
+if_abi win64_x64
+    contract storage_put
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+        outputs   abi.ret0
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract storage_put
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
+end
 end
 // hydro: function storage_sync(st: *VaporStorage, node: u32): i32
 contract storage_sync
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function storage_get(st: *const VaporStorage, node: u32, key: u64, out_buf: *u8, out_cap: u32): i32
+if_abi win64_x64
+    contract storage_get
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+        outputs   abi.ret0
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract storage_get
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
+end
 end
 // hydro: function storage_apply_move(st: *VaporStorage, mv: *const vt.VaporMove): i32
 contract storage_apply_move
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function storage_step(st: *VaporStorage, now_ns: u64): i32
 contract storage_step
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function storage_check_inv(st: *const VaporStorage): i32
 contract storage_check_inv
     inputs    abi.arg0
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function storage_snap_hash(st: *const VaporStorage): u64
 contract storage_snap_hash
     inputs    abi.arg0
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 region text
 align 4
 node_bit:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0
         frame save abi.s0, locals(e0: u64), align 16
             r_s0 := a0
             r_s0:32 := r_s0:32
+            if r_s0 >=u 64 then
+            t0 = 0
+            r0 := t0
+            goto .ret
+            end
             t0 = 1
             mem64[stack + frame.e0] = t0
             t0 := r_s0
-            t1 = 63
-            t0 &= t1
             t1 := t0
             t0 = mem64[stack + frame.e0]
             t1 &= 63
@@ -252,7 +367,7 @@ node_bit:
 align 4
 is_safeguarded:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0
@@ -288,7 +403,7 @@ is_safeguarded:
 align 4
 storage_is_crashed:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1
@@ -299,6 +414,23 @@ storage_is_crashed:
             t0 = mem32[r_s0 + 92]
             if t0 ~= 0 then
             t0 = 1
+            r0 := t0
+            goto .ret
+            end
+            movi @t0, 4294967295
+            if r_s1 == t0 then
+            t0 = mem64[r_s0 + 56]
+            t1 = 0
+            if t0 ~= t1 then
+                t0 = 1
+            else
+                t0 = 0
+            end
+            r0 := t0
+            goto .ret
+            end
+            if r_s1 >=u 64 then
+            t0 = 0
             r0 := t0
             goto .ret
             end
@@ -325,7 +457,7 @@ storage_is_crashed:
 align 4
 storage_compact:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
@@ -555,11 +687,11 @@ storage_compact:
 align 4
 alloc_data:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(e0: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(e0: u64, e1: u64), align 16
             r_s0 := a0
             r_s1 := a1
             r_s1:32 := r_s1:32
@@ -571,33 +703,40 @@ alloc_data:
             r0 = mem64[stack + frame.e0]
             goto .ret
             end
+            t0 = mem64[r_s0 + 8]
+            if t0 == 0 then
+                goto .L10
+            end
             t0 = mem32[r_s0 + 80]
-            if r_s1 >u t0 then
+            if r_s1 <=u t0 then
+                goto .L9
+            end
+            .L10:
             t0 = 0
             mem64[stack + frame.e0] = t0
             t0 = 0
             r1 := t0
             r0 = mem64[stack + frame.e0]
             goto .ret
-            end
-            t0 = mem32[r_s0 + 84]
-            t0 += r_s1
-            t0:32 := t0:32
-            mem64[stack + frame.e0] = t0
+            .L9:
             t0 = mem32[r_s0 + 80]
+            mem64[stack + frame.e0] = t0
+            t0 = mem32[r_s0 + 84]
             t1 := t0
             t0 = mem64[stack + frame.e0]
-            if t0 >u t1 then
+            t0 -= t1
+            t0:32 := t0:32
+            if r_s1 >u t0 then
             a0 := r_s0
             invoke storage_compact
-            t0 = mem32[r_s0 + 84]
-            t0 += r_s1
-            t0:32 := t0:32
-            mem64[stack + frame.e0] = t0
             t0 = mem32[r_s0 + 80]
+            mem64[stack + frame.e0] = t0
+            t0 = mem32[r_s0 + 84]
             t1 := t0
             t0 = mem64[stack + frame.e0]
-            if t0 >u t1 then
+            t0 -= t1
+            t0:32 := t0:32
+            if r_s1 >u t0 then
             t0 = 0
             mem64[stack + frame.e0] = t0
             t0 = 0
@@ -630,7 +769,7 @@ alloc_data:
 align 4
 find_entry:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3
@@ -640,10 +779,10 @@ find_entry:
             r_s2:32 := r_s2:32
             r_s3 := a2
             r_s0 = 0
-            .L9:
+            .L11:
             t0 = mem32[r_s1 + 72]
             if r_s0 >=u t0 then
-                goto .L10
+                goto .L12
             end
             t0 = mem64[r_s1]
             mem64[stack + frame.e0] = t0
@@ -665,7 +804,7 @@ find_entry:
             t0 += t1
             t0 = mem32[t0]
             if t0 ~= r_s2 then
-                goto .L11
+                goto .L13
             end
             t0 = mem64[r_s1]
             mem64[stack + frame.e0] = t0
@@ -676,17 +815,17 @@ find_entry:
             t0 += t1
             t0 = mem64[t0 + 8]
             if t0 ~= r_s3 then
-                goto .L11
+                goto .L13
             end
             t0 := r_s0
             r0 := t0
             goto .ret
-            .L11:
+            .L13:
             end
             r_s0 += 1
             r_s0:32 := r_s0:32
-            goto .L9
-            .L10:
+            goto .L11
+            .L12:
             movi @t0, 4294967295
             r0 := t0
         .ret:
@@ -697,7 +836,7 @@ find_entry:
 align 4
 find_or_alloc_entry:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
@@ -720,10 +859,10 @@ find_or_alloc_entry:
             goto .ret
             end
             r_s0 = 0
-            .L12:
+            .L14:
             t0 = mem32[r_s1 + 72]
             if r_s0 >=u t0 then
-                goto .L13
+                goto .L15
             end
             t0 = mem64[r_s1]
             mem64[stack + frame.e0] = t0
@@ -796,8 +935,8 @@ find_or_alloc_entry:
             end
             r_s0 += 1
             r_s0:32 := r_s0:32
-            goto .L12
-            .L13:
+            goto .L14
+            .L15:
             movi @t0, 4294967295
             r0 := t0
         .ret:
@@ -808,31 +947,50 @@ find_or_alloc_entry:
 align 4
 storage_init:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
+        if_abi win64_x64
+            mov @t0, [rsp + 40]
+        elseif_arch x86_64
+            mov @t0, r8
+        elseif_arch aarch64
+            mov @t0, x4
+        end
         frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(e0: u64), align 16
+            t0:32 := t0:32
+            r_s4 := t0
             r_s0 := a0
             r_s1 := a1
-            r_s2 := a2
-            r_s2:32 := r_s2:32
-            r_s3 := a3
-            r_s4 := a4
-            r_s4:32 := r_s4:32
+            r_s3 := a2
+            r_s3:32 := r_s3:32
+            r_s2 := a3
             t0 := r_s0
             a0 := t0
-            a1 = 120
+            a1 = 144
             invoke smem.zero
             t0 := r0
             t0 := r_s1
             mem64[r_s0] = t0
-            t0 := r_s2
+            t0 := r_s1
+            if t0 == 0 then
+            t0 = 0
             mem32[r_s0 + 72] = t0
+            else
             t0 := r_s3
+            mem32[r_s0 + 72] = t0
+            end
+            t0 := r_s2
             mem64[r_s0 + 8] = t0
+            t0 := r_s2
+            if t0 == 0 then
+            t0 = 0
+            mem32[r_s0 + 80] = t0
+            else
             t0 := r_s4
             mem32[r_s0 + 80] = t0
+            end
             a0 := r_s0
             invoke storage_reset
             t0 := r0
@@ -843,9 +1001,44 @@ storage_init:
     end
 
 align 4
+storage_set_seed:
+    do
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+        let r0 @ abi.ret0, r1 @ abi.ret1
+        let t0 @ abi.t0, t1 @ abi.t1
+        let r_s0 @ abi.s0, r_s1 @ abi.s1
+        frame save abi.s0, abi.s1, locals(e0: u64), align 16
+            r_s0 := a0
+            r_s1 := a1
+            t0 := r_s1
+            mem64[r_s0 + 120] = t0
+        .ret:
+        end
+        ret
+    end
+
+align 4
+storage_set_cap_id:
+    do
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+        let r0 @ abi.ret0, r1 @ abi.ret1
+        let t0 @ abi.t0, t1 @ abi.t1
+        let r_s0 @ abi.s0, r_s1 @ abi.s1
+        frame save abi.s0, abi.s1, locals(e0: u64), align 16
+            r_s0 := a0
+            r_s1 := a1
+            r_s1:32 := r_s1:32
+            t0 := r_s1
+            mem32[r_s0 + 136] = t0
+        .ret:
+        end
+        ret
+    end
+
+align 4
 storage_reset:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0
@@ -853,11 +1046,11 @@ storage_reset:
             r_s0 := a0
             t0 = mem64[r_s0]
             if t0 == 0 then
-                goto .L14
+                goto .L16
             end
             t0 = mem32[r_s0 + 72]
             if t0 <=u 0 then
-                goto .L14
+                goto .L16
             end
             t0 = mem64[r_s0]
             a0 := t0
@@ -866,7 +1059,7 @@ storage_reset:
             a1 := t0
             invoke smem.zero
             t0 := r0
-            .L14:
+            .L16:
             t0 = 0
             mem32[r_s0 + 76] = t0
             t0 = 0
@@ -894,6 +1087,10 @@ storage_reset:
             t0 = 0
             mem32[r_s0 + 104] = t0
             t0 = 0
+            mem32[r_s0 + 116] = t0
+            t0 = 0
+            mem64[r_s0 + 128] = t0
+            t0 = 0
             mem32[r_s0 + 108] = t0
             t0 = 0
             mem32[r_s0 + 112] = t0
@@ -909,7 +1106,7 @@ storage_reset:
 align 4
 storage_crash:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
@@ -924,6 +1121,9 @@ storage_crash:
             movi @t0, 18446744073709551615
             mem64[r_s1 + 56] = t0
             else
+            if r_s2 >=u 64 then
+            goto .ret
+            end
             t0 = mem64[r_s1 + 56]
             mem64[stack + frame.e0] = t0
             a0 := r_s2
@@ -942,10 +1142,10 @@ storage_crash:
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
             r_s0 = 0
-            .L15:
+            .L17:
             t0 = mem32[r_s1 + 72]
             if r_s0 >=u t0 then
-                goto .L16
+                goto .L18
             end
             t0 = mem64[r_s1]
             mem64[stack + frame.e0] = t0
@@ -960,7 +1160,7 @@ storage_crash:
             if t0 ~= 0 then
             movi @t0, 4294967295
             if r_s2 == t0 then
-                goto .L18
+                goto .L20
             end
             t0 = mem64[r_s1]
             mem64[stack + frame.e0] = t0
@@ -971,9 +1171,9 @@ storage_crash:
             t0 += t1
             t0 = mem32[t0]
             if t0 ~= r_s2 then
-                goto .L17
+                goto .L19
             end
-            .L18:
+            .L20:
             t0 = mem64[r_s1]
             mem64[stack + frame.e0] = t0
             t0 := r_s0
@@ -1036,12 +1236,12 @@ storage_crash:
             t0 = 0
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
-            .L17:
+            .L19:
             end
             r_s0 += 1
             r_s0:32 := r_s0:32
-            goto .L15
-            .L16:
+            goto .L17
+            .L18:
         .ret:
         end
         ret
@@ -1050,46 +1250,30 @@ storage_crash:
 align 4
 storage_recover:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
         frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l5: u64, e0: u64, e1: u64), align 16
             r_s0 := a0
-            r_s4 := a1
-            r_s4:32 := r_s4:32
+            r_s2 := a1
+            r_s2:32 := r_s2:32
             movi @t0, 4294967295
-            if r_s4 == t0 then
-            t0 = 0
-            mem32[r_s0 + 92] = t0
-            t0 = 0
-            mem64[r_s0 + 56] = t0
-            else
-            t0 = 0
-            mem32[r_s0 + 92] = t0
-            t0 = mem64[r_s0 + 56]
-            mem64[stack + frame.e0] = t0
-            a0 := r_s4
-            invoke node_bit
-            t0 := r0
-            t0 = ~t0
-            t1 := t0
-            t0 = mem64[stack + frame.e0]
-            t0 &= t1
-            mem64[r_s0 + 56] = t0
+            if r_s2 == t0 then
+                goto .L21
             end
-            t0 := r_s0
-            t0 += 40
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[t0]
-            t0 += 1
-            t1 = mem64[stack + frame.e0]
-            mem64[t1] = t0
+            if r_s2 <u 64 then
+                goto .L21
+            end
+            movi @t0, 18446744073709551615
+            r0 := t0
+            goto .ret
+            .L21:
             r_s1 = 0
-            .L19:
+            .L22:
             t0 = mem32[r_s0 + 72]
             if r_s1 >=u t0 then
-                goto .L20
+                goto .L23
             end
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
@@ -1103,8 +1287,8 @@ storage_recover:
             t0 &= t1
             if t0 ~= 0 then
             movi @t0, 4294967295
-            if r_s4 == t0 then
-                goto .L22
+            if r_s2 == t0 then
+                goto .L25
             end
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
@@ -1114,10 +1298,10 @@ storage_recover:
             t1 = mem64[stack + frame.e0]
             t0 += t1
             t0 = mem32[t0]
-            if t0 ~= r_s4 then
-                goto .L21
+            if t0 ~= r_s2 then
+                goto .L24
             end
-            .L22:
+            .L25:
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
             t0 := r_s1
@@ -1136,27 +1320,89 @@ storage_recover:
             t0 *= t1
             t1 = mem64[stack + frame.e0]
             t0 += t1
+            t0 += 4
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e1] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e1]
+            t0 += t1
+            t0 = mem32[t0 + 4]
+            mem64[stack + frame.e1] = t0
+            t0 = 2
+            t0 = ~t0
+            t0:32 := t0:32
+            t1 := t0
+            t0 = mem64[stack + frame.e1]
+            t0 &= t1
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 16
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 20
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 40
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
             t0 = mem32[t0 + 28]
-            r_s2 := t0
+            r_s3 := t0
             a0 := r_s0
-            a1 := r_s2
+            a1 := r_s3
             invoke alloc_data
             t0 := r0
             t0:32 := t0:32
-            r_s3 := t0
+            r_s4 := t0
             mem64[stack + frame.l5] = r1
             t0 = mem64[stack + frame.l5]
             if t0 ~= 0 then
-                goto .L23
+                goto .L26
             end
             movi @t0, 18446744073709551614
             r0 := t0
             goto .ret
-            .L23:
-            if r_s2 >u 0 then
+            .L26:
+            if r_s3 >u 0 then
             t0 = mem64[r_s0 + 8]
             mem64[stack + frame.e0] = t0
-            t0 := r_s3
+            t0 := r_s4
             t1 = mem64[stack + frame.e0]
             t0 += t1
             a0 := t0
@@ -1173,7 +1419,7 @@ storage_recover:
             t1 = mem64[stack + frame.e0]
             t0 += t1
             a1 := t0
-            t0 := r_s2
+            t0 := r_s3
             a2 := t0
             invoke smem.copy
             t0 := r0
@@ -1187,7 +1433,7 @@ storage_recover:
             t0 += t1
             t0 += 16
             mem64[stack + frame.e0] = t0
-            t0 := r_s3
+            t0 := r_s4
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 = mem64[r_s0]
@@ -1199,7 +1445,7 @@ storage_recover:
             t0 += t1
             t0 += 20
             mem64[stack + frame.e0] = t0
-            t0 := r_s2
+            t0 := r_s3
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 = mem64[r_s0]
@@ -1242,7 +1488,57 @@ storage_recover:
             t0 |= t1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
-            else
+            end
+            .L24:
+            end
+            r_s1 += 1
+            r_s1:32 := r_s1:32
+            goto .L22
+            .L23:
+            r_s1 = 0
+            .L27:
+            t0 = mem32[r_s0 + 72]
+            if r_s1 >=u t0 then
+                goto .L28
+            end
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem32[t0 + 4]
+            t1 = 1
+            t0 &= t1
+            if t0 ~= 0 then
+            movi @t0, 4294967295
+            if r_s2 == t0 then
+                goto .L30
+            end
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem32[t0]
+            if t0 ~= r_s2 then
+                goto .L29
+            end
+            .L30:
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem32[t0 + 4]
+            t1 = 4
+            t0 &= t1
+            if t0 == 0 then
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
             t0 := r_s1
@@ -1267,12 +1563,39 @@ storage_recover:
             mem32[t1] = t0
             end
             end
-            .L21:
+            .L29:
             end
             r_s1 += 1
             r_s1:32 := r_s1:32
-            goto .L19
-            .L20:
+            goto .L27
+            .L28:
+            movi @t0, 4294967295
+            if r_s2 == t0 then
+            t0 = 0
+            mem32[r_s0 + 92] = t0
+            t0 = 0
+            mem64[r_s0 + 56] = t0
+            else
+            t0 = 0
+            mem32[r_s0 + 92] = t0
+            t0 = mem64[r_s0 + 56]
+            mem64[stack + frame.e0] = t0
+            a0 := r_s2
+            invoke node_bit
+            t0 := r0
+            t0 = ~t0
+            t1 := t0
+            t0 = mem64[stack + frame.e0]
+            t0 &= t1
+            mem64[r_s0 + 56] = t0
+            end
+            t0 := r_s0
+            t0 += 40
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[t0]
+            t0 += 1
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
             a0 := r_s0
             invoke storage_check_inv
         .ret:
@@ -1283,29 +1606,47 @@ storage_recover:
 align 4
 storage_put:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l2: u64, l5: u64, l7: u64, l8: u64, e0: u64, e1: u64), align 16
+        if_abi win64_x64
+            mov @t0, [rsp + 40]
+        elseif_arch x86_64
+            mov @t0, r8
+        elseif_arch aarch64
+            mov @t0, x4
+        end
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l2: u64, l5: u64, l6: u64, l7: u64, l8: u8[32], l10: u64, l11: u64, e0: u64, e1: u64), align 16
+            t0:32 := t0:32
+            r_s2 := t0
             r_s0 := a0
             r_s3 := a1
             r_s3:32 := r_s3:32
             mem64[stack + frame.l2] = a2
             r_s4 := a3
-            r_s1 := a4
-            r_s1:32 := r_s1:32
-            if r_s1 <=u 0 then
-                goto .L24
+            if r_s3 >=u 64 then
+            movi @t0, 18446744073709551615
+            r0 := t0
+            goto .ret
+            end
+            movi @t0, 2147483647
+            if r_s2 >u t0 then
+            movi @t0, 18446744073709551615
+            r0 := t0
+            goto .ret
+            end
+            if r_s2 <=u 0 then
+                goto .L31
             end
             t0 := r_s4
             if t0 ~= 0 then
-                goto .L24
+                goto .L31
             end
             movi @t0, 18446744073709551615
             r0 := t0
             goto .ret
-            .L24:
+            .L31:
             a0 := r_s0
             a1 := r_s3
             invoke storage_is_crashed
@@ -1315,6 +1656,15 @@ storage_put:
             r0 := t0
             goto .ret
             end
+            t0 = mem64[r_s0 + 128]
+            mem64[stack + frame.l5] = t0
+            t0 := r_s0
+            t0 += 128
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[t0]
+            t0 += 1
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
             t0 = mem32[r_s0 + 108]
             t1 = 0
             if t0 ~= t1 then
@@ -1323,7 +1673,7 @@ storage_put:
                 t0 = 0
             end
             if t0 == 0 then
-                goto .L25
+                goto .L32
             end
             t0 = mem32[r_s0 + 112]
             mem64[stack + frame.e0] = t0
@@ -1335,26 +1685,46 @@ storage_put:
             else
                 t0 = 0
             end
-            .L25:
-            mem64[stack + frame.l5] = t0
-            t0 = mem64[stack + frame.l5]
+            .L32:
+            mem64[stack + frame.l6] = t0
+            t0 = mem64[stack + frame.l6]
             if t0 ~= 0 then
-                goto .L26
+                goto .L33
             end
             t0 = mem32[r_s0 + 104]
             if t0 == 0 then
-                goto .L26
+                goto .L33
             end
             t0 = mem32[r_s0 + 96]
             movi @t1, 4294967295
             if t0 == t1 then
-                goto .L28
+                goto .L35
             end
             t0 = mem32[r_s0 + 96]
             if t0 ~= r_s3 then
-                goto .L27
+                goto .L34
             end
-            .L28:
+            .L35:
+            t0 = mem32[r_s0 + 116]
+            mem64[stack + frame.l7] = t0
+            t0 = mem64[stack + frame.l7]
+            if t0 == 0 then
+            t0 = 100
+            mem64[stack + frame.l7] = t0
+            end
+            addr_stack @t0, frame.l8
+            a0 := t0
+            t0 = mem64[r_s0 + 120]
+            a1 := t0
+            movi @a2, 6215337262361826383
+            a3 = mem64[stack + frame.l5]
+            invoke vt.rng_derive
+            addr_stack @t0, frame.l8
+            a0 := t0
+            a1 = mem64[stack + frame.l7]
+            invoke vt.rng_chance_pct
+            t0 := r0
+            if t0 ~= 0 then
             t0 := r_s0
             t0 += 64
             mem64[stack + frame.e0] = t0
@@ -1371,8 +1741,9 @@ storage_put:
             movi @t0, 18446744073709551610
             r0 := t0
             goto .ret
-            .L27:
-            .L26:
+            end
+            .L34:
+            .L33:
             t0 := r_s0
             t0 += 16
             mem64[stack + frame.e0] = t0
@@ -1380,13 +1751,13 @@ storage_put:
             t0 += 1
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
-            t0 = mem64[stack + frame.l5]
+            t0 = mem64[stack + frame.l6]
             if t0 ~= 0 then
-                goto .L29
+                goto .L36
             end
             t0 = mem64[r_s0 + 48]
             if t0 == 0 then
-                goto .L29
+                goto .L36
             end
             t0 = mem64[r_s0 + 16]
             mem64[stack + frame.e0] = t0
@@ -1394,18 +1765,18 @@ storage_put:
             t1 := t0
             t0 = mem64[stack + frame.e0]
             if t0 <u t1 then
-                goto .L29
+                goto .L36
             end
             t0 = mem32[r_s0 + 88]
             movi @t1, 4294967295
             if t0 == t1 then
-                goto .L31
+                goto .L38
             end
             t0 = mem32[r_s0 + 88]
             if t0 ~= r_s3 then
-                goto .L30
+                goto .L37
             end
-            .L31:
+            .L38:
             t0 = 0
             mem64[r_s0 + 48] = t0
             t0 := r_s0
@@ -1421,92 +1792,24 @@ storage_put:
             movi @t0, 18446744073709551609
             r0 := t0
             goto .ret
-            .L30:
-            .L29:
+            .L37:
+            .L36:
             a0 := r_s0
             a1 := r_s3
             a2 = mem64[stack + frame.l2]
             invoke find_or_alloc_entry
             t0 := r0
             t0:32 := t0:32
-            r_s2 := t0
+            r_s1 := t0
             movi @t0, 4294967295
-            if r_s2 == t0 then
+            if r_s1 == t0 then
             movi @t0, 18446744073709551614
             r0 := t0
             goto .ret
             end
-            a0 := r_s0
-            a1 := r_s1
-            invoke alloc_data
-            t0 := r0
-            t0:32 := t0:32
-            mem64[stack + frame.l7] = t0
-            mem64[stack + frame.l8] = r1
-            t0 = mem64[stack + frame.l8]
-            if t0 ~= 0 then
-                goto .L32
-            end
-            movi @t0, 18446744073709551614
-            r0 := t0
-            goto .ret
-            .L32:
-            if r_s1 >u 0 then
-            t0 = mem64[r_s0 + 8]
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l7]
-            t1 = mem64[stack + frame.e0]
-            t0 += t1
-            a0 := t0
-            a1 := r_s4
-            t0 := r_s1
-            a2 := t0
-            invoke smem.copy
-            t0 := r0
-            end
             t0 = mem64[r_s0]
-            mem64[stack + frame.e0] = t0
-            t0 := r_s2
-            t1 = 64
-            t0 *= t1
-            t1 = mem64[stack + frame.e0]
-            t0 += t1
-            t0 += 16
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[stack + frame.l7]
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
-            t0 = mem64[r_s0]
-            mem64[stack + frame.e0] = t0
-            t0 := r_s2
-            t1 = 64
-            t0 *= t1
-            t1 = mem64[stack + frame.e0]
-            t0 += t1
-            t0 += 20
             mem64[stack + frame.e0] = t0
             t0 := r_s1
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
-            t0 = mem64[r_s0]
-            mem64[stack + frame.e0] = t0
-            t0 := r_s2
-            t1 = 64
-            t0 *= t1
-            t1 = mem64[stack + frame.e0]
-            t0 += t1
-            t0 += 40
-            mem64[stack + frame.e0] = t0
-            a0 := r_s4
-            t0 := r_s1
-            a1 := t0
-            invoke vt.hash_bytes
-            t0 := r0
-            t1 = mem64[stack + frame.e0]
-            mem64[t1] = t0
-            t0 = mem64[r_s0]
-            mem64[stack + frame.e0] = t0
-            t0 := r_s2
             t1 = 64
             t0 *= t1
             t1 = mem64[stack + frame.e0]
@@ -1515,7 +1818,172 @@ storage_put:
             mem64[stack + frame.e0] = t0
             t0 = mem64[r_s0]
             mem64[stack + frame.e1] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e1]
+            t0 += t1
+            t0 = mem32[t0 + 4]
+            mem64[stack + frame.e1] = t0
+            t0 = 2
+            t0 = ~t0
+            t0:32 := t0:32
+            t1 := t0
+            t0 = mem64[stack + frame.e1]
+            t0 &= t1
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 16
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 20
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 40
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            a0 := r_s0
+            a1 := r_s2
+            invoke alloc_data
+            t0 := r0
+            t0:32 := t0:32
+            mem64[stack + frame.l10] = t0
+            mem64[stack + frame.l11] = r1
+            t0 = mem64[stack + frame.l11]
+            if t0 ~= 0 then
+                goto .L39
+            end
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 = mem32[t0 + 4]
+            t1 = 4
+            t0 &= t1
+            if t0 == 0 then
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 4
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem32[r_s0 + 76]
+            if t0 >u 0 then
+            t0 := r_s0
+            t0 += 76
+            mem64[stack + frame.e0] = t0
+            t0 = mem32[t0]
+            t0 -= 1
+            t0:32 := t0:32
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            end
+            end
+            movi @t0, 18446744073709551614
+            r0 := t0
+            goto .ret
+            .L39:
+            if r_s2 >u 0 then
+            t0 = mem64[r_s0 + 8]
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l10]
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            a0 := t0
+            a1 := r_s4
             t0 := r_s2
+            a2 := t0
+            invoke smem.copy
+            t0 := r0
+            end
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 16
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[stack + frame.l10]
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 20
+            mem64[stack + frame.e0] = t0
+            t0 := r_s2
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 40
+            mem64[stack + frame.e0] = t0
+            a0 := r_s4
+            t0 := r_s2
+            a1 := t0
+            invoke vt.hash_bytes
+            t0 := r0
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 4
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e1] = t0
+            t0 := r_s1
             t1 = 64
             t0 *= t1
             t1 = mem64[stack + frame.e1]
@@ -1535,34 +2003,45 @@ storage_put:
 align 4
 storage_sync:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
         frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l5: u64, e0: u64, e1: u64), align 16
             r_s0 := a0
-            r_s4 := a1
-            r_s4:32 := r_s4:32
+            r_s3 := a1
+            r_s3:32 := r_s3:32
             movi @t0, 4294967295
-            if r_s4 == t0 then
-                goto .L33
+            if r_s3 == t0 then
+                goto .L40
+            end
+            if r_s3 <u 64 then
+                goto .L40
+            end
+            movi @t0, 18446744073709551615
+            r0 := t0
+            goto .ret
+            .L40:
+            movi @t0, 4294967295
+            if r_s3 == t0 then
+                goto .L41
             end
             a0 := r_s0
-            a1 := r_s4
+            a1 := r_s3
             invoke storage_is_crashed
             t0 := r0
             if t0 == 0 then
-                goto .L33
+                goto .L41
             end
             movi @t0, 18446744073709551609
             r0 := t0
             goto .ret
-            .L33:
+            .L41:
             r_s1 = 0
-            .L34:
+            .L42:
             t0 = mem32[r_s0 + 72]
             if r_s1 >=u t0 then
-                goto .L35
+                goto .L43
             end
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
@@ -1576,8 +2055,8 @@ storage_sync:
             t0 &= t1
             if t0 ~= 0 then
             movi @t0, 4294967295
-            if r_s4 == t0 then
-                goto .L37
+            if r_s3 == t0 then
+                goto .L45
             end
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
@@ -1587,10 +2066,10 @@ storage_sync:
             t1 = mem64[stack + frame.e0]
             t0 += t1
             t0 = mem32[t0]
-            if t0 ~= r_s4 then
-                goto .L36
+            if t0 ~= r_s3 then
+                goto .L44
             end
-            .L37:
+            .L45:
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
             t0 := r_s1
@@ -1611,25 +2090,87 @@ storage_sync:
             t0 += t1
             t0 = mem32[t0 + 20]
             r_s2 := t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 4
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e1] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e1]
+            t0 += t1
+            t0 = mem32[t0 + 4]
+            mem64[stack + frame.e1] = t0
+            t0 = 4
+            t0 = ~t0
+            t0:32 := t0:32
+            t1 := t0
+            t0 = mem64[stack + frame.e1]
+            t0 &= t1
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 24
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 28
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            t0 = mem64[r_s0]
+            mem64[stack + frame.e0] = t0
+            t0 := r_s1
+            t1 = 64
+            t0 *= t1
+            t1 = mem64[stack + frame.e0]
+            t0 += t1
+            t0 += 32
+            mem64[stack + frame.e0] = t0
+            t0 = 0
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
             a0 := r_s0
             a1 := r_s2
             invoke alloc_data
             t0 := r0
             t0:32 := t0:32
-            r_s3 := t0
+            r_s4 := t0
             mem64[stack + frame.l5] = r1
             t0 = mem64[stack + frame.l5]
             if t0 ~= 0 then
-                goto .L38
+                goto .L46
             end
             movi @t0, 18446744073709551614
             r0 := t0
             goto .ret
-            .L38:
+            .L46:
             if r_s2 >u 0 then
             t0 = mem64[r_s0 + 8]
             mem64[stack + frame.e0] = t0
-            t0 := r_s3
+            t0 := r_s4
             t1 = mem64[stack + frame.e0]
             t0 += t1
             a0 := t0
@@ -1660,7 +2201,7 @@ storage_sync:
             t0 += t1
             t0 += 24
             mem64[stack + frame.e0] = t0
-            t0 := r_s3
+            t0 := r_s4
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             t0 = mem64[r_s0]
@@ -1729,12 +2270,12 @@ storage_sync:
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             end
-            .L36:
+            .L44:
             end
             r_s1 += 1
             r_s1:32 := r_s1:32
-            goto .L34
-            .L35:
+            goto .L42
+            .L43:
             t0 := r_s0
             t0 += 24
             mem64[stack + frame.e0] = t0
@@ -1752,19 +2293,30 @@ storage_sync:
 align 4
 storage_get:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
+        if_abi win64_x64
+            mov @t0, [rsp + 40]
+        elseif_arch x86_64
+            mov @t0, r8
+        elseif_arch aarch64
+            mov @t0, x4
+        end
         frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l2: u64, l4: u64, l6: u64, e0: u64, e1: u64), align 16
+            t0:32 := t0:32
+            mem64[stack + frame.l4] = t0
             r_s0 := a0
             r_s3 := a1
             r_s3:32 := r_s3:32
             mem64[stack + frame.l2] = a2
             r_s4 := a3
-            t0 := a4
-            t0:32 := t0:32
-            mem64[stack + frame.l4] = t0
+            if r_s3 >=u 64 then
+            movi @t0, 18446744073709551615
+            r0 := t0
+            goto .ret
+            end
             a0 := r_s0
             a1 := r_s3
             invoke storage_is_crashed
@@ -1817,11 +2369,11 @@ storage_get:
             r_s2 = mem64[stack + frame.l4]
             end
             if r_s2 <=u 0 then
-                goto .L39
+                goto .L47
             end
             t0 := r_s4
             if t0 == 0 then
-                goto .L39
+                goto .L47
             end
             a0 := r_s4
             t0 = mem64[r_s0 + 8]
@@ -1841,7 +2393,7 @@ storage_get:
             a2 := t0
             invoke smem.copy
             t0 := r0
-            .L39:
+            .L47:
             t0 = mem64[stack + frame.l6]
             t0 = sext32(t0)
             r0 := t0
@@ -1853,11 +2405,11 @@ storage_get:
 align 4
 storage_apply_move:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(e0: u64, e1: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l3: u64, e0: u64), align 16
             r_s0 := a0
             r_s1 := a1
             t0 = mem32[r_s1]
@@ -1871,11 +2423,14 @@ storage_apply_move:
             else
                 t0 = 0
             end
-            r_s4 := t0
-            if r_s4 ~= 0 then
+            mem64[stack + frame.l3] = t0
+            t0 = mem64[stack + frame.l3]
+            if t0 ~= 0 then
             if r_s2 == 11 then
             t0 = 0
             mem32[r_s0 + 104] = t0
+            t0 = 0
+            mem32[r_s0 + 116] = t0
             else
             if r_s2 == 9 then
             t0 = 0
@@ -1890,15 +2445,46 @@ storage_apply_move:
             t0 = mem32[r_s1 + 24]
             if t0 >u 0 then
             t0 = mem64[r_s0 + 16]
-            mem64[stack + frame.e0] = t0
+            a0 := t0
             t0 = mem32[r_s1 + 24]
-            t1 := t0
-            t0 = mem64[stack + frame.e0]
-            t0 += t1
+            a1 := t0
+            invoke vt.sat_add_u64
+            t0 := r0
             mem64[r_s0 + 48] = t0
             t0 = mem32[r_s1 + 16]
             mem32[r_s0 + 88] = t0
             else
+            t0 = mem32[r_s1 + 4]
+            if t0 == 0 then
+                goto .L50
+            end
+            t0 = mem32[r_s1 + 4]
+            mem64[stack + frame.e0] = t0
+            t0 = mem32[r_s0 + 136]
+            t1 := t0
+            t0 = mem64[stack + frame.e0]
+            if t0 == t1 then
+                goto .L49
+            end
+            .L50:
+            t0 = mem32[r_s1 + 20]
+            if t0 ~= 0 then
+                goto .L48
+            end
+            .L49:
+            t0 = mem32[r_s1 + 16]
+            movi @t1, 4294967295
+            if t0 == t1 then
+                goto .L51
+            end
+            t0 = mem32[r_s1 + 16]
+            if t0 <u 64 then
+                goto .L51
+            end
+            movi @t0, 18446744073709551615
+            r0 := t0
+            goto .ret
+            .L51:
             a0 := r_s0
             t0 = mem32[r_s1 + 16]
             a1 := t0
@@ -1910,11 +2496,34 @@ storage_apply_move:
             t0 += 1
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
+            .L48:
             end
             else
             if r_s2 == 12 then
             t0 = mem32[r_s1 + 12]
             if t0 == 0 then
+                goto .L53
+            end
+            t0 = mem32[r_s1 + 48]
+            t1 = 2
+            t0 &= t1
+            if t0 == 0 then
+                goto .L52
+            end
+            .L53:
+            t0 = mem32[r_s1 + 16]
+            movi @t1, 4294967295
+            if t0 == t1 then
+                goto .L54
+            end
+            t0 = mem32[r_s1 + 16]
+            if t0 <u 64 then
+                goto .L54
+            end
+            movi @t0, 18446744073709551615
+            r0 := t0
+            goto .ret
+            .L54:
             a0 := r_s0
             t0 = mem32[r_s1 + 16]
             a1 := t0
@@ -1926,7 +2535,7 @@ storage_apply_move:
             t0 += 1
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
-            end
+            .L52:
             else
             if r_s2 == 11 then
             t0 = 1
@@ -1936,6 +2545,16 @@ storage_apply_move:
             t0 = mem64[r_s1 + 32]
             t0 = sext32(t0)
             mem32[r_s0 + 100] = t0
+            t0 = mem32[r_s1 + 20]
+            r_s3 := t0
+            if r_s3 == 0 then
+            r_s3 = 100
+            end
+            if r_s3 >u 100 then
+            r_s3 = 100
+            end
+            t0 := r_s3
+            mem32[r_s0 + 116] = t0
             else
             if r_s2 == 105 then
             a0 := r_s0
@@ -1945,30 +2564,107 @@ storage_apply_move:
             goto .ret
             else
             if r_s2 == 101 then
-                goto .L41
+            t0 = mem32[r_s1 + 16]
+            movi @t1, 4294967295
+            if t0 == t1 then
+                goto .L56
             end
-            if r_s2 ~= 102 then
-                goto .L40
+            t0 = mem32[r_s0 + 96]
+            mem64[stack + frame.e0] = t0
+            t0 = mem32[r_s1 + 16]
+            t1 := t0
+            t0 = mem64[stack + frame.e0]
+            if t0 ~= t1 then
+                goto .L55
             end
-            .L41:
+            .L56:
             t0 = 0
             mem32[r_s0 + 104] = t0
-            goto .L42
-            .L40:
+            t0 = 0
+            mem32[r_s0 + 116] = t0
+            .L55:
+            t0 = mem32[r_s1 + 16]
+            movi @t1, 4294967295
+            if t0 == t1 then
+                goto .L58
+            end
+            t0 = mem32[r_s0 + 88]
+            mem64[stack + frame.e0] = t0
+            t0 = mem32[r_s1 + 16]
+            t1 := t0
+            t0 = mem64[stack + frame.e0]
+            if t0 ~= t1 then
+                goto .L57
+            end
+            .L58:
+            t0 = 0
+            mem64[r_s0 + 48] = t0
+            .L57:
+            t0 = mem32[r_s1 + 16]
+            movi @t1, 4294967295
+            if t0 == t1 then
+                goto .L60
+            end
+            t0 = mem32[r_s1 + 16]
+            if t0 >=u 64 then
+                goto .L59
+            end
+            .L60:
+            a0 := r_s0
+            t0 = mem32[r_s1 + 16]
+            a1 := t0
+            invoke storage_is_crashed
+            t0 := r0
+            if t0 ~= 0 then
+            a0 := r_s0
+            t0 = mem32[r_s1 + 16]
+            a1 := t0
+            invoke storage_recover
+            goto .ret
+            end
+            .L59:
+            else
+            if r_s2 == 102 then
+            t0 = 0
+            mem32[r_s0 + 104] = t0
+            t0 = 0
+            mem32[r_s0 + 116] = t0
+            t0 = 0
+            mem64[r_s0 + 48] = t0
+            t0 = mem32[r_s0 + 92]
+            if t0 ~= 0 then
+                goto .L62
+            end
+            t0 = mem64[r_s0 + 56]
+            if t0 == 0 then
+                goto .L61
+            end
+            .L62:
+            a0 := r_s0
+            movi @a1, 4294967295
+            invoke storage_recover
+            goto .ret
+            .L61:
+            else
             if r_s2 == 103 then
             t0 = 0
             mem64[r_s0 + 48] = t0
             t0 = 0
             mem32[r_s0 + 104] = t0
+            t0 = 0
+            mem32[r_s0 + 116] = t0
             else
             if r_s2 == 104 then
             t0 = mem32[r_s1 + 12]
-            r_s3 := t0
-            if r_s3 == 0 then
-            r_s3 = 1
+            r_s4 := t0
+            if r_s4 == 0 then
+            r_s4 = 1
             end
             t0 = mem32[r_s0 + 112]
-            t0 += r_s3
+            a0 := t0
+            a1 := r_s4
+            invoke vt.sat_add_u32
+            t0 := r0
             t0:32 := t0:32
             mem32[r_s0 + 108] = t0
             a0 := r_s0
@@ -1976,7 +2672,8 @@ storage_apply_move:
             goto .ret
             end
             end
-            .L42:
+            end
+            end
             end
             end
             end
@@ -1991,23 +2688,22 @@ storage_apply_move:
 align 4
 storage_step:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1
-        frame save abi.s0, abi.s1, locals(l2: u64, e0: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, locals(l2: u64, e0: u64), align 16
             r_s0 := a0
             r_s1 := a1
             t0 := r_s1
             mem64[stack + frame.l2] = t0
-            t0 := r_s0
-            t0 += 112
-            mem64[stack + frame.e0] = t0
-            t0 = mem32[t0]
-            t0 += 1
+            t0 = mem32[r_s0 + 112]
+            a0 := t0
+            a1 = 1
+            invoke vt.sat_add_u32
+            t0 := r0
             t0:32 := t0:32
-            t1 = mem64[stack + frame.e0]
-            mem32[t1] = t0
+            mem32[r_s0 + 112] = t0
             t0 = 0
             r0 := t0
         .ret:
@@ -2018,7 +2714,7 @@ storage_step:
 align 4
 storage_check_inv:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
@@ -2035,10 +2731,10 @@ storage_check_inv:
             goto .ret
             end
             r_s1 = 0
-            .L43:
+            .L63:
             t0 = mem32[r_s0 + 72]
             if r_s1 >=u t0 then
-                goto .L44
+                goto .L64
             end
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
@@ -2097,19 +2793,19 @@ storage_check_inv:
             r_s3 := t0
             t0 = mem32[r_s0 + 80]
             if r_s2 >u t0 then
-                goto .L46
+                goto .L66
             end
             t0 = mem32[r_s0 + 80]
             t0 -= r_s2
             t0:32 := t0:32
             if r_s3 <=u t0 then
-                goto .L45
+                goto .L65
             end
-            .L46:
+            .L66:
             t0 = 202
             r0 := t0
             goto .ret
-            .L45:
+            .L65:
             t0 = mem64[r_s0 + 8]
             mem64[stack + frame.e0] = t0
             t0 := r_s2
@@ -2138,8 +2834,8 @@ storage_check_inv:
             end
             r_s1 += 1
             r_s1:32 := r_s1:32
-            goto .L43
-            .L44:
+            goto .L63
+            .L64:
             t0 = 0
             r0 := t0
         .ret:
@@ -2150,7 +2846,7 @@ storage_check_inv:
 align 4
 storage_snap_hash:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
@@ -2188,10 +2884,10 @@ storage_snap_hash:
             t0 := r0
             r_s0 := t0
             r_s1 = 0
-            .L47:
+            .L67:
             t0 = mem32[r_s2 + 72]
             if r_s1 >=u t0 then
-                goto .L48
+                goto .L68
             end
             t0 = mem64[r_s2]
             mem64[stack + frame.e0] = t0
@@ -2287,8 +2983,8 @@ storage_snap_hash:
             end
             r_s1 += 1
             r_s1:32 := r_s1:32
-            goto .L47
-            .L48:
+            goto .L67
+            .L68:
             t0 := r_s0
             r0 := t0
         .ret:
@@ -2301,6 +2997,6 @@ end
 // @hydro-provenance v1
 // @hydro-tool ver=0.1.0 commit=dev blake3=5abb370a78a4aa33746612c852d2134ac341ed4f0044608e4f542262660ee4b0 target=portable
 // @hydro-input kind=asm path=std/mem.asm ver=1.0.0 blake3=fd1f6813a4ebc53f61a3d3b344443c6f9a4699fafd712cd1757ffbb641b735e3
-// @hydro-input kind=hydro path=storage.hydro ver=1.0.0 blake3=9922fef59999f151b6a7532c23bed7113c724c952b384a746cd97e3c7cb7b525
-// @hydro-input kind=asm path=vapor/types.asm ver=1.0.0 blake3=cf9dc2370f325f883808bd44d6712fc7357028b6e0190e9ac4497811b6301fef
+// @hydro-input kind=hydro path=storage.hydro ver=1.0.0 blake3=923076605403cfae3d53bb4f49606326c75fef6efca78e8b64271059d76709ce
+// @hydro-input kind=asm path=vapor/types.asm ver=1.0.0 blake3=ae7c26e13374246a89f98f4c0f1ae0af5dc79dbb27b824deb2264e206e6b577e
 // @hydro-provenance-end

@@ -35,6 +35,13 @@ end
 
 const assert(sizeof(VaporShrinkPlan) == 40)
 
+struct FmtWriter
+	dst:      *u8
+	pos:      usize
+	cap:      usize
+	overflow: bool
+end
+
 region text
 
 // ============================================================================
@@ -46,6 +53,69 @@ function ascii_lower(b: u8): u8
 		return b + 32
 	end
 	return b
+end
+
+function hex_digit_upper(v: u8): u8
+	local n: u8 = v & 15
+	if n < 10 then
+		return ('0' as u8) + n
+	end
+	return ('A' as u8) + (n - 10)
+end
+
+function check_u32(v: i64): bool
+	return v >= 0 and v <= 0xFFFFFFFF
+end
+
+function is_basic_str(src: *const u8, vp: *const u8): bool
+	local s_addr: usize = src as usize
+	local v_addr: usize = vp as usize
+	if v_addr <= s_addr then
+		return false
+	end
+	local off: usize = v_addr - s_addr
+	local prev: u8 = src[off - 1]
+	if prev == ('"' as u8) then
+		return true
+	end
+	if prev == (10 as u8) then
+		if off >= 2 and src[off - 2] == ('"' as u8) then
+			return true
+		end
+		if off >= 3 and src[off - 2] == (13 as u8) and src[off - 3] == ('"' as u8) then
+			return true
+		end
+	end
+	return false
+end
+
+struct StrSpan
+	ptr: *const u8
+	len: usize
+end
+
+function decode_toml_str(
+	src: *const u8,
+	vp: *const u8,
+	vl: usize,
+	dst: *u8,
+	cap: usize,
+	out: *StrSpan
+): bool
+	if is_basic_str(src, vp) then
+		local ulen, uok = toml.unescape(vp, vl, dst, cap)
+		if not uok then
+			out.ptr = vp
+			out.len = 0
+			return false
+		end
+		out.ptr = dst as *const u8
+		out.len = ulen
+		return true
+	end
+	out.ptr = vp
+	out.len = vl
+	return true
 end
 
 function span_eq_lit(a: *const u8, alen: usize, b: *const u8, blen: usize): bool
@@ -83,19 +153,45 @@ function norm_eq_lower(a: *const u8, alen: usize, target_lower: *const u8, tlen:
 	return ti == tlen
 end
 
-function append_bytes(dst: *u8, pos: usize, cap: usize, src: *const u8, len: usize): usize
-	local p: usize = pos
-	local i: usize = 0
-	while i < len and p < cap do
-		dst[p] = src[i]
-		p += 1
-		i += 1
-	end
-	return p
+function fw_init(w: *FmtWriter, dst: *u8, cap: usize)
+	w.dst = dst
+	w.pos = 0
+	w.cap = cap
+	w.overflow = false
 end
 
-function append_u64(dst: *u8, pos: usize, cap: usize, val: u64): usize
+function fw_byte(w: *FmtWriter, b: u8)
+	if w.overflow then
+		return
+	end
+	if w.pos >= w.cap then
+		w.overflow = true
+		return
+	end
+	w.dst[w.pos] = b
+	w.pos += 1
+end
+
+function fw_bytes(w: *FmtWriter, src: *const u8, len: usize)
+	if w.overflow then
+		return
+	end
+	if len > w.cap - w.pos then
+		w.overflow = true
+		return
+	end
+	if len > 0 then
+		smem.copy(&w.dst[w.pos], src, len)
+		w.pos += len
+	end
+end
+
+function fw_u64(w: *FmtWriter, val: u64)
+	if w.overflow then
+		return
+	end
 	local tmp: [24]u8
+	local rev: [24]u8
 	local n: usize = 0
 	local v: u64 = val
 	if v == 0 then
@@ -109,26 +205,52 @@ function append_u64(dst: *u8, pos: usize, cap: usize, val: u64): usize
 			v = v / 10
 		end
 	end
-	local p: usize = pos
-	while n > 0 and p < cap do
-		n -= 1
-		dst[p] = tmp[n]
-		p += 1
+	local i: usize = 0
+	while i < n do
+		rev[i] = tmp[n - 1 - i]
+		i += 1
 	end
-	return p
+	fw_bytes(w, &rev[0] as *const u8, n)
 end
 
-function append_i64(dst: *u8, pos: usize, cap: usize, val: i64): usize
-	local p: usize = pos
+function fw_i64(w: *FmtWriter, val: i64)
 	if val < 0 then
-		if p < cap then
-			dst[p] = '-' as u8
-			p += 1
-		end
+		fw_byte(w, '-' as u8)
 		local mag: u64 = (0 as u64) - (val as u64)
-		return append_u64(dst, p, cap, mag)
+		fw_u64(w, mag)
+		return
 	end
-	return append_u64(dst, p, cap, val as u64)
+	fw_u64(w, val as u64)
+end
+
+function fw_escaped_str(w: *FmtWriter, src: *const u8, len: usize)
+	local i: usize = 0
+	while i < len and not w.overflow do
+		local c: u8 = src[i]
+		if c == ('"' as u8) then
+			fw_bytes(w, "\\\"", 2)
+		elseif c == ('\\' as u8) then
+			fw_bytes(w, "\\\\", 2)
+		elseif c == (10 as u8) then
+			fw_bytes(w, "\\n", 2)
+		elseif c == (13 as u8) then
+			fw_bytes(w, "\\r", 2)
+		elseif c == (9 as u8) then
+			fw_bytes(w, "\\t", 2)
+		elseif c < (32 as u8) or c == (127 as u8) then
+			local uesc: [6]u8
+			uesc[0] = '\\' as u8
+			uesc[1] = 'u' as u8
+			uesc[2] = '0' as u8
+			uesc[3] = '0' as u8
+			uesc[4] = hex_digit_upper(c >> 4)
+			uesc[5] = hex_digit_upper(c & 15)
+			fw_bytes(w, &uesc[0] as *const u8, 6)
+		else
+			fw_byte(w, c)
+		end
+		i += 1
+	end
 end
 
 // ============================================================================
@@ -225,8 +347,9 @@ export function scenario_parse_toml(
 
 	// section: 0 = root, 1 = [vapor], 2 = [[move]], 3 = other
 	local section: u32 = 0
+	local container_depth: u32 = 0
 	local cur_idx: u32 = 0xFFFFFFFF
-	local unesc: [64]u8
+	local unesc: [128]u8
 
 	while true do
 		local kind: i64 = toml.next(&p, &ev)
@@ -239,6 +362,25 @@ export function scenario_parse_toml(
 		if kind == (toml.TOML_KV_FLOAT as i64) then
 			// Hard-reject floating point for strict integer determinism!
 			return vt.VAPOR_ERR_FLOAT_REJECTED
+		end
+
+		// Track container nesting depth and reject unexpected arrays / inline tables in root, [vapor], [[move]]
+		if kind == (toml.TOML_ARRAY_BEGIN as i64) or kind == (toml.TOML_INLINE_TABLE_BEGIN as i64) then
+			if section ~= 3 then
+				return vt.VAPOR_ERR_PARSE
+			end
+			container_depth += 1
+			continue
+		elseif kind == (toml.TOML_ARRAY_END as i64) or kind == (toml.TOML_INLINE_TABLE_END as i64) then
+			if container_depth == 0 or section ~= 3 then
+				return vt.VAPOR_ERR_PARSE
+			end
+			container_depth -= 1
+			continue
+		end
+
+		if container_depth > 0 then
+			continue
 		end
 
 		local kp: *const u8 = ev.key_ptr as *const u8
@@ -259,41 +401,43 @@ export function scenario_parse_toml(
 				cfg.move_count += 1
 				vt.move_init(&moves[cur_idx])
 				moves[cur_idx].order_idx = cur_idx
+				moves[cur_idx].flags = vt.MOVE_FLAG_AUTO_SEED
 				section = 2
 			else
 				section = 3
 			end
+		elseif section == 0 then
+			// Reject unexpected root-level keys outside [vapor] / [[move]]
+			return vt.VAPOR_ERR_PARSE
 		elseif section == 1 then
 			// [vapor] section
 			if kind == (toml.TOML_KV_STR as i64) and span_eq_lit(kp, kl, "name", 4) then
-				local vp: *const u8 = ev.val_ptr as *const u8
-				local vl: usize = ev.val_len as usize
-				local ulen, uok = toml.unescape(vp, vl, &unesc[0], 63)
-				local sp: *const u8 = vp
-				local sl: usize = vl
-				if uok then
-					sp = &unesc[0] as *const u8
-					sl = ulen
+				local s: StrSpan
+				if not decode_toml_str(src, ev.val_ptr as *const u8, ev.val_len as usize, &unesc[0], 128, &s) then
+					return vt.VAPOR_ERR_PARSE
 				end
+				local sl: usize = s.len
 				if sl > SCENARIO_NAME_CAP then
 					sl = SCENARIO_NAME_CAP
 				end
 				if sl > 0 then
-					smem.copy(&cfg.name[0], sp, sl)
+					smem.copy(&cfg.name[0], s.ptr, sl)
 				end
 				cfg.name_len = sl as u32
 			elseif kind == (toml.TOML_KV_INT as i64) then
 				if span_eq_lit(kp, kl, "seed", 4) then
 					cfg.seed = ev.int_val as u64
 				elseif span_eq_lit(kp, kl, "seeds", 5) then
-					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					if not check_u32(ev.int_val) then return vt.VAPOR_ERR_PARSE end
 					cfg.seeds = ev.int_val as u32
 				elseif span_eq_lit(kp, kl, "steps", 5) then
-					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					if not check_u32(ev.int_val) then return vt.VAPOR_ERR_PARSE end
 					cfg.steps = ev.int_val as u32
 				elseif span_eq_lit(kp, kl, "step_ms", 7) then
-					if ev.int_val <= 0 then return vt.VAPOR_ERR_PARSE end
+					if ev.int_val <= 0 or ev.int_val > 0xFFFFFFFF then return vt.VAPOR_ERR_PARSE end
 					cfg.step_ms = ev.int_val as u32
+				else
+					return vt.VAPOR_ERR_PARSE
 				end
 			elseif kind == (toml.TOML_KV_BOOL as i64) then
 				if span_eq_lit(kp, kl, "shrink", 6) then
@@ -302,63 +446,71 @@ export function scenario_parse_toml(
 					else
 						cfg.shrink = 0
 					end
+				else
+					return vt.VAPOR_ERR_PARSE
 				end
+			else
+				return vt.VAPOR_ERR_PARSE
 			end
 		elseif section == 2 and cur_idx ~= 0xFFFFFFFF then
 			// [[move]] section
 			local mv: *vt.VaporMove = &moves[cur_idx]
 			if kind == (toml.TOML_KV_STR as i64) then
-				local vp: *const u8 = ev.val_ptr as *const u8
-				local vl: usize = ev.val_len as usize
-				local ulen, uok = toml.unescape(vp, vl, &unesc[0], 63)
-				local sp: *const u8 = vp
-				local sl: usize = vl
-				if uok then
-					sp = &unesc[0] as *const u8
-					sl = ulen
+				local s: StrSpan
+				if not decode_toml_str(src, ev.val_ptr as *const u8, ev.val_len as usize, &unesc[0], 128, &s) then
+					return vt.VAPOR_ERR_PARSE
 				end
 				if span_eq_lit(kp, kl, "name", 4) then
-					local mk: u32 = move_from_name(sp, sl)
+					local mk: u32 = move_from_name(s.ptr, s.len)
 					if mk == vt.MOVE_NONE then
 						return vt.VAPOR_ERR_PARSE
 					end
 					mv.kind = mk
 				elseif span_eq_lit(kp, kl, "target", 6) then
-					if norm_eq_lower(sp, sl, "all", 3) then
+					if norm_eq_lower(s.ptr, s.len, "all", 3) then
 						mv.target_node = vt.NODE_ALL
 					else
 						return vt.VAPOR_ERR_PARSE
 					end
+				else
+					return vt.VAPOR_ERR_PARSE
 				end
 			elseif kind == (toml.TOML_KV_INT as i64) then
 				if span_eq_lit(kp, kl, "at_step", 7) then
-					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					if not check_u32(ev.int_val) then return vt.VAPOR_ERR_PARSE end
 					mv.at_step = ev.int_val as u32
 				elseif span_eq_lit(kp, kl, "target", 6) then
 					if ev.int_val < 0 then
 						mv.target_node = vt.NODE_ALL
 					else
+						if ev.int_val > 0xFFFFFFFF then return vt.VAPOR_ERR_PARSE end
 						mv.target_node = ev.int_val as u32
 					end
 				elseif span_eq_lit(kp, kl, "cap", 3) then
-					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					if not check_u32(ev.int_val) then return vt.VAPOR_ERR_PARSE end
 					mv.cap_id = ev.int_val as u32
 				elseif span_eq_lit(kp, kl, "intensity", 9) then
 					if ev.int_val < 0 or ev.int_val > 100 then return vt.VAPOR_ERR_PARSE end
 					mv.intensity_pct = ev.int_val as u32
 				elseif span_eq_lit(kp, kl, "duration", 8) then
-					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					if not check_u32(ev.int_val) then return vt.VAPOR_ERR_PARSE end
 					mv.duration_steps = ev.int_val as u32
 				elseif span_eq_lit(kp, kl, "latency_ms", 10) then
-					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					if ev.int_val < 0 or ev.int_val > 9000000000000 then return vt.VAPOR_ERR_PARSE end
 					mv.param_i64 = ev.int_val * 1000000
+				elseif span_eq_lit(kp, kl, "latency_ns", 10) then
+					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					mv.param_i64 = ev.int_val
 				elseif span_eq_lit(kp, kl, "skew_ms", 7) then
+					if ev.int_val < -9000000000000 or ev.int_val > 9000000000000 then return vt.VAPOR_ERR_PARSE end
 					mv.param_i64 = ev.int_val * 1000000
+				elseif span_eq_lit(kp, kl, "skew_ns", 7) then
+					mv.param_i64 = ev.int_val
 				elseif span_eq_lit(kp, kl, "crash_write", 11) then
-					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					if not check_u32(ev.int_val) then return vt.VAPOR_ERR_PARSE end
 					mv.param_u32 = ev.int_val as u32
 				elseif span_eq_lit(kp, kl, "copies", 6) then
-					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					if not check_u32(ev.int_val) then return vt.VAPOR_ERR_PARSE end
 					mv.param_u32 = ev.int_val as u32
 				elseif span_eq_lit(kp, kl, "err_code", 8) then
 					mv.param_i64 = ev.int_val
@@ -366,18 +518,27 @@ export function scenario_parse_toml(
 					mv.param_i64 = ev.int_val
 				elseif span_eq_lit(kp, kl, "move_seed", 9) then
 					mv.move_seed = ev.int_val as u64
+					mv.flags = mv.flags & (~vt.MOVE_FLAG_AUTO_SEED)
+				else
+					return vt.VAPOR_ERR_PARSE
 				end
+			else
+				return vt.VAPOR_ERR_PARSE
 			end
 		end
 	end
 
-	// Validate every parsed move has a valid kind and deterministic fallback move_seed
+	if container_depth ~= 0 then
+		return vt.VAPOR_ERR_PARSE
+	end
+
+	// Validate every parsed move has a valid kind and derive deterministic move_seed when omitted
 	local i: u32 = 0
 	while i < cfg.move_count do
 		if moves[i].kind == vt.MOVE_NONE then
 			return vt.VAPOR_ERR_PARSE
 		end
-		if moves[i].move_seed == 0 then
+		if (moves[i].flags & vt.MOVE_FLAG_AUTO_SEED) ~= 0 then
 			moves[i].move_seed = vt.splitmix64_mix((cfg.seed ^ vt.DOMAIN_MOVE) + (i as u64))
 		end
 		i += 1
@@ -465,7 +626,7 @@ export function scenario_generate_swarm(
 
 		count += 1
 		local adv: u32 = (vt.rng_range(&rng, (stride as u64) + 1) as u32) + 1
-		step += adv
+		step = vt.sat_add_u32(step, adv)
 	end
 
 	return count
@@ -500,9 +661,13 @@ function test_candidate(
 end
 
 function copy_moves(dst: *vt.VaporMove, src: *const vt.VaporMove, count: u32)
-	if count > 0 then
-		smem.copy(dst as *u8, src as *const u8, (count as usize) * sizeof(vt.VaporMove))
+	if count > 0 and (dst as u64) ~= (src as u64) then
+		smem.move(dst as *u8, src as *const u8, (count as usize) * sizeof(vt.VaporMove))
 	end
+end
+
+function budget_exhausted(iters: u32, max_iters: u32): bool
+	return max_iters > 0 and iters >= max_iters
 end
 
 export function scenario_shrink(
@@ -513,6 +678,9 @@ export function scenario_shrink(
 	out_result: *vt.VaporResult
 ): i32
 	if (eng as u64) == 0 or (plan as u64) == 0 or (plan.in_moves as u64) == 0 or (plan.out_moves as u64) == 0 or (plan.scratch_moves as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if (plan.out_moves as u64) == (plan.scratch_moves as u64) then
 		return vt.VAPOR_ERR_INVAL
 	end
 
@@ -541,9 +709,11 @@ export function scenario_shrink(
 	local cur: *vt.VaporMove = plan.out_moves
 	local scr: *vt.VaporMove = plan.scratch_moves
 	local cand_res: vt.VaporResult
+	local iters: u32 = 0
 
 	// Quick check: does empty schedule already trigger the exact same bug?
-	if cur_n > 0 then
+	if cur_n > 0 and not budget_exhausted(iters, plan.max_iters) then
+		iters += 1
 		if test_candidate(eng, seed, steps, scr, 0, &cand_res) then
 			if matches_sig(&cand_res, target_kind, target_cap, target_code) then
 				cur_n = 0
@@ -553,20 +723,21 @@ export function scenario_shrink(
 
 	// Pass 1: Classic Zeller ddmin (chunks + complements)
 	local gran: u32 = 2
-	while cur_n > 1 do
+	while cur_n > 1 and not budget_exhausted(iters, plan.max_iters) do
 		if gran > cur_n then
 			gran = cur_n
 		end
 		local reduced: bool = false
 
-		// 1a. Try single chunks (subsets)
+		// 1a. Try single chunks (subsets) using overflow-safe u64 math
 		local ci: u32 = 0
-		while ci < gran do
-			local lo: u32 = (ci * cur_n) / gran
-			local hi: u32 = ((ci + 1) * cur_n) / gran
+		while ci < gran and not budget_exhausted(iters, plan.max_iters) do
+			local lo: u32 = (((ci as u64) * (cur_n as u64)) / (gran as u64)) as u32
+			local hi: u32 = ((((ci as u64) + 1) * (cur_n as u64)) / (gran as u64)) as u32
 			local clen: u32 = hi - lo
 			if clen > 0 and clen < cur_n then
 				copy_moves(scr, &cur[lo], clen)
+				iters += 1
 				if test_candidate(eng, seed, steps, scr, clen, &cand_res) then
 					if matches_sig(&cand_res, target_kind, target_cap, target_code) then
 						copy_moves(cur, scr, clen)
@@ -585,9 +756,9 @@ export function scenario_shrink(
 
 		// 1b. Try complements (removing chunk ci)
 		ci = 0
-		while ci < gran do
-			local lo: u32 = (ci * cur_n) / gran
-			local hi: u32 = ((ci + 1) * cur_n) / gran
+		while ci < gran and not budget_exhausted(iters, plan.max_iters) do
+			local lo: u32 = (((ci as u64) * (cur_n as u64)) / (gran as u64)) as u32
+			local hi: u32 = ((((ci as u64) + 1) * (cur_n as u64)) / (gran as u64)) as u32
 			local comp_n: u32 = cur_n - (hi - lo)
 			if comp_n > 0 and comp_n < cur_n then
 				if lo > 0 then
@@ -596,6 +767,7 @@ export function scenario_shrink(
 				if hi < cur_n then
 					copy_moves(&scr[lo], &cur[hi], cur_n - hi)
 				end
+				iters += 1
 				if test_candidate(eng, seed, steps, scr, comp_n, &cand_res) then
 					if matches_sig(&cand_res, target_kind, target_cap, target_code) then
 						copy_moves(cur, scr, comp_n)
@@ -616,24 +788,25 @@ export function scenario_shrink(
 			continue
 		end
 
-		if gran < cur_n then
-			gran = gran * 2
-			if gran > cur_n then
-				gran = cur_n
-			end
-		else
+		if gran >= cur_n then
 			break
+		end
+		local next_gran: u64 = (gran as u64) * 2
+		if next_gran > (cur_n as u64) then
+			gran = cur_n
+		else
+			gran = next_gran as u32
 		end
 	end
 
 	// Pass 1b: Pair-aware deletion (e.g. removing (cause, cure) pairs together) + 1-element sweep
 	local pair_progress: bool = true
-	while pair_progress and cur_n > 1 do
+	while pair_progress and cur_n > 1 and not budget_exhausted(iters, plan.max_iters) do
 		pair_progress = false
 		local i: u32 = 0
-		while i < cur_n and not pair_progress do
+		while i < cur_n and not pair_progress and not budget_exhausted(iters, plan.max_iters) do
 			local j: u32 = i + 1
-			while j < cur_n do
+			while j < cur_n and not budget_exhausted(iters, plan.max_iters) do
 				local out_k: u32 = 0
 				local m: u32 = 0
 				while m < cur_n do
@@ -643,6 +816,7 @@ export function scenario_shrink(
 					end
 					m += 1
 				end
+				iters += 1
 				if test_candidate(eng, seed, steps, scr, out_k, &cand_res) then
 					if matches_sig(&cand_res, target_kind, target_cap, target_code) then
 						copy_moves(cur, scr, out_k)
@@ -659,15 +833,16 @@ export function scenario_shrink(
 
 	// Pass 2: Intensity & duration minimization on surviving moves
 	local mi: u32 = 0
-	while mi < cur_n do
+	while mi < cur_n and not budget_exhausted(iters, plan.max_iters) do
 		// Binary search intensity_pct downward toward 0
 		if cur[mi].intensity_pct > 0 then
 			local orig_int: u32 = cur[mi].intensity_pct
 			local lo: u32 = 0
 			local hi: u32 = orig_int
-			while lo < hi do
+			while lo < hi and not budget_exhausted(iters, plan.max_iters) do
 				local mid: u32 = lo + ((hi - lo) >> 1)
 				cur[mi].intensity_pct = mid
+				iters += 1
 				if test_candidate(eng, seed, steps, cur, cur_n, &cand_res) and matches_sig(&cand_res, target_kind, target_cap, target_code) then
 					hi = mid
 				else
@@ -677,13 +852,17 @@ export function scenario_shrink(
 			cur[mi].intensity_pct = hi
 		end
 
-		// Binary search duration_steps downward toward 0
-		if cur[mi].duration_steps > 0 then
+		// Binary search duration_steps downward (keep lo_d = 1 for cause moves so transient faults never become permanent duration=0!)
+		if cur[mi].duration_steps > 0 and not budget_exhausted(iters, plan.max_iters) then
 			local lo_d: u32 = 0
+			if vt.move_is_cause(cur[mi].kind) then
+				lo_d = 1
+			end
 			local hi_d: u32 = cur[mi].duration_steps
-			while lo_d < hi_d do
+			while lo_d < hi_d and not budget_exhausted(iters, plan.max_iters) do
 				local mid_d: u32 = lo_d + ((hi_d - lo_d) >> 1)
 				cur[mi].duration_steps = mid_d
+				iters += 1
 				if test_candidate(eng, seed, steps, cur, cur_n, &cand_res) and matches_sig(&cand_res, target_kind, target_cap, target_code) then
 					hi_d = mid_d
 				else
@@ -722,7 +901,7 @@ export function scenario_shrink(
 end
 
 // ============================================================================
-// Reproducible repro.toml Formatter
+// Reproducible repro.toml Formatter (Escape-Safe, Zero Silent Truncation)
 // ============================================================================
 
 export function scenario_format_toml(
@@ -735,91 +914,109 @@ export function scenario_format_toml(
 	if (cfg as u64) == 0 or (dst as u64) == 0 or cap == 0 then
 		return 0
 	end
-	local p: usize = 0
-	p = append_bytes(dst, p, cap, "# VAPOR Minimal Reproducible Counterexample\n[vapor]\nname = \"", 60)
+	local w: FmtWriter
+	fw_init(&w, dst, cap)
+
+	fw_bytes(&w, "# VAPOR Minimal Reproducible Counterexample\n[vapor]\nname = \"", 60)
 	if cfg.name_len > 0 then
 		local nl: usize = cfg.name_len as usize
 		if nl > SCENARIO_NAME_CAP then nl = SCENARIO_NAME_CAP end
-		p = append_bytes(dst, p, cap, &cfg.name[0] as *const u8, nl)
+		fw_escaped_str(&w, &cfg.name[0] as *const u8, nl)
 	else
-		p = append_bytes(dst, p, cap, "repro", 5)
+		fw_bytes(&w, "repro", 5)
 	end
-	p = append_bytes(dst, p, cap, "\"\nseed = ", 9)
-	p = append_u64(dst, p, cap, cfg.seed)
-	p = append_bytes(dst, p, cap, "\nsteps = ", 9)
-	p = append_u64(dst, p, cap, cfg.steps as u64)
-	p = append_bytes(dst, p, cap, "\nstep_ms = ", 11)
+	fw_bytes(&w, "\"\nseed = ", 9)
+	fw_u64(&w, cfg.seed)
+	fw_bytes(&w, "\nseeds = ", 9)
+	local sds: u64 = cfg.seeds as u64
+	if sds == 0 then sds = 1 end
+	fw_u64(&w, sds)
+	fw_bytes(&w, "\nsteps = ", 9)
+	fw_u64(&w, cfg.steps as u64)
+	fw_bytes(&w, "\nstep_ms = ", 11)
 	local sms: u64 = cfg.step_ms as u64
 	if sms == 0 then sms = 1 end
-	p = append_u64(dst, p, cap, sms)
-	p = append_bytes(dst, p, cap, "\nshrink = false\n", 16)
+	fw_u64(&w, sms)
+	fw_bytes(&w, "\nshrink = false\n", 16)
 
 	local i: u32 = 0
-	while i < move_count do
+	while i < move_count and not w.overflow do
 		local mv: *const vt.VaporMove = &moves[i]
-		p = append_bytes(dst, p, cap, "\n[[move]]\nat_step = ", 20)
-		p = append_u64(dst, p, cap, mv.at_step as u64)
-		p = append_bytes(dst, p, cap, "\nname = \"", 9)
+		fw_bytes(&w, "\n[[move]]\nat_step = ", 20)
+		fw_u64(&w, mv.at_step as u64)
+		fw_bytes(&w, "\nname = \"", 9)
 		local mlen: usize = 0
 		local mptr: *const u8 = move_name(mv.kind, &mlen)
-		p = append_bytes(dst, p, cap, mptr, mlen)
-		p = append_bytes(dst, p, cap, "\"\n", 2)
+		fw_bytes(&w, mptr, mlen)
+		fw_bytes(&w, "\"\n", 2)
 
 		if mv.target_node ~= vt.NODE_ALL then
-			p = append_bytes(dst, p, cap, "target = ", 9)
-			p = append_u64(dst, p, cap, mv.target_node as u64)
-			p = append_bytes(dst, p, cap, "\n", 1)
+			fw_bytes(&w, "target = ", 9)
+			fw_u64(&w, mv.target_node as u64)
+			fw_bytes(&w, "\n", 1)
 		end
 		if mv.cap_id ~= vt.CAP_ID_ALL then
-			p = append_bytes(dst, p, cap, "cap = ", 6)
-			p = append_u64(dst, p, cap, mv.cap_id as u64)
-			p = append_bytes(dst, p, cap, "\n", 1)
+			fw_bytes(&w, "cap = ", 6)
+			fw_u64(&w, mv.cap_id as u64)
+			fw_bytes(&w, "\n", 1)
 		end
 		if mv.intensity_pct > 0 then
-			p = append_bytes(dst, p, cap, "intensity = ", 12)
-			p = append_u64(dst, p, cap, mv.intensity_pct as u64)
-			p = append_bytes(dst, p, cap, "\n", 1)
+			fw_bytes(&w, "intensity = ", 12)
+			fw_u64(&w, mv.intensity_pct as u64)
+			fw_bytes(&w, "\n", 1)
 		end
 		if mv.duration_steps > 0 then
-			p = append_bytes(dst, p, cap, "duration = ", 11)
-			p = append_u64(dst, p, cap, mv.duration_steps as u64)
-			p = append_bytes(dst, p, cap, "\n", 1)
+			fw_bytes(&w, "duration = ", 11)
+			fw_u64(&w, mv.duration_steps as u64)
+			fw_bytes(&w, "\n", 1)
 		end
 		if mv.kind == vt.MOVE_TRICK_ROOM and mv.param_i64 ~= 0 then
-			p = append_bytes(dst, p, cap, "skew_ms = ", 10)
-			p = append_i64(dst, p, cap, mv.param_i64 / 1000000)
-			p = append_bytes(dst, p, cap, "\n", 1)
+			if (mv.param_i64 % 1000000) == 0 then
+				fw_bytes(&w, "skew_ms = ", 10)
+				fw_i64(&w, mv.param_i64 / 1000000)
+			else
+				fw_bytes(&w, "skew_ns = ", 10)
+				fw_i64(&w, mv.param_i64)
+			end
+			fw_bytes(&w, "\n", 1)
 		elseif (mv.kind == vt.MOVE_CONFUSE_RAY or mv.kind == vt.MOVE_SPIKES or mv.kind == vt.MOVE_SANDSTORM) and mv.param_i64 > 0 then
-			p = append_bytes(dst, p, cap, "latency_ms = ", 13)
-			p = append_i64(dst, p, cap, mv.param_i64 / 1000000)
-			p = append_bytes(dst, p, cap, "\n", 1)
+			if (mv.param_i64 % 1000000) == 0 then
+				fw_bytes(&w, "latency_ms = ", 13)
+				fw_i64(&w, mv.param_i64 / 1000000)
+			else
+				fw_bytes(&w, "latency_ns = ", 13)
+				fw_i64(&w, mv.param_i64)
+			end
+			fw_bytes(&w, "\n", 1)
 		elseif mv.kind == vt.MOVE_WHIRLPOOL and mv.param_i64 ~= 0 then
-			p = append_bytes(dst, p, cap, "mask = ", 7)
-			p = append_i64(dst, p, cap, mv.param_i64)
-			p = append_bytes(dst, p, cap, "\n", 1)
+			fw_bytes(&w, "mask = ", 7)
+			fw_i64(&w, mv.param_i64)
+			fw_bytes(&w, "\n", 1)
 		elseif mv.kind == vt.MOVE_DISABLE and mv.param_i64 ~= 0 then
-			p = append_bytes(dst, p, cap, "err_code = ", 11)
-			p = append_i64(dst, p, cap, mv.param_i64)
-			p = append_bytes(dst, p, cap, "\n", 1)
+			fw_bytes(&w, "err_code = ", 11)
+			fw_i64(&w, mv.param_i64)
+			fw_bytes(&w, "\n", 1)
 		end
 		if mv.kind == vt.MOVE_DOUBLE_TEAM and mv.param_u32 > 0 then
-			p = append_bytes(dst, p, cap, "copies = ", 9)
-			p = append_u64(dst, p, cap, mv.param_u32 as u64)
-			p = append_bytes(dst, p, cap, "\n", 1)
+			fw_bytes(&w, "copies = ", 9)
+			fw_u64(&w, mv.param_u32 as u64)
+			fw_bytes(&w, "\n", 1)
 		elseif mv.kind == vt.MOVE_WILL_O_WISP and mv.param_u32 > 0 then
-			p = append_bytes(dst, p, cap, "crash_write = ", 14)
-			p = append_u64(dst, p, cap, mv.param_u32 as u64)
-			p = append_bytes(dst, p, cap, "\n", 1)
+			fw_bytes(&w, "crash_write = ", 14)
+			fw_u64(&w, mv.param_u32 as u64)
+			fw_bytes(&w, "\n", 1)
 		end
-		if mv.move_seed ~= 0 then
-			p = append_bytes(dst, p, cap, "move_seed = ", 12)
-			p = append_u64(dst, p, cap, mv.move_seed)
-			p = append_bytes(dst, p, cap, "\n", 1)
-		end
+		// Always emit explicit move_seed (including 0) for exact reproducibility
+		fw_bytes(&w, "move_seed = ", 12)
+		fw_u64(&w, mv.move_seed)
+		fw_bytes(&w, "\n", 1)
 		i += 1
 	end
 
-	return p
+	if w.overflow then
+		return 0
+	end
+	return w.pos
 end
 
 end

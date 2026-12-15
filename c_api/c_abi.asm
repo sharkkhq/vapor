@@ -21,6 +21,8 @@ alias vapor_engine_register_net     = capi.vapor_engine_register_net
 alias vapor_engine_register_storage = capi.vapor_engine_register_storage
 alias vapor_engine_register_clock   = capi.vapor_engine_register_clock
 alias vapor_engine_schedule_event   = capi.vapor_engine_schedule_event
+alias vapor_engine_peek_ns          = capi.vapor_engine_peek_ns
+alias vapor_engine_pop_event        = capi.vapor_engine_pop_event
 alias vapor_engine_reset_all        = capi.vapor_engine_reset_all
 alias vapor_engine_apply_move       = capi.vapor_engine_apply_move
 alias vapor_engine_run_steps        = capi.vapor_engine_run_steps
@@ -59,6 +61,10 @@ alias vapor_scenario_generate_swarm = capi.vapor_scenario_generate_swarm
 alias vapor_scenario_shrink         = capi.vapor_scenario_shrink
 alias vapor_scenario_format_toml    = capi.vapor_scenario_format_toml
 
+alias vapor_rng_seed                = capi.vapor_rng_seed
+alias vapor_rng_derive              = capi.vapor_rng_derive
+alias vapor_rng_next_u64            = capi.vapor_rng_next_u64
+alias vapor_rng_range               = capi.vapor_rng_range
 alias vapor_hash_mix_u64            = capi.vapor_hash_mix_u64
 alias vapor_hash_bytes              = capi.vapor_hash_bytes
 
@@ -70,6 +76,8 @@ export vapor_engine_register_net, function
 export vapor_engine_register_storage, function
 export vapor_engine_register_clock, function
 export vapor_engine_schedule_event, function
+export vapor_engine_peek_ns, function
+export vapor_engine_pop_event, function
 export vapor_engine_reset_all, function
 export vapor_engine_apply_move, function
 export vapor_engine_run_steps, function
@@ -108,6 +116,10 @@ export vapor_scenario_generate_swarm, function
 export vapor_scenario_shrink, function
 export vapor_scenario_format_toml, function
 
+export vapor_rng_seed, function
+export vapor_rng_derive, function
+export vapor_rng_next_u64, function
+export vapor_rng_range, function
 export vapor_hash_mix_u64, function
 export vapor_hash_bytes, function
 

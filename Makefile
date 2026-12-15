@@ -79,6 +79,7 @@ tests/multiwire_vapor_test.asm: tests/multiwire_vapor_test.hydro $(VAPOR_MODS) v
 check: $(VAPOR_DEPS) c_api/c_api.asm cli/vapor_cli.asm tests/test_core.asm
 	$(SAPPHIRE) check --emit exe --prune --target sysv_x64,aapcs64,darwin_a64 --contracts tests/exe_smoke.asm
 	$(SAPPHIRE) check --target sysv_x64,aapcs64,darwin_a64 --contracts tests/host_test.asm
+	$(SAPPHIRE) check --check-unemitted --target sysv_x64,aapcs64,darwin_a64 --contracts -I . -I $(SAPPHIRE_INC) c_api/c_api.asm
 	$(SAPPHIRE) check --emit obj --prune --target sysv_x64,aapcs64,darwin_a64 --contracts -I . -I $(SAPPHIRE_INC) c_api/c_abi.asm
 	$(SAPPHIRE) check --target sysv_x64,aapcs64,darwin_a64 --contracts cli/vapor_host.asm
 

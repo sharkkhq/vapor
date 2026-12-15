@@ -39,7 +39,11 @@ end
 export function clock_init(clk: *VaporClock, nodes: *VaporClockNode, node_cap: u32)
 	smem.zero(clk as *u8, sizeof(VaporClock))
 	clk.nodes = nodes
-	clk.node_cap = node_cap
+	if (nodes as u64) == 0 then
+		clk.node_cap = 0
+	else
+		clk.node_cap = node_cap
+	end
 	clock_reset(clk)
 end
 
@@ -59,11 +63,11 @@ export function clock_now_ns(clk: *const VaporClock, causal_now_ns: u64, node: u
 	if node < clk.node_cap and clk.nodes[node].frozen ~= 0 then
 		return clk.nodes[node].frozen_ns
 	end
-	local t: u64 = vt.sat_add_u64_i64(causal_now_ns, clk.global_skew_ns)
+	local total_skew: i64 = clk.global_skew_ns
 	if node < clk.node_cap then
-		t = vt.sat_add_u64_i64(t, clk.nodes[node].skew_ns)
+		total_skew = vt.sat_add_i64(total_skew, clk.nodes[node].skew_ns)
 	end
-	return t
+	return vt.sat_add_u64_i64(causal_now_ns, total_skew)
 end
 
 export function clock_apply_move(clk: *VaporClock, mv: *const vt.VaporMove, causal_now_ns: u64): i32
@@ -82,11 +86,13 @@ export function clock_apply_move(clk: *VaporClock, mv: *const vt.VaporMove, caus
 				local i: u32 = 0
 				while i < clk.node_cap do
 					clk.nodes[i].frozen = 0
+					clk.nodes[i].frozen_ns = 0
 					clk.nodes[i].freeze_until_step = 0
 					i += 1
 				end
 			elseif mv.target_node < clk.node_cap then
 				clk.nodes[mv.target_node].frozen = 0
+				clk.nodes[mv.target_node].frozen_ns = 0
 				clk.nodes[mv.target_node].freeze_until_step = 0
 			end
 		end
@@ -106,7 +112,7 @@ export function clock_apply_move(clk: *VaporClock, mv: *const vt.VaporMove, caus
 		if not is_safeguarded(clk) then
 			local until_st: u32 = 0
 			if mv.duration_steps > 0 then
-				until_st = clk.cur_step + mv.duration_steps
+				until_st = vt.sat_add_u32(clk.cur_step, mv.duration_steps)
 			end
 			if mv.target_node == vt.NODE_ALL then
 				local i: u32 = 0
@@ -128,12 +134,14 @@ export function clock_apply_move(clk: *VaporClock, mv: *const vt.VaporMove, caus
 			local i: u32 = 0
 			while i < clk.node_cap do
 				clk.nodes[i].frozen = 0
+				clk.nodes[i].frozen_ns = 0
 				clk.nodes[i].freeze_until_step = 0
 				clk.nodes[i].skew_ns = 0
 				i += 1
 			end
 		elseif mv.target_node < clk.node_cap then
 			clk.nodes[mv.target_node].frozen = 0
+			clk.nodes[mv.target_node].frozen_ns = 0
 			clk.nodes[mv.target_node].freeze_until_step = 0
 			clk.nodes[mv.target_node].skew_ns = 0
 		end
@@ -141,6 +149,7 @@ export function clock_apply_move(clk: *VaporClock, mv: *const vt.VaporMove, caus
 		local i: u32 = 0
 		while i < clk.node_cap do
 			clk.nodes[i].frozen = 0
+			clk.nodes[i].frozen_ns = 0
 			clk.nodes[i].freeze_until_step = 0
 			i += 1
 		end
@@ -150,28 +159,30 @@ export function clock_apply_move(clk: *VaporClock, mv: *const vt.VaporMove, caus
 		while i < clk.node_cap do
 			clk.nodes[i].skew_ns = 0
 			clk.nodes[i].frozen = 0
+			clk.nodes[i].frozen_ns = 0
 			clk.nodes[i].freeze_until_step = 0
 			i += 1
 		end
 	elseif k == vt.MOVE_SAFEGUARD then
 		local dur: u32 = mv.duration_steps
 		if dur == 0 then dur = 1 end
-		clk.safeguard_until_step = clk.cur_step + dur
+		clk.safeguard_until_step = vt.sat_add_u32(clk.cur_step, dur)
 	end
 	return vt.VAPOR_OK
 end
 
 export function clock_step(clk: *VaporClock, now_ns: u64): i32
 	clk.last_now_ns = now_ns
-	clk.cur_step += 1
 	local i: u32 = 0
 	while i < clk.node_cap do
 		if clk.nodes[i].freeze_until_step ~= 0 and clk.cur_step >= clk.nodes[i].freeze_until_step then
 			clk.nodes[i].frozen = 0
+			clk.nodes[i].frozen_ns = 0
 			clk.nodes[i].freeze_until_step = 0
 		end
 		i += 1
 	end
+	clk.cur_step = vt.sat_add_u32(clk.cur_step, 1)
 	return vt.VAPOR_OK
 end
 
@@ -186,7 +197,10 @@ export function clock_snap_hash(clk: *const VaporClock): u64
 	local i: u32 = 0
 	while i < clk.node_cap do
 		h = vt.hash_mix_u64(h, clk.nodes[i].skew_ns as u64)
-		h = vt.hash_mix_u64(h, ((clk.nodes[i].frozen as u64) << 56) ^ clk.nodes[i].frozen_ns)
+		h = vt.hash_mix_u64(h, clk.nodes[i].frozen as u64)
+		if clk.nodes[i].frozen ~= 0 then
+			h = vt.hash_mix_u64(h, clk.nodes[i].frozen_ns)
+		end
 		i += 1
 	end
 	return h

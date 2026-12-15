@@ -31,8 +31,9 @@ struct VaporEngine, layout=c
     fail_cap_id: u32
     fail_inv_code: u32 // hydro: i32
     fail_step: u32
+    cure_gen: u64
 end
-assert VaporEngine.SIZE == 160
+assert VaporEngine.SIZE == 168
 assert VaporEngine.caps == 0
 assert VaporEngine.events == 8
 assert VaporEngine.cov == 16
@@ -55,87 +56,133 @@ assert VaporEngine.fail_kind == 144
 assert VaporEngine.fail_cap_id == 148
 assert VaporEngine.fail_inv_code == 152
 assert VaporEngine.fail_step == 156
+assert VaporEngine.cure_gen == 160
 
+if_abi win64_x64
+    contract event_less
+        inputs    abi.arg0, abi.arg1
+        outputs   abi.ret0
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract event_less
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
+end
 contract swap_events
     inputs    abi.arg0, abi.arg1
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function engine_init(eng: *VaporEngine, caps: *vt.VaporCapability, cap_cap: u32, events: *vt.VaporEvent, event_cap: u32)
+if_abi win64_x64
+    contract engine_init
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+        outputs   none
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract engine_init
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
+end
 // hydro: function engine_set_coverage(eng: *VaporEngine, cov: *vcov.VaporCoverage)
+if_abi win64_x64
+    contract engine_set_coverage
+        inputs    abi.arg0, abi.arg1
+        outputs   none
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract engine_set_coverage
     inputs    abi.arg0, abi.arg1
     outputs   none
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
+end
 // hydro: function engine_set_step_dt(eng: *VaporEngine, step_dt_ns: u64)
+if_abi win64_x64
+    contract engine_set_step_dt
+        inputs    abi.arg0, abi.arg1
+        outputs   none
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract engine_set_step_dt
     inputs    abi.arg0, abi.arg1
     outputs   none
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
+end
 // hydro: function engine_register_cap(eng: *VaporEngine, cap: *const vt.VaporCapability): i32
 contract engine_register_cap
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function engine_register_net(eng: *VaporEngine, id: u32, net: *vnet.VaporNet): i32
 contract engine_register_net
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function engine_register_storage(eng: *VaporEngine, id: u32, st: *vsto.VaporStorage): i32
 contract engine_register_storage
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function engine_register_clock(eng: *VaporEngine, id: u32, clk: *vclk.VaporClock): i32
 contract engine_register_clock
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function engine_schedule_event(eng: *VaporEngine, delay_ns: u64, ev: *const vt.VaporEvent): i32
 contract engine_schedule_event
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function engine_peek_ns(eng: *const VaporEngine): u64
+if_abi win64_x64
+    contract engine_peek_ns
+        inputs    abi.arg0
+        outputs   abi.ret0
+        clobbers  abi.volatile_gp, flags
+        stack_net 0
+    end
+else
 contract engine_peek_ns
     inputs    abi.arg0
     outputs   abi.ret0
     clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
     stack_net 0
 end
+end
 // hydro: function engine_pop_event(eng: *VaporEngine, out_ev: *vt.VaporEvent): bool
 contract engine_pop_event
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 contract cap_dispatch_reset
@@ -203,21 +250,30 @@ end
 contract accumulate_cap_faults
     inputs    abi.arg0
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 // hydro: function engine_run_steps(eng: *VaporEngine, seed: u64, steps: u32, moves: *const vt.VaporMove, move_count: u32, out_result: *vt.VaporResult): i32
+if_abi win64_x64
+    contract engine_run_steps
+        inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+        outputs   abi.ret0
+        clobbers  abi.volatile, flags
+        stack_net 0
+    end
+else
 contract engine_run_steps
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
     outputs   abi.ret0
     clobbers  abi.volatile, flags
     stack_net 0
 end
+end
 region text
 align 4
 event_less:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1
@@ -263,7 +319,7 @@ event_less:
 align 4
 swap_events:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1
@@ -299,31 +355,50 @@ swap_events:
 align 4
 engine_init:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
+        if_abi win64_x64
+            mov @t0, [rsp + 40]
+        elseif_arch x86_64
+            mov @t0, r8
+        elseif_arch aarch64
+            mov @t0, x4
+        end
         frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(e0: u64), align 16
+            t0:32 := t0:32
+            r_s4 := t0
             r_s0 := a0
             r_s1 := a1
-            r_s2 := a2
-            r_s2:32 := r_s2:32
-            r_s3 := a3
-            r_s4 := a4
-            r_s4:32 := r_s4:32
+            r_s3 := a2
+            r_s3:32 := r_s3:32
+            r_s2 := a3
             t0 := r_s0
             a0 := t0
-            a1 = 160
+            a1 = 168
             invoke smem.zero
             t0 := r0
             t0 := r_s1
             mem64[r_s0] = t0
-            t0 := r_s2
+            t0 := r_s1
+            if t0 == 0 then
+            t0 = 0
             mem32[r_s0 + 120] = t0
+            else
             t0 := r_s3
+            mem32[r_s0 + 120] = t0
+            end
+            t0 := r_s2
             mem64[r_s0 + 8] = t0
+            t0 := r_s2
+            if t0 == 0 then
+            t0 = 0
+            mem32[r_s0 + 128] = t0
+            else
             t0 := r_s4
             mem32[r_s0 + 128] = t0
+            end
             movi @t0, 1000000
             mem64[r_s0 + 80] = t0
         .ret:
@@ -334,7 +409,7 @@ engine_init:
 align 4
 engine_set_coverage:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1
@@ -351,7 +426,7 @@ engine_set_coverage:
 align 4
 engine_set_step_dt:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1
@@ -373,7 +448,7 @@ engine_set_step_dt:
 align 4
 engine_register_cap:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
@@ -423,7 +498,7 @@ engine_register_cap:
 align 4
 engine_register_net:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
@@ -472,15 +547,18 @@ engine_register_net:
 align 4
 engine_register_storage:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
         frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(l3: u8[88], e0: u64), align 16
-            r_s0 := a0
-            r_s1 := a1
-            r_s1:32 := r_s1:32
-            r_s2 := a2
+            r_s2 := a0
+            r_s0 := a1
+            r_s0:32 := r_s0:32
+            r_s1 := a2
+            a0 := r_s1
+            a1 := r_s0
+            invoke vsto.storage_set_cap_id
             addr_stack @t0, frame.l3
             a0 := t0
             a1 = 88
@@ -488,7 +566,7 @@ engine_register_storage:
             t0 := r0
             addr_stack @t0, frame.l3
             mem64[stack + frame.e0] = t0
-            t0 := r_s1
+            t0 := r_s0
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
             addr_stack @t0, frame.l3
@@ -506,10 +584,10 @@ engine_register_storage:
             addr_stack @t0, frame.l3
             t0 += 24
             mem64[stack + frame.e0] = t0
-            t0 := r_s2
+            t0 := r_s1
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
-            a0 := r_s0
+            a0 := r_s2
             addr_stack @t0, frame.l3
             a1 := t0
             invoke engine_register_cap
@@ -521,7 +599,7 @@ engine_register_storage:
 align 4
 engine_register_clock:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
@@ -570,7 +648,7 @@ engine_register_clock:
 align 4
 engine_schedule_event:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
@@ -706,7 +784,7 @@ engine_schedule_event:
 align 4
 engine_peek_ns:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0
@@ -735,11 +813,11 @@ engine_peek_ns:
 align 4
 engine_pop_event:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l1: u64, e0: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l1: u64, l3: u64, e0: u64), align 16
             r_s0 := a0
             mem64[stack + frame.l1] = a1
             t0 = mem32[r_s0 + 132]
@@ -794,23 +872,22 @@ engine_pop_event:
             invoke smem.copy
             t0 := r0
             r_s3 = 0
+            t0 = mem32[r_s0 + 132]
+            mem64[stack + frame.l3] = t0
             .L2:
             t0 := r_s3
             t0 <<= 1
-            t0:32 := t0:32
             t0 += 1
-            t0:32 := t0:32
             r_s1 := t0
-            t0 = mem32[r_s0 + 132]
+            t0 = mem64[stack + frame.l3]
             if r_s1 >=u t0 then
             goto .L3
             end
             r_s2 := r_s1
             t0 := r_s1
             t0 += 1
-            t0:32 := t0:32
             r_s4 := t0
-            t0 = mem32[r_s0 + 132]
+            t0 = mem64[stack + frame.l3]
             if r_s4 >=u t0 then
                 goto .L4
             end
@@ -890,24 +967,24 @@ engine_pop_event:
 align 4
 cap_dispatch_reset:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l5: u64), align 16
-            r_s2 := a0
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l5: u64, l6: u64), align 16
+            r_s4 := a0
             r_s0 := a1
-            r_s3 := a2
+            r_s1 := a2
             t0 = mem32[r_s0 + 4]
             if t0 == 1 then
             t0 = mem64[r_s0 + 24]
-            r_s1 := t0
-            a0 := r_s1
+            r_s2 := t0
+            a0 := r_s2
             invoke vnet.net_reset
             t0 := r0
             t0 = sext32(t0)
-            a0 := r_s1
-            a1 := r_s3
+            a0 := r_s2
+            a1 := r_s1
             invoke vnet.net_set_seed
             t0 = 0
             r0 := t0
@@ -916,16 +993,24 @@ cap_dispatch_reset:
             t0 = mem32[r_s0 + 4]
             if t0 == 2 then
             t0 = mem64[r_s0 + 24]
-            r_s4 := t0
-            a0 := r_s4
+            r_s3 := t0
+            a0 := r_s3
             invoke vsto.storage_reset
+            t0 := r0
+            t0 = sext32(t0)
+            mem64[stack + frame.l5] = t0
+            a0 := r_s3
+            a1 := r_s1
+            invoke vsto.storage_set_seed
+            t0 = mem64[stack + frame.l5]
+            r0 := t0
             goto .ret
             else
             t0 = mem32[r_s0 + 4]
             if t0 == 3 then
             t0 = mem64[r_s0 + 24]
-            mem64[stack + frame.l5] = t0
-            a0 = mem64[stack + frame.l5]
+            mem64[stack + frame.l6] = t0
+            a0 = mem64[stack + frame.l6]
             invoke vclk.clock_reset
             goto .ret
             end
@@ -933,7 +1018,7 @@ cap_dispatch_reset:
             end
             t0 = mem64[r_s0 + 64]
             a0 := t0
-            t0 := r_s2
+            t0 := r_s4
             a1 := t0
             t0 := r_s0
             a2 := t0
@@ -946,7 +1031,7 @@ cap_dispatch_reset:
 align 4
 cap_dispatch_apply_move:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
@@ -1002,7 +1087,7 @@ cap_dispatch_apply_move:
 align 4
 cap_dispatch_step:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
@@ -1055,7 +1140,7 @@ cap_dispatch_step:
 align 4
 cap_dispatch_check_inv:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
@@ -1103,7 +1188,7 @@ cap_dispatch_check_inv:
 align 4
 cap_dispatch_snap_hash:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
@@ -1151,7 +1236,7 @@ cap_dispatch_snap_hash:
 align 4
 compute_combined_snap:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3
@@ -1207,7 +1292,7 @@ compute_combined_snap:
 align 4
 engine_reset_all:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3
@@ -1254,6 +1339,8 @@ engine_reset_all:
             mem32[r_s0 + 152] = t0
             t0 = 0
             mem32[r_s0 + 156] = t0
+            t0 = 0
+            mem64[r_s0 + 160] = t0
             r_s1 = 0
             .L7:
             t0 = mem32[r_s0 + 124]
@@ -1293,11 +1380,11 @@ engine_reset_all:
 align 4
 engine_apply_move:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l2: u64, l5: u64, l7: u64, l8: u8[64], l9: u64, l10: u64, e0: u64, e1: u64, e2: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l2: u64, l3: u64, l6: u64, l8: u64, l9: u8[64], l10: u64, l11: u64, l12: u64, e0: u64, e1: u64, e2: u64), align 16
             r_s0 := a0
             r_s1 := a1
             t0 = mem32[r_s1 + 48]
@@ -1310,6 +1397,16 @@ engine_apply_move:
                 t0 = 0
             end
             mem64[stack + frame.l2] = t0
+            t0 = mem32[r_s1 + 48]
+            t1 = 2
+            t0 &= t1
+            t1 = 0
+            if t0 ~= t1 then
+                t0 = 1
+            else
+                t0 = 0
+            end
+            mem64[stack + frame.l3] = t0
             t0 = mem64[r_s0 + 88]
             mem64[stack + frame.e0] = t0
             t0 = mem32[r_s0 + 136]
@@ -1363,36 +1460,63 @@ engine_apply_move:
             if t0 ~= 0 then
                 goto .L9
             end
-            t0 := r_s0
-            t0 += 104
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[t0]
-            t0 += 1
-            t1 = mem64[stack + frame.e0]
-            mem64[t1] = t0
+            t0 = mem64[stack + frame.l3]
+            if t0 ~= 0 then
+                goto .L9
+            end
+            t0 = mem64[r_s0 + 104]
+            a0 := t0
+            a1 = 1
+            invoke vt.sat_add_u64
+            t0 := r0
+            mem64[r_s0 + 104] = t0
             t0 = mem32[r_s1]
             a0 := t0
             invoke vt.move_is_cause
             t0 := r0
             if t0 ~= 0 then
+            t0 = mem64[r_s0 + 112]
+            a0 := t0
+            a1 = 1
+            invoke vt.sat_add_u64
+            t0 := r0
+            mem64[r_s0 + 112] = t0
+            end
+            t0 = mem32[r_s1]
+            if t0 == 101 then
+                goto .L11
+            end
+            t0 = mem32[r_s1]
+            if t0 == 102 then
+                goto .L11
+            end
+            t0 = mem32[r_s1]
+            if t0 == 103 then
+                goto .L11
+            end
+            t0 = mem32[r_s1]
+            if t0 ~= 105 then
+                goto .L10
+            end
+            .L11:
             t0 := r_s0
-            t0 += 112
+            t0 += 160
             mem64[stack + frame.e0] = t0
             t0 = mem64[t0]
             t0 += 1
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
-            end
+            .L10:
             .L9:
             r_s2 = 0
-            .L10:
+            .L12:
             t0 = mem32[r_s0 + 124]
             if r_s2 >=u t0 then
-                goto .L11
+                goto .L13
             end
             t0 = mem32[r_s1 + 4]
             if t0 == 0 then
-                goto .L13
+                goto .L15
             end
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
@@ -1407,9 +1531,9 @@ engine_apply_move:
             t1 := t0
             t0 = mem64[stack + frame.e0]
             if t0 ~= t1 then
-                goto .L12
+                goto .L14
             end
-            .L13:
+            .L15:
             a0 := r_s0
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
@@ -1451,48 +1575,56 @@ engine_apply_move:
             r0 := t0
             goto .ret
             end
-            .L12:
+            .L14:
             r_s2 += 1
             r_s2:32 := r_s2:32
-            goto .L10
-            .L11:
+            goto .L12
+            .L13:
             t0 = mem64[stack + frame.l2]
             if t0 ~= 0 then
-                goto .L14
+                goto .L16
+            end
+            t0 = mem64[stack + frame.l3]
+            if t0 ~= 0 then
+                goto .L16
             end
             t0 = mem32[r_s1]
             if t0 ~= 106 then
-                goto .L14
+                goto .L16
             end
             a0 := r_s0
             invoke compute_combined_snap
             t0 := r0
-            mem64[stack + frame.l5] = t0
+            mem64[stack + frame.l6] = t0
             t0 = mem64[r_s0 + 88]
             a0 := t0
-            a1 = mem64[stack + frame.l5]
+            a1 = mem64[stack + frame.l6]
             invoke vt.hash_mix_u64
             t0 := r0
             mem64[r_s0 + 88] = t0
-            goto .L15
-            .L14:
+            goto .L17
+            .L16:
             t0 = mem64[stack + frame.l2]
             if t0 ~= 0 then
-                goto .L16
+                goto .L18
+            end
+            t0 = mem64[stack + frame.l3]
+            if t0 ~= 0 then
+                goto .L18
             end
             t0 = mem32[r_s1]
             if t0 ~= 104 then
-                goto .L16
+                goto .L18
             end
             r_s3 = 0
-            .L17:
+            .L19:
             t0 = mem32[r_s0 + 124]
             if r_s3 >=u t0 then
-                goto .L18
+                goto .L20
             end
             t0 = mem32[r_s1 + 4]
             if t0 == 0 then
-                goto .L20
+                goto .L22
             end
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
@@ -1507,9 +1639,9 @@ engine_apply_move:
             t1 := t0
             t0 = mem64[stack + frame.e0]
             if t0 ~= t1 then
-                goto .L19
+                goto .L21
             end
-            .L20:
+            .L22:
             a0 := r_s0
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
@@ -1522,8 +1654,8 @@ engine_apply_move:
             invoke cap_dispatch_check_inv
             t0 := r0
             t0 = sext32(t0)
-            mem64[stack + frame.l7] = t0
-            t0 = mem64[stack + frame.l7]
+            mem64[stack + frame.l8] = t0
+            t0 = mem64[stack + frame.l8]
             if t0 ~= 0 then
             t0 = 1
             mem32[r_s0 + 144] = t0
@@ -1536,95 +1668,105 @@ engine_apply_move:
             t0 += t1
             t0 = mem32[t0]
             mem32[r_s0 + 148] = t0
-            t0 = mem64[stack + frame.l7]
+            t0 = mem64[stack + frame.l8]
             mem32[r_s0 + 152] = t0
             t0 = mem32[r_s0 + 136]
             mem32[r_s0 + 156] = t0
             t0 = mem64[r_s0 + 88]
             a0 := t0
-            t0 = mem64[stack + frame.l7]
+            t0 = mem64[stack + frame.l8]
             a1 := t0
             invoke vt.hash_mix_u64
             t0 := r0
             mem64[r_s0 + 88] = t0
-            t0 = mem64[stack + frame.l7]
+            t0 = mem64[stack + frame.l8]
             r0 := t0
             goto .ret
             end
-            .L19:
+            .L21:
             r_s3 += 1
             r_s3:32 := r_s3:32
-            goto .L17
+            goto .L19
+            .L20:
             .L18:
-            .L16:
-            .L15:
+            .L17:
             t0 = mem64[stack + frame.l2]
             if t0 ~= 0 then
-                goto .L21
+                goto .L23
+            end
+            t0 = mem64[stack + frame.l3]
+            if t0 ~= 0 then
+                goto .L23
             end
             t0 = mem32[r_s1 + 12]
             if t0 <=u 0 then
-                goto .L21
+                goto .L23
             end
             t0 = mem32[r_s1]
             a0 := t0
             invoke vt.move_is_cause
             t0 := r0
             if t0 == 0 then
-                goto .L21
+                goto .L23
             end
-            addr_stack @t0, frame.l8
+            addr_stack @t0, frame.l9
             a0 := t0
             a1 = 64
             invoke smem.zero
             t0 := r0
-            addr_stack @t0, frame.l8
+            addr_stack @t0, frame.l9
             t0 += 16
             mem64[stack + frame.e0] = t0
             t0 = mem32[r_s1 + 4]
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
-            addr_stack @t0, frame.l8
+            addr_stack @t0, frame.l9
             t0 += 28
             mem64[stack + frame.e0] = t0
             t0 = mem32[r_s1 + 16]
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
-            t0 = mem32[r_s1 + 12]
+            addr_stack @t0, frame.l9
+            t0 += 56
             mem64[stack + frame.e0] = t0
+            t0 = mem64[r_s0 + 160]
+            t1 = mem64[stack + frame.e0]
+            mem64[t1] = t0
+            t0 = mem32[r_s1 + 12]
+            a0 := t0
             t0 = mem64[r_s0 + 80]
-            t1 := t0
-            t0 = mem64[stack + frame.e0]
-            t0 *= t1
-            mem64[stack + frame.l9] = t0
+            a1 := t0
+            invoke vt.sat_mul_u64
+            t0 := r0
+            mem64[stack + frame.l10] = t0
             t0 = mem32[r_s1]
             if t0 == 12 then
-            addr_stack @t0, frame.l8
+            addr_stack @t0, frame.l9
             t0 += 20
             mem64[stack + frame.e0] = t0
             t0 = 3
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
-            addr_stack @t0, frame.l8
+            addr_stack @t0, frame.l9
             t0 += 24
             mem64[stack + frame.e0] = t0
             t0 = 12
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
-            addr_stack @t0, frame.l8
+            addr_stack @t0, frame.l9
             t0 += 32
             mem64[stack + frame.e0] = t0
             t0 = mem64[r_s1 + 40]
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
             else
-            addr_stack @t0, frame.l8
+            addr_stack @t0, frame.l9
             t0 += 20
             mem64[stack + frame.e0] = t0
             t0 = 1
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
-            addr_stack @t0, frame.l8
+            addr_stack @t0, frame.l9
             t0 += 24
             mem64[stack + frame.e0] = t0
             t0 = mem32[r_s1]
@@ -1632,37 +1774,63 @@ engine_apply_move:
             mem32[t1] = t0
             end
             a0 := r_s0
-            a1 = mem64[stack + frame.l9]
-            addr_stack @t0, frame.l8
+            a1 = mem64[stack + frame.l10]
+            addr_stack @t0, frame.l9
             a2 := t0
             invoke engine_schedule_event
             t0 := r0
             t0 = sext32(t0)
-            .L21:
+            mem64[stack + frame.l11] = t0
+            t0 = mem64[stack + frame.l11]
+            if t0 ~= 0 then
+            t0 = 3
+            mem32[r_s0 + 144] = t0
+            t0 = mem32[r_s1 + 4]
+            mem32[r_s0 + 148] = t0
+            t0 = mem64[stack + frame.l11]
+            mem32[r_s0 + 152] = t0
+            t0 = mem32[r_s0 + 136]
+            mem32[r_s0 + 156] = t0
+            t0 = mem64[r_s0 + 88]
+            a0 := t0
+            t0 = mem64[stack + frame.l11]
+            a1 := t0
+            invoke vt.hash_mix_u64
+            t0 := r0
+            mem64[r_s0 + 88] = t0
+            t0 = mem64[stack + frame.l11]
+            r0 := t0
+            goto .ret
+            end
+            .L23:
             t0 = mem64[stack + frame.l2]
             if t0 ~= 0 then
-                goto .L22
+                goto .L24
+            end
+            t0 = mem64[stack + frame.l3]
+            if t0 ~= 0 then
+                goto .L24
             end
             t0 = mem64[r_s0 + 16]
             if t0 == 0 then
-                goto .L22
+                goto .L24
             end
             a0 := r_s0
             invoke compute_combined_snap
             t0 := r0
-            mem64[stack + frame.l10] = t0
+            mem64[stack + frame.l12] = t0
             t0 = mem64[r_s0 + 16]
             a0 := t0
             t0 = mem32[r_s0 + 140]
             a1 := t0
             t0 = mem32[r_s1]
             a2 := t0
-            a3 = mem64[stack + frame.l10]
+            a3 = mem64[stack + frame.l12]
             invoke vcov.coverage_record_transition
             t0 := r0
             t0 = mem32[r_s1]
             mem32[r_s0 + 140] = t0
-            .L22:
+            .L24:
             t0 = 0
             r0 := t0
         .ret:
@@ -1673,16 +1841,16 @@ engine_apply_move:
 align 4
 drain_due_events:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
         frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(l1: u8[64], l2: u8[64], l4: u8[64], e0: u64, e1: u64, e2: u64), align 16
             r_s0 := a0
-            .L23:
+            .L25:
             t0 = mem32[r_s0 + 132]
             if t0 <=u 0 then
-                goto .L24
+                goto .L26
             end
             a0 := r_s0
             invoke engine_peek_ns
@@ -1692,7 +1860,7 @@ drain_due_events:
             t1 := t0
             t0 = mem64[stack + frame.e0]
             if t0 >u t1 then
-            goto .L24
+            goto .L26
             end
             a0 := r_s0
             addr_stack @t0, frame.l1
@@ -1700,17 +1868,16 @@ drain_due_events:
             invoke engine_pop_event
             t0 := r0
             if t0 ~= 0 then
-                goto .L25
+                goto .L27
             end
-            goto .L24
-            .L25:
-            t0 := r_s0
-            t0 += 96
-            mem64[stack + frame.e0] = t0
-            t0 = mem64[t0]
-            t0 += 1
-            t1 = mem64[stack + frame.e0]
-            mem64[t1] = t0
+            goto .L26
+            .L27:
+            t0 = mem64[r_s0 + 96]
+            a0 := t0
+            a1 = 1
+            invoke vt.sat_add_u64
+            t0 := r0
+            mem64[r_s0 + 96] = t0
             t0 = mem64[r_s0 + 88]
             mem64[stack + frame.e0] = t0
             addr_stack @t0, frame.l1
@@ -1738,6 +1905,15 @@ drain_due_events:
             addr_stack @t0, frame.l1
             t0 = mem32[t0 + 20]
             if t0 == 1 then
+            addr_stack @t0, frame.l1
+            t0 = mem64[t0 + 56]
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[r_s0 + 160]
+            t1 := t0
+            t0 = mem64[stack + frame.e0]
+            if t0 ~= t1 then
+            goto .L25
+            end
             addr_stack @t0, frame.l2
             a0 := t0
             invoke vt.move_init
@@ -1783,6 +1959,15 @@ drain_due_events:
             addr_stack @t0, frame.l1
             t0 = mem32[t0 + 20]
             if t0 == 3 then
+            addr_stack @t0, frame.l1
+            t0 = mem64[t0 + 56]
+            mem64[stack + frame.e0] = t0
+            t0 = mem64[r_s0 + 160]
+            t1 := t0
+            t0 = mem64[stack + frame.e0]
+            if t0 ~= t1 then
+            goto .L25
+            end
             addr_stack @t0, frame.l4
             a0 := t0
             invoke vt.move_init
@@ -1818,6 +2003,12 @@ drain_due_events:
             t0 = mem64[t0 + 32]
             t1 = mem64[stack + frame.e0]
             mem64[t1] = t0
+            addr_stack @t0, frame.l4
+            t0 += 48
+            mem64[stack + frame.e0] = t0
+            t0 = 2
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
             a0 := r_s0
             addr_stack @t0, frame.l4
             a1 := t0
@@ -1832,8 +2023,8 @@ drain_due_events:
             end
             end
             end
-            goto .L23
-            .L24:
+            goto .L25
+            .L26:
             t0 = 0
             r0 := t0
         .ret:
@@ -1844,7 +2035,7 @@ drain_due_events:
 align 4
 apply_step_moves:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
@@ -1859,33 +2050,33 @@ apply_step_moves:
             mem64[stack + frame.l3] = t0
             t0 = mem64[stack + frame.l2]
             if t0 == 0 then
-                goto .L27
+                goto .L29
             end
             t0 = mem64[stack + frame.l3]
             if t0 ~= 0 then
-                goto .L26
+                goto .L28
             end
-            .L27:
+            .L29:
             t0 = 0
             r0 := t0
             goto .ret
-            .L26:
+            .L28:
             t0 = 0
             mem64[stack + frame.l4] = t0
             t0 = 0
             mem64[stack + frame.l5] = t0
             t0 = 0
             mem64[stack + frame.l6] = t0
-            .L28:
+            .L30:
             t0 = 0
             mem64[stack + frame.l7] = t0
             movi @r_s2, 4294967295
             movi @r_s4, 4294967295
             r_s0 = 0
-            .L30:
+            .L32:
             t0 = mem64[stack + frame.l3]
             if r_s0 >=u t0 then
-                goto .L31
+                goto .L33
             end
             t0 = mem64[stack + frame.l2]
             mem64[stack + frame.e0] = t0
@@ -1911,52 +2102,52 @@ apply_step_moves:
             if t0 ~= 0 then
             t0 = mem64[stack + frame.l5]
             if r_s1 <u t0 then
-                goto .L33
+                goto .L35
             end
             t0 = mem64[stack + frame.l5]
             if r_s1 ~= t0 then
-                goto .L32
+                goto .L34
             end
             t0 = mem64[stack + frame.l6]
             if r_s0 >u t0 then
-                goto .L32
+                goto .L34
             end
-            .L33:
+            .L35:
             r_s3 = 0
-            .L32:
+            .L34:
             end
             if r_s3 ~= 0 then
             t0 = mem64[stack + frame.l7]
             if t0 == 0 then
-                goto .L35
+                goto .L37
             end
             if r_s1 <u r_s2 then
-                goto .L35
+                goto .L37
             end
             if r_s1 ~= r_s2 then
-                goto .L34
+                goto .L36
             end
             if r_s0 >=u r_s4 then
-                goto .L34
+                goto .L36
             end
-            .L35:
+            .L37:
             t0 = 1
             mem64[stack + frame.l7] = t0
             r_s2 := r_s1
             r_s4 := r_s0
-            .L34:
+            .L36:
             end
             end
             r_s0 += 1
             r_s0:32 := r_s0:32
-            goto .L30
-            .L31:
+            goto .L32
+            .L33:
             t0 = mem64[stack + frame.l7]
             if t0 ~= 0 then
-                goto .L36
+                goto .L38
             end
-            goto .L29
-            .L36:
+            goto .L31
+            .L38:
             a0 = mem64[stack + frame.l0]
             t0 = mem64[stack + frame.l2]
             mem64[stack + frame.e0] = t0
@@ -1982,8 +2173,8 @@ apply_step_moves:
             mem64[stack + frame.l5] = t0
             t0 := r_s4
             mem64[stack + frame.l6] = t0
-            goto .L28
-            .L29:
+            goto .L30
+            .L31:
             t0 = 0
             r0 := t0
         .ret:
@@ -1994,19 +2185,19 @@ apply_step_moves:
 align 4
 accumulate_cap_faults:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l5: u64, e0: u64), align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l5: u64, e0: u64), align 16
             r_s1 := a0
             t0 = mem64[r_s1 + 112]
             r_s2 := t0
             r_s0 = 0
-            .L37:
+            .L39:
             t0 = mem32[r_s1 + 124]
             if r_s0 >=u t0 then
-                goto .L38
+                goto .L40
             end
             t0 = mem64[r_s1]
             mem64[stack + frame.e0] = t0
@@ -2026,8 +2217,12 @@ accumulate_cap_faults:
             t0 += t1
             t0 = mem64[t0 + 24]
             r_s3 := t0
+            a0 := r_s2
             t0 = mem64[r_s3 + 136]
-            r_s2 += t0
+            a1 := t0
+            invoke vt.sat_add_u64
+            t0 := r0
+            r_s2 := t0
             else
             t0 = mem64[r_s1]
             mem64[stack + frame.e0] = t0
@@ -2047,8 +2242,12 @@ accumulate_cap_faults:
             t0 += t1
             t0 = mem64[t0 + 24]
             r_s4 := t0
+            a0 := r_s2
             t0 = mem64[r_s4 + 64]
-            r_s2 += t0
+            a1 := t0
+            invoke vt.sat_add_u64
+            t0 := r0
+            r_s2 := t0
             else
             t0 = mem64[r_s1]
             mem64[stack + frame.e0] = t0
@@ -2068,16 +2267,20 @@ accumulate_cap_faults:
             t0 += t1
             t0 = mem64[t0 + 24]
             mem64[stack + frame.l5] = t0
+            a0 := r_s2
             t0 = mem64[stack + frame.l5]
             t0 = mem64[t0 + 24]
-            r_s2 += t0
+            a1 := t0
+            invoke vt.sat_add_u64
+            t0 := r0
+            r_s2 := t0
             end
             end
             end
             r_s0 += 1
             r_s0:32 := r_s0:32
-            goto .L37
-            .L38:
+            goto .L39
+            .L40:
             t0 := r_s2
             r0 := t0
         .ret:
@@ -2088,21 +2291,31 @@ accumulate_cap_faults:
 align 4
 engine_run_steps:
     do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3, r_s4 @ abi.s4
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l1: u64, l2: u64, l3: u64, l4: u64, l5: u64, l6: u64, l7: u64, l8: u64, l9: u64, l10: u64, l11: u64, l16: u64, e0: u64, e1: u64, e2: u64), align 16
+        if_abi win64_x64
+            mov @t0, [rsp + 40]
+            mov @t1, [rsp + 48]
+        elseif_arch x86_64
+            mov @t0, r8
+            mov @t1, r9
+        elseif_arch aarch64
+            mov @t0, x4
+            mov @t1, x5
+        end
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l1: u64, l2: u64, l3: u64, l4: u64, l5: u64, l6: u64, l7: u64, l8: u64, l9: u64, l10: u64, l11: u64, l12: u64, l17: u64, l18: u64, e0: u64, e1: u64, e2: u64), align 16
+            t0:32 := t0:32
+            mem64[stack + frame.l4] = t0
+            t0 := t1
+            mem64[stack + frame.l5] = t0
             r_s0 := a0
             mem64[stack + frame.l1] = a1
             t0 := a2
             t0:32 := t0:32
             mem64[stack + frame.l2] = t0
             mem64[stack + frame.l3] = a3
-            t0 := a4
-            t0:32 := t0:32
-            mem64[stack + frame.l4] = t0
-            mem64[stack + frame.l5] = a5
             t0 = mem64[r_s0 + 80]
             if t0 == 0 then
             movi @t0, 1000000
@@ -2126,11 +2339,11 @@ engine_run_steps:
             mem64[stack + frame.l8] = t0
             t0 = 0
             mem64[stack + frame.l9] = t0
-            .L39:
+            .L41:
             t0 = mem64[stack + frame.l9]
             t1 = mem64[stack + frame.l2]
             if t0 >=u t1 then
-                goto .L40
+                goto .L42
             end
             t0 = mem64[stack + frame.l9]
             mem32[r_s0 + 136] = t0
@@ -2139,10 +2352,7 @@ engine_run_steps:
             t0:32 := t0:32
             mem64[stack + frame.l7] = t0
             a0 := r_s0
-            a1 = mem64[stack + frame.l9]
-            a2 = mem64[stack + frame.l3]
-            a3 = mem64[stack + frame.l4]
-            invoke apply_step_moves
+            invoke drain_due_events
             t0 := r0
             t0 = sext32(t0)
             mem64[stack + frame.l10] = t0
@@ -2150,17 +2360,13 @@ engine_run_steps:
             if t0 ~= 0 then
             t0 = 1
             mem64[stack + frame.l8] = t0
-            goto .L40
+            goto .L42
             end
-            t0 = mem64[r_s0 + 64]
-            a0 := t0
-            t0 = mem64[r_s0 + 80]
-            a1 := t0
-            invoke vt.sat_add_u64
-            t0 := r0
-            mem64[r_s0 + 64] = t0
             a0 := r_s0
-            invoke drain_due_events
+            a1 = mem64[stack + frame.l9]
+            a2 = mem64[stack + frame.l3]
+            a3 = mem64[stack + frame.l4]
+            invoke apply_step_moves
             t0 := r0
             t0 = sext32(t0)
             mem64[stack + frame.l11] = t0
@@ -2168,13 +2374,24 @@ engine_run_steps:
             if t0 ~= 0 then
             t0 = 1
             mem64[stack + frame.l8] = t0
-            goto .L40
+            goto .L42
+            end
+            a0 := r_s0
+            invoke drain_due_events
+            t0 := r0
+            t0 = sext32(t0)
+            mem64[stack + frame.l12] = t0
+            t0 = mem64[stack + frame.l12]
+            if t0 ~= 0 then
+            t0 = 1
+            mem64[stack + frame.l8] = t0
+            goto .L42
             end
             r_s1 = 0
-            .L41:
+            .L43:
             t0 = mem32[r_s0 + 124]
             if r_s1 >=u t0 then
-                goto .L42
+                goto .L44
             end
             a0 := r_s0
             t0 = mem64[r_s0]
@@ -2231,21 +2448,21 @@ engine_run_steps:
             mem64[r_s0 + 88] = t0
             t0 = 1
             mem64[stack + frame.l8] = t0
-            goto .L42
+            goto .L44
             end
             r_s1 += 1
             r_s1:32 := r_s1:32
-            goto .L41
-            .L42:
+            goto .L43
+            .L44:
             t0 = mem64[stack + frame.l8]
             if t0 ~= 0 then
-            goto .L40
+            goto .L42
             end
             r_s2 = 0
-            .L43:
+            .L45:
             t0 = mem32[r_s0 + 124]
             if r_s2 >=u t0 then
-                goto .L44
+                goto .L46
             end
             a0 := r_s0
             t0 = mem64[r_s0]
@@ -2300,34 +2517,58 @@ engine_run_steps:
             mem64[r_s0 + 88] = t0
             t0 = 1
             mem64[stack + frame.l8] = t0
-            goto .L44
+            goto .L46
             end
             r_s2 += 1
             r_s2:32 := r_s2:32
-            goto .L43
-            .L44:
+            goto .L45
+            .L46:
             t0 = mem64[stack + frame.l8]
             if t0 ~= 0 then
-            goto .L40
+            goto .L42
             end
             t0 = mem64[r_s0 + 16]
             if t0 ~= 0 then
             a0 := r_s0
             invoke compute_combined_snap
             t0 := r0
-            mem64[stack + frame.l16] = t0
+            mem64[stack + frame.l17] = t0
             t0 = mem64[r_s0 + 16]
             a0 := t0
-            a1 = mem64[stack + frame.l16]
+            a1 = mem64[stack + frame.l17]
             invoke vcov.coverage_record_state
             t0 := r0
             end
+            t0 = mem64[r_s0 + 64]
+            a0 := t0
+            t0 = mem64[r_s0 + 80]
+            a1 := t0
+            invoke vt.sat_add_u64
+            t0 := r0
+            mem64[r_s0 + 64] = t0
             t0 = mem64[stack + frame.l9]
             t0 += 1
             t0:32 := t0:32
             mem64[stack + frame.l9] = t0
-            goto .L39
-            .L40:
+            t0 = mem64[stack + frame.l9]
+            mem32[r_s0 + 136] = t0
+            goto .L41
+            .L42:
+            t0 = mem64[stack + frame.l8]
+            if t0 ~= 0 then
+                goto .L47
+            end
+            a0 := r_s0
+            invoke drain_due_events
+            t0 := r0
+            t0 = sext32(t0)
+            mem64[stack + frame.l18] = t0
+            t0 = mem64[stack + frame.l18]
+            if t0 ~= 0 then
+            t0 = 1
+            mem64[stack + frame.l8] = t0
+            end
+            .L47:
             t0 = mem64[r_s0 + 88]
             mem64[stack + frame.e0] = t0
             a0 := r_s0
@@ -2384,6 +2625,16 @@ engine_run_steps:
             t0 = mem64[stack + frame.l7]
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
+            t0 = mem64[r_s0 + 104]
+            movi @t1, 4294967295
+            if t0 >u t1 then
+            t0 = mem64[stack + frame.l5]
+            t0 += 24
+            mem64[stack + frame.e0] = t0
+            movi @t0, 4294967295
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            else
             t0 = mem64[stack + frame.l5]
             t0 += 24
             mem64[stack + frame.e0] = t0
@@ -2391,6 +2642,17 @@ engine_run_steps:
             t0:32 := t0:32
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
+            end
+            t0 = mem64[r_s0 + 96]
+            movi @t1, 4294967295
+            if t0 >u t1 then
+            t0 = mem64[stack + frame.l5]
+            t0 += 28
+            mem64[stack + frame.e0] = t0
+            movi @t0, 4294967295
+            t1 = mem64[stack + frame.e0]
+            mem32[t1] = t0
+            else
             t0 = mem64[stack + frame.l5]
             t0 += 28
             mem64[stack + frame.e0] = t0
@@ -2398,6 +2660,7 @@ engine_run_steps:
             t0:32 := t0:32
             t1 = mem64[stack + frame.e0]
             mem32[t1] = t0
+            end
             t0 = mem64[stack + frame.l5]
             t0 += 32
             mem64[stack + frame.e0] = t0
@@ -2436,12 +2699,12 @@ end
 
 // @hydro-provenance v1
 // @hydro-tool ver=0.1.0 commit=dev blake3=5abb370a78a4aa33746612c852d2134ac341ed4f0044608e4f542262660ee4b0 target=portable
-// @hydro-input kind=hydro path=engine.hydro ver=1.0.0 blake3=d1aa402d81c81b7f9cf391164a75cf81093e3ee904a83733a782150c44783bec
+// @hydro-input kind=hydro path=engine.hydro ver=1.0.0 blake3=a9ccc788b274d3c5264ee8f962c20e693cd8670eff386895023e8e50928cc40d
 // @hydro-input kind=asm path=std/mem.asm ver=1.0.0 blake3=fd1f6813a4ebc53f61a3d3b344443c6f9a4699fafd712cd1757ffbb641b735e3
-// @hydro-input kind=asm path=vapor/clock.asm ver=1.0.0 blake3=049516b046b20446ed272bc694bf799a5af02676879ca1f882dd5ba34dcb29be
-// @hydro-input kind=asm path=vapor/coverage.asm ver=1.0.0 blake3=fddba3a4d9994d673e52c8b02130f830d593950ae521c831d0ebff967524e118
-// @hydro-input kind=asm path=vapor/dispatch.asm ver=1.0.0 blake3=765057525b72cfda72f72e61e17fca685a1529da602558578935a24d2e30ea7e
-// @hydro-input kind=asm path=vapor/net.asm ver=1.0.0 blake3=ec45ffe3395386716732f98ec011000f6a8339d29fddd8739f8e433c9ccec2c4
-// @hydro-input kind=asm path=vapor/storage.asm ver=1.0.0 blake3=f35868ed060922318819bbbeb509be9c9fcb8996e6806eab9c2aa830e1c5c004
-// @hydro-input kind=asm path=vapor/types.asm ver=1.0.0 blake3=cf9dc2370f325f883808bd44d6712fc7357028b6e0190e9ac4497811b6301fef
+// @hydro-input kind=asm path=vapor/clock.asm ver=1.0.0 blake3=1e8e5499dbf2aeed4707ae503cbb8a4b0a0598294e1336289cc8fabb29eb6e63
+// @hydro-input kind=asm path=vapor/coverage.asm ver=1.0.0 blake3=53383d9b177e58834acf04f32956504e994977ab2fcc007535ce99b7411bc82c
+// @hydro-input kind=asm path=vapor/dispatch.asm ver=1.0.0 blake3=87afd23dce5e4e622f26e0b99d4779e0aaf04bee07f54ba01841a2856bfac83a
+// @hydro-input kind=asm path=vapor/net.asm ver=1.0.0 blake3=51d7fcb0024dfe7ee35a60c21ee63d46faf6d7f1bfed06e7a3a854dc6e47d669
+// @hydro-input kind=asm path=vapor/storage.asm ver=1.0.0 blake3=ef8d6e8770d3160797a25f301ec16ff7d75f55feaffc7d57cbaa98e7e19166ef
+// @hydro-input kind=asm path=vapor/types.asm ver=1.0.0 blake3=ae7c26e13374246a89f98f4c0f1ae0af5dc79dbb27b824deb2264e206e6b577e
 // @hydro-provenance-end

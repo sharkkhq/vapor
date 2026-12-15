@@ -40,6 +40,8 @@ extern "C" {
 
 #if defined(_WIN32) && defined(__x86_64__)
 #define VAPOR_ABI __attribute__((sysv_abi))
+#elif defined(_WIN32) && defined(_M_X64)
+#error "MSVC x64 lacks __attribute__((sysv_abi)); use clang-cl or MinGW/Clang on Windows x86_64"
 #else
 #define VAPOR_ABI
 #endif
@@ -96,6 +98,8 @@ enum {
 };
 
 #define VAPOR_MOVE_FLAG_EXPIRE     1u
+#define VAPOR_MOVE_FLAG_INTERNAL   2u
+#define VAPOR_MOVE_FLAG_AUTO_SEED  4u
 
 enum {
     VAPOR_EVENT_KIND_CUSTOM      = 0u,
@@ -342,7 +346,7 @@ typedef struct vapor_net {
     uint32_t            corrupt_pct;          /* +0xC0 */
     uint32_t            toxic_delta;          /* +0xC4 */
     uint32_t            toxic_active;         /* +0xC8 */
-    uint32_t            _pad;                 /* +0xCC */
+    uint32_t            in_deliver;           /* +0xCC */
 } vapor_net_t;
 VAPOR_STATIC_ASSERT(sizeof(vapor_net_t) == 208, "vapor_net_t must be 208 bytes");
 
@@ -384,9 +388,13 @@ typedef struct vapor_storage {
     uint32_t               disable_active;       /* +0x68 */
     uint32_t               safeguard_until_step; /* +0x6C */
     uint32_t               cur_step;             /* +0x70 */
-    uint32_t               _pad;                 /* +0x74 */
+    uint32_t               disable_pct;          /* +0x74 */
+    uint64_t               master_seed;          /* +0x78 */
+    uint64_t               op_seq;               /* +0x80 */
+    uint32_t               cap_id;               /* +0x88 */
+    uint32_t               _pad;                 /* +0x8C */
 } vapor_storage_t;
-VAPOR_STATIC_ASSERT(sizeof(vapor_storage_t) == 120, "vapor_storage_t must be 120 bytes");
+VAPOR_STATIC_ASSERT(sizeof(vapor_storage_t) == 144, "vapor_storage_t must be 144 bytes");
 
 /* ---- Built-in CAP_CLOCK ---- */
 
@@ -452,8 +460,9 @@ struct vapor_engine {
     uint32_t            fail_cap_id;      /* +0x94 */
     int32_t             fail_inv_code;    /* +0x98 */
     uint32_t            fail_step;        /* +0x9C */
+    uint64_t            cure_gen;         /* +0xA0 */
 };
-VAPOR_STATIC_ASSERT(sizeof(vapor_engine_t) == 160, "vapor_engine_t must be 160 bytes");
+VAPOR_STATIC_ASSERT(sizeof(vapor_engine_t) == 168, "vapor_engine_t must be 168 bytes");
 
 /* ============================================================================
  * Public C ABI Functions (Strictly <= 6 Scalar/Pointer Args, 0..1 Return)
@@ -506,6 +515,18 @@ VAPOR_ABI int32_t vapor_engine_schedule_event(
     vapor_engine_t      *eng,
     uint64_t             delay_ns,
     const vapor_event_t *ev
+);
+
+/* Returns earliest scheduled event timestamp in ns, or UINT64_MAX if empty/NULL. */
+VAPOR_ABI uint64_t vapor_engine_peek_ns(
+    const vapor_engine_t *eng
+);
+
+/* Pops earliest scheduled event into `out_ev` (if non-NULL).
+ * Returns 1 if an event was popped, 0 if empty or `eng` is NULL. */
+VAPOR_ABI uint32_t vapor_engine_pop_event(
+    vapor_engine_t *eng,
+    vapor_event_t  *out_ev
 );
 
 VAPOR_ABI int32_t vapor_engine_reset_all(
@@ -703,7 +724,22 @@ VAPOR_ABI size_t vapor_scenario_format_toml(
     size_t                         cap
 );
 
-/* ---- Deterministic Pure-Integer Hash Helpers (ASLR-Free) ---- */
+/* ---- Deterministic Pure-Integer PRNG & Hash Helpers (ASLR-Free) ---- */
+
+VAPOR_ABI void vapor_rng_seed(
+    vapor_rng_t *rng,
+    uint64_t     seed
+);
+
+VAPOR_ABI void vapor_rng_derive(
+    vapor_rng_t *rng,
+    uint64_t     master_seed,
+    uint64_t     domain,
+    uint64_t     id
+);
+
+VAPOR_ABI uint64_t vapor_rng_next_u64(vapor_rng_t *rng);
+VAPOR_ABI uint64_t vapor_rng_range(vapor_rng_t *rng, uint64_t bound);
 
 VAPOR_ABI uint64_t vapor_hash_mix_u64(uint64_t acc, uint64_t val);
 VAPOR_ABI uint64_t vapor_hash_bytes(const uint8_t *data, size_t len);

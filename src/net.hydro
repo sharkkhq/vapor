@@ -73,7 +73,7 @@ export struct VaporNet
 	corrupt_pct:          u32
 	toxic_delta:          u32
 	toxic_active:         u32
-	_pad:                 u32
+	in_deliver:           u32
 end
 
 const assert(sizeof(VaporNet) == 208)
@@ -81,7 +81,10 @@ const assert(sizeof(VaporNet) == 208)
 region text
 
 function node_bit(n: u32): u64
-	return (1 as u64) << ((n & 63) as u64)
+	if n >= 64 then
+		return 0
+	end
+	return (1 as u64) << (n as u64)
 end
 
 function is_safeguarded(net: *const VaporNet): bool
@@ -120,6 +123,9 @@ end
 
 // Zero-heap in-place compaction of occupied packet payloads in payload_buf.
 function net_compact_payloads(net: *VaporNet)
+	if net.in_deliver ~= 0 then
+		return
+	end
 	if net.pkt_in_flight == 0 then
 		net.payload_used = 0
 		return
@@ -159,12 +165,12 @@ function alloc_payload(net: *VaporNet, len: u32): (u32, bool)
 	if len == 0 then
 		return 0, true
 	end
-	if len > net.payload_cap then
+	if (net.payload_buf as u64) == 0 or len > net.payload_cap then
 		return 0, false
 	end
-	if net.payload_used + len > net.payload_cap then
+	if len > net.payload_cap - net.payload_used then
 		net_compact_payloads(net)
-		if net.payload_used + len > net.payload_cap then
+		if len > net.payload_cap - net.payload_used then
 			return 0, false
 		end
 	end
@@ -193,16 +199,28 @@ export function net_init(
 )
 	smem.zero(net as *u8, sizeof(VaporNet))
 	net.nodes = nodes
-	net.node_cap = node_cap
+	if (nodes as u64) == 0 then
+		net.node_cap = 0
+	else
+		net.node_cap = node_cap
+	end
 	net.pkts = pkts
-	net.pkt_cap = pkt_cap
+	if (pkts as u64) == 0 then
+		net.pkt_cap = 0
+	else
+		net.pkt_cap = pkt_cap
+	end
 	net.base_latency_ns = 1000000 // 1 ms clean default
 	net_reset(net)
 end
 
 export function net_set_payload_buf(net: *VaporNet, payload_buf: *u8, payload_cap: u32)
 	net.payload_buf = payload_buf
-	net.payload_cap = payload_cap
+	if (payload_buf as u64) == 0 then
+		net.payload_cap = 0
+	else
+		net.payload_cap = payload_cap
+	end
 	net.payload_used = 0
 end
 
@@ -260,6 +278,7 @@ export function net_reset(net: *VaporNet): i32
 	net.corrupted_count = 0
 	net.partition_dropped = 0
 	net.faults_injected = 0
+	net.in_deliver = 0
 	clear_env_modifiers(net)
 	return vt.VAPOR_OK
 end
@@ -307,6 +326,9 @@ export function net_send(
 	if src >= net.node_cap or dst >= net.node_cap then
 		return vt.VAPOR_ERR_INVAL
 	end
+	if len > 0x7FFFFFFF then
+		return vt.VAPOR_ERR_INVAL
+	end
 	if len > 0 and (data as u64) == 0 then
 		return vt.VAPOR_ERR_INVAL
 	end
@@ -348,7 +370,7 @@ export function net_send(
 
 	// Packet drop check (Smokescreen + Toxic + Sandstorm)
 	if not safe then
-		local eff_drop: u32 = net.drop_pct + net.nodes[src].toxic_level
+		local eff_drop: u32 = vt.sat_add_u32(net.drop_pct, net.nodes[src].toxic_level)
 		if eff_drop > 100 then
 			eff_drop = 100
 		end
@@ -363,7 +385,7 @@ export function net_send(
 	local delay_ns: u64 = net.base_latency_ns
 	if not safe then
 		if net.reorder_pct > 0 and net.jitter_ns > 0 and vt.rng_chance_pct(&rng, net.reorder_pct) then
-			local jit: u64 = vt.rng_range(&rng, net.jitter_ns + 1)
+			local jit: u64 = vt.rng_range(&rng, vt.sat_add_u64(net.jitter_ns, 1))
 			delay_ns = vt.sat_add_u64(delay_ns, jit)
 			net.faults_injected += 1
 		end
@@ -476,7 +498,7 @@ export function net_recv(
 	if net.pkt_in_flight > 0 then
 		net.pkt_in_flight -= 1
 	end
-	if net.pkt_in_flight == 0 then
+	if net.in_deliver == 0 and net.pkt_in_flight == 0 then
 		net.payload_used = 0
 	end
 	net.delivered_count += 1
@@ -503,7 +525,14 @@ export function net_apply_move(net: *VaporNet, mv: *const vt.VaporMove): i32
 		elseif k == vt.MOVE_WILL_O_WISP then
 			net.corrupt_pct = 0
 		elseif k == vt.MOVE_SANDSTORM then
-			clear_env_modifiers(net)
+			// Clear ONLY Sandstorm's modifiers; preserve WillOWisp (corrupt_pct), Toxic, and base_latency_ns!
+			net.drop_pct = 0
+			net.reorder_pct = 0
+			net.jitter_ns = 0
+			net.dup_pct = 0
+			net.dup_copies = 0
+			net.spike_pct = 0
+			net.spike_ns = 0
 		elseif k == vt.MOVE_TOXIC then
 			net.toxic_active = 0
 			net.toxic_delta = 0
@@ -590,7 +619,7 @@ export function net_apply_move(net: *VaporNet, mv: *const vt.VaporMove): i32
 	elseif k == vt.MOVE_THUNDER_WAVE then
 		local until_st: u32 = 0
 		if mv.duration_steps > 0 then
-			until_st = net.cur_step + mv.duration_steps
+			until_st = vt.sat_add_u32(net.cur_step, mv.duration_steps)
 		end
 		if mv.target_node == vt.NODE_ALL then
 			local i: u32 = 0
@@ -607,6 +636,9 @@ export function net_apply_move(net: *VaporNet, mv: *const vt.VaporMove): i32
 		net.toxic_active = 1
 		if mv.intensity_pct > 0 then
 			net.toxic_delta = mv.intensity_pct
+			if net.toxic_delta > 100 then
+				net.toxic_delta = 100
+			end
 		else
 			net.toxic_delta = 5
 		end
@@ -617,6 +649,9 @@ export function net_apply_move(net: *VaporNet, mv: *const vt.VaporMove): i32
 			if net.corrupt_pct > 100 then net.corrupt_pct = 100 end
 		end
 	elseif k == vt.MOVE_WHIRLPOOL then
+		if mv.target_node ~= vt.NODE_ALL and mv.target_node >= 64 then
+			return vt.VAPOR_ERR_INVAL
+		end
 		local mask: u64 = mv.param_i64 as u64
 		if mask ~= 0 then
 			if mv.target_node == vt.NODE_ALL then
@@ -668,22 +703,22 @@ export function net_apply_move(net: *VaporNet, mv: *const vt.VaporMove): i32
 			net.nodes[mv.target_node].disable_err = err
 		end
 	elseif k == vt.MOVE_PERISH_SONG then
-		local kill_step: u32 = net.cur_step + mv.duration_steps
-		if mv.target_node == vt.NODE_ALL then
-			local i: u32 = 0
-			while i < net.node_cap do
-				if mv.duration_steps == 0 then
-					net.nodes[i].crashed = 1
-				else
-					net.nodes[i].perish_at_step = kill_step
+		// Engine's generation-checked EVENT_KIND_PERISH_KILL is the single authoritative countdown trigger.
+		if mv.duration_steps == 0 or (mv.flags & vt.MOVE_FLAG_INTERNAL) ~= 0 then
+			if mv.target_node == vt.NODE_ALL then
+				local i: u32 = 0
+				while i < net.node_cap do
+					if net.nodes[i].crashed == 0 then
+						net.nodes[i].crashed = 1
+						net.faults_injected += 1
+					end
+					i += 1
 				end
-				i += 1
-			end
-		elseif mv.target_node < net.node_cap then
-			if mv.duration_steps == 0 then
-				net.nodes[mv.target_node].crashed = 1
-			else
-				net.nodes[mv.target_node].perish_at_step = kill_step
+			elseif mv.target_node < net.node_cap then
+				if net.nodes[mv.target_node].crashed == 0 then
+					net.nodes[mv.target_node].crashed = 1
+					net.faults_injected += 1
+				end
 			end
 		end
 	// Cure & Recovery moves
@@ -697,10 +732,12 @@ export function net_apply_move(net: *VaporNet, mv: *const vt.VaporMove): i32
 		elseif mv.target_node < net.node_cap then
 			clear_node_faults(&net.nodes[mv.target_node])
 			local b: u64 = node_bit(mv.target_node)
-			local i: u32 = 0
-			while i < net.node_cap do
-				net.nodes[i].partition_mask = net.nodes[i].partition_mask & (~b)
-				i += 1
+			if b ~= 0 then
+				local i: u32 = 0
+				while i < net.node_cap do
+					net.nodes[i].partition_mask = net.nodes[i].partition_mask & (~b)
+					i += 1
+				end
 			end
 		end
 	elseif k == vt.MOVE_HEAL_BELL then
@@ -724,7 +761,7 @@ export function net_apply_move(net: *VaporNet, mv: *const vt.VaporMove): i32
 	elseif k == vt.MOVE_SAFEGUARD then
 		local dur: u32 = mv.duration_steps
 		if dur == 0 then dur = 1 end
-		net.safeguard_until_step = net.cur_step + dur
+		net.safeguard_until_step = vt.sat_add_u32(net.cur_step, dur)
 	elseif k == vt.MOVE_RECOVER then
 		if mv.target_node == vt.NODE_ALL then
 			local i: u32 = 0
@@ -744,29 +781,24 @@ end
 
 export function net_step(net: *VaporNet, now_ns: u64): i32
 	net.last_now_ns = now_ns
-	net.cur_step += 1
 
-	// Process per-node timed stalls, PerishSong countdowns, and Toxic escalation
+	// Process per-node timed stalls and Toxic escalation (using current step before advancing cur_step)
 	local i: u32 = 0
 	while i < net.node_cap do
 		if net.nodes[i].stall_until_step ~= 0 and net.cur_step >= net.nodes[i].stall_until_step then
 			net.nodes[i].stalled = 0
 			net.nodes[i].stall_until_step = 0
 		end
-		if net.nodes[i].perish_at_step ~= 0 and net.cur_step >= net.nodes[i].perish_at_step then
-			net.nodes[i].crashed = 1
-			net.nodes[i].perish_at_step = 0
-			net.faults_injected += 1
-		end
 		if net.toxic_active ~= 0 and not is_safeguarded(net) then
-			local tl: u32 = net.nodes[i].toxic_level + net.toxic_delta
+			local tl: u32 = vt.sat_add_u32(net.nodes[i].toxic_level, net.toxic_delta)
 			if tl > 100 then tl = 100 end
 			net.nodes[i].toxic_level = tl
 		end
 		i += 1
 	end
 
-	// Push delivery if caller registered a callback
+	// Push delivery if caller registered a callback.
+	// Guard payload_buf against re-entrant net_send compaction & keep slot occupied until callback returns!
 	if net.deliver_fn ~= 0 then
 		while true do
 			local idx: u32 = find_next_ready(net, now_ns)
@@ -778,22 +810,29 @@ export function net_step(net: *VaporNet, now_ns: u64): i32
 			local off: u32 = net.pkts[idx].payload_off
 			local plen: u32 = net.pkts[idx].payload_len
 			local packed: u64 = (src as u64) | ((dst as u64) << 32)
-			local dptr: *const u8 = &net.payload_buf[off] as *const u8
+			local dptr: *const u8 = 0 as *const u8
+			if plen > 0 and (net.payload_buf as u64) ~= 0 then
+				dptr = &net.payload_buf[off] as *const u8
+			end
+			net.delivered_count += 1
+			net.in_deliver += 1
+			local rc: i32 = disp.call_net_deliver(net.deliver_fn, net.deliver_ctx, packed, dptr, plen)
+			net.in_deliver -= 1
 			net.pkts[idx].flags = 0
 			if net.pkt_in_flight > 0 then
 				net.pkt_in_flight -= 1
 			end
-			net.delivered_count += 1
-			local rc: i32 = disp.call_net_deliver(net.deliver_fn, net.deliver_ctx, packed, dptr, plen)
 			if rc ~= 0 then
+				net.cur_step = vt.sat_add_u32(net.cur_step, 1)
 				return rc
 			end
 		end
-		if net.pkt_in_flight == 0 then
+		if net.in_deliver == 0 and net.pkt_in_flight == 0 then
 			net.payload_used = 0
 		end
 	end
 
+	net.cur_step = vt.sat_add_u32(net.cur_step, 1)
 	return vt.VAPOR_OK
 end
 

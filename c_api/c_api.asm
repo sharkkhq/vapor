@@ -36,128 +36,79 @@ if_abi win64_x64
     contract vapor_engine_init
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
 contract vapor_engine_init
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 end
 // hydro: function vapor_engine_set_coverage(eng: *veng.VaporEngine, cov: *vcov.VaporCoverage)
-if_abi win64_x64
-    contract vapor_engine_set_coverage
-        inputs    abi.arg0, abi.arg1
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_engine_set_coverage
     inputs    abi.arg0, abi.arg1
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_engine_set_step_dt(eng: *veng.VaporEngine, step_dt_ns: u64)
-if_abi win64_x64
-    contract vapor_engine_set_step_dt
-        inputs    abi.arg0, abi.arg1
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_engine_set_step_dt
     inputs    abi.arg0, abi.arg1
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_engine_register_cap(eng: *veng.VaporEngine, cap: *const vt.VaporCapability): i32
-if_abi win64_x64
-    contract vapor_engine_register_cap
-        inputs    abi.arg0, abi.arg1
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_engine_register_cap
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_engine_register_net(eng: *veng.VaporEngine, id: u32, net: *vnet.VaporNet): i32
-if_abi win64_x64
-    contract vapor_engine_register_net
-        inputs    abi.arg0, abi.arg1, abi.arg2
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_engine_register_net
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_engine_register_storage(eng: *veng.VaporEngine, id: u32, st: *vsto.VaporStorage): i32
-if_abi win64_x64
-    contract vapor_engine_register_storage
-        inputs    abi.arg0, abi.arg1, abi.arg2
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_engine_register_storage
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_engine_register_clock(eng: *veng.VaporEngine, id: u32, clk: *vclk.VaporClock): i32
-if_abi win64_x64
-    contract vapor_engine_register_clock
-        inputs    abi.arg0, abi.arg1, abi.arg2
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_engine_register_clock
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_engine_schedule_event(eng: *veng.VaporEngine, delay_ns: u64, ev: *const vt.VaporEvent): i32
-if_abi win64_x64
-    contract vapor_engine_schedule_event
-        inputs    abi.arg0, abi.arg1, abi.arg2
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_engine_schedule_event
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
+// hydro: function vapor_engine_peek_ns(eng: *const veng.VaporEngine): u64
+contract vapor_engine_peek_ns
+    inputs    abi.arg0
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+// hydro: function vapor_engine_pop_event(eng: *veng.VaporEngine, out_ev: *vt.VaporEvent): u32
+contract vapor_engine_pop_event
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
 end
 // hydro: function vapor_engine_reset_all(eng: *veng.VaporEngine, seed: u64): i32
 contract vapor_engine_reset_all
@@ -194,78 +145,51 @@ if_abi win64_x64
     contract vapor_net_init
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
 contract vapor_net_init
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 end
 // hydro: function vapor_net_set_payload_buf(net: *vnet.VaporNet, payload_buf: *u8, payload_cap: u32)
-if_abi win64_x64
-    contract vapor_net_set_payload_buf
-        inputs    abi.arg0, abi.arg1, abi.arg2
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_net_set_payload_buf
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_net_set_deliver_cb(net: *vnet.VaporNet, fn_ptr: u64, ctx: u64)
-if_abi win64_x64
-    contract vapor_net_set_deliver_cb
-        inputs    abi.arg0, abi.arg1, abi.arg2
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_net_set_deliver_cb
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_net_set_base_latency(net: *vnet.VaporNet, base_latency_ns: u64)
-if_abi win64_x64
-    contract vapor_net_set_base_latency
-        inputs    abi.arg0, abi.arg1
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_net_set_base_latency
     inputs    abi.arg0, abi.arg1
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
-end
 end
 // hydro: function vapor_net_send(net: *vnet.VaporNet, now_ns: u64, src: u32, dst: u32, data: *const u8, len: u32): i32
 if_abi win64_x64
     contract vapor_net_send
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
 contract vapor_net_send
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 end
@@ -274,78 +198,51 @@ if_abi win64_x64
     contract vapor_net_recv
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
 contract vapor_net_recv
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 end
 // hydro: function vapor_net_is_partitioned(net: *const vnet.VaporNet, src: u32, dst: u32): u32
-if_abi win64_x64
-    contract vapor_net_is_partitioned
-        inputs    abi.arg0, abi.arg1, abi.arg2
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_net_is_partitioned
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_net_node_is_crashed(net: *const vnet.VaporNet, node: u32): u32
-if_abi win64_x64
-    contract vapor_net_node_is_crashed
-        inputs    abi.arg0, abi.arg1
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_net_node_is_crashed
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_net_node_is_stalled(net: *const vnet.VaporNet, node: u32): u32
-if_abi win64_x64
-    contract vapor_net_node_is_stalled
-        inputs    abi.arg0, abi.arg1
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_net_node_is_stalled
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
-end
 end
 // hydro: function vapor_storage_init(st: *vsto.VaporStorage, entries: *vsto.VaporStorageEntry, entry_cap: u32, data_buf: *u8, data_cap: u32)
 if_abi win64_x64
     contract vapor_storage_init
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
 contract vapor_storage_init
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 end
@@ -354,224 +251,125 @@ if_abi win64_x64
     contract vapor_storage_put
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
 contract vapor_storage_put
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 end
 // hydro: function vapor_storage_sync(st: *vsto.VaporStorage, node: u32): i32
-if_abi win64_x64
-    contract vapor_storage_sync
-        inputs    abi.arg0, abi.arg1
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_storage_sync
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
-end
 end
 // hydro: function vapor_storage_get(st: *const vsto.VaporStorage, node: u32, key: u64, out_buf: *u8, out_cap: u32): i32
 if_abi win64_x64
     contract vapor_storage_get
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
 contract vapor_storage_get
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 end
 // hydro: function vapor_storage_is_crashed(st: *const vsto.VaporStorage, node: u32): u32
-if_abi win64_x64
-    contract vapor_storage_is_crashed
-        inputs    abi.arg0, abi.arg1
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_storage_is_crashed
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_clock_init(clk: *vclk.VaporClock, nodes: *vclk.VaporClockNode, node_cap: u32)
-if_abi win64_x64
-    contract vapor_clock_init
-        inputs    abi.arg0, abi.arg1, abi.arg2
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_clock_init
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_clock_now_ns(clk: *const vclk.VaporClock, causal_now_ns: u64, node: u32): u64
-if_abi win64_x64
-    contract vapor_clock_now_ns
-        inputs    abi.arg0, abi.arg1, abi.arg2
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_clock_now_ns
     inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
-end
 end
 // hydro: function vapor_coverage_init(cov: *vcov.VaporCoverage, state_bits: *u64, state_words: u32, trans_bits: *u64, trans_words: u32)
 if_abi win64_x64
     contract vapor_coverage_init
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
 contract vapor_coverage_init
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 end
 // hydro: function vapor_coverage_reset(cov: *vcov.VaporCoverage)
-if_abi win64_x64
-    contract vapor_coverage_reset
-        inputs    abi.arg0
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_coverage_reset
     inputs    abi.arg0
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_move_init(mv: *vt.VaporMove)
-if_abi win64_x64
-    contract vapor_move_init
-        inputs    abi.arg0
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_move_init
     inputs    abi.arg0
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_move_from_name(name: *const u8, len: usize): u32
-if_abi win64_x64
-    contract vapor_move_from_name
-        inputs    abi.arg0, abi.arg1
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_move_from_name
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_move_name(kind: u32, out_len: *usize): *const u8
-if_abi win64_x64
-    contract vapor_move_name
-        inputs    abi.arg0, abi.arg1
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_move_name
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_move_is_cause(kind: u32): u32
-if_abi win64_x64
-    contract vapor_move_is_cause
-        inputs    abi.arg0
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_move_is_cause
     inputs    abi.arg0
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_move_is_cure(kind: u32): u32
-if_abi win64_x64
-    contract vapor_move_is_cure
-        inputs    abi.arg0
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_move_is_cure
     inputs    abi.arg0
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_scenario_config_init(cfg: *vscn.VaporScenarioConfig)
-if_abi win64_x64
-    contract vapor_scenario_config_init
-        inputs    abi.arg0
-        outputs   none
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_scenario_config_init
     inputs    abi.arg0
     outputs   none
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
-end
 end
 // hydro: function vapor_scenario_parse_toml(src: *const u8, slen: usize, cfg: *vscn.VaporScenarioConfig, moves: *vt.VaporMove, move_cap: u32): i32
 if_abi win64_x64
@@ -594,14 +392,14 @@ if_abi win64_x64
     contract vapor_scenario_generate_swarm
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
 contract vapor_scenario_generate_swarm
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 end
@@ -626,48 +424,58 @@ if_abi win64_x64
     contract vapor_scenario_format_toml
         inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
         outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+        clobbers  abi.volatile_gp, flags
         stack_net 0
     end
 else
 contract vapor_scenario_format_toml
     inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
 end
+// hydro: function vapor_rng_seed(rng: *vt.VaporRng, seed: u64)
+contract vapor_rng_seed
+    inputs    abi.arg0, abi.arg1
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+// hydro: function vapor_rng_derive(rng: *vt.VaporRng, master_seed: u64, domain: u64, id: u64)
+contract vapor_rng_derive
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+// hydro: function vapor_rng_next_u64(rng: *vt.VaporRng): u64
+contract vapor_rng_next_u64
+    inputs    abi.arg0
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+// hydro: function vapor_rng_range(rng: *vt.VaporRng, bound: u64): u64
+contract vapor_rng_range
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
 // hydro: function vapor_hash_mix_u64(acc: u64, val: u64): u64
-if_abi win64_x64
-    contract vapor_hash_mix_u64
-        inputs    abi.arg0, abi.arg1
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_hash_mix_u64
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
 end
-end
 // hydro: function vapor_hash_bytes(data: *const u8, len: usize): u64
-if_abi win64_x64
-    contract vapor_hash_bytes
-        inputs    abi.arg0, abi.arg1
-        outputs   abi.ret0
-        clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-        stack_net 0
-    end
-else
 contract vapor_hash_bytes
     inputs    abi.arg0, abi.arg1
     outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
+    clobbers  abi.volatile_gp, flags
     stack_net 0
-end
 end
 region text
 align 4
@@ -684,22 +492,33 @@ vapor_engine_init:
         elseif_arch aarch64
             mov @t0, x4
         end
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, outargs 48, align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l2: u64, l4: u64), outargs 48, align 16
             t0:32 := t0:32
-            r_s4 := t0
+            mem64[stack + frame.l4] = t0
             r_s0 := a0
             r_s1 := a1
-            r_s2 := a2
-            r_s2:32 := r_s2:32
-            r_s3 := a3
+            t0 := a2
+            t0:32 := t0:32
+            mem64[stack + frame.l2] = t0
+            r_s2 := a3
             t0 := r_s0
             if t0 == 0 then
             goto .ret
             end
+            r_s3 = mem64[stack + frame.l2]
+            t0 := r_s1
+            if t0 == 0 then
+            r_s3 = 0
+            end
+            r_s4 = mem64[stack + frame.l4]
+            t0 := r_s2
+            if t0 == 0 then
+            r_s4 = 0
+            end
             a0 := r_s0
             a1 := r_s1
-            a2 := r_s2
-            a3 := r_s3
+            a2 := r_s3
+            a3 := r_s2
             t0 := r_s4
             if_abi win64_x64
                 mov [rsp + 32], @t0
@@ -925,6 +744,60 @@ vapor_engine_schedule_event:
     end
 
 align 4
+vapor_engine_peek_ns:
+    do
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+        let r0 @ abi.ret0, r1 @ abi.ret1
+        let t0 @ abi.t0, t1 @ abi.t1
+        let r_s0 @ abi.s0
+        frame save abi.lr, abi.s0, align 16
+            r_s0 := a0
+            t0 := r_s0
+            if t0 == 0 then
+            movi @t0, 18446744073709551615
+            r0 := t0
+            goto .ret
+            end
+            a0 := r_s0
+            invoke veng.engine_peek_ns
+        .ret:
+        end
+        ret
+    end
+
+align 4
+vapor_engine_pop_event:
+    do
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+        let r0 @ abi.ret0, r1 @ abi.ret1
+        let t0 @ abi.t0, t1 @ abi.t1
+        let r_s0 @ abi.s0, r_s1 @ abi.s1
+        frame save abi.lr, abi.s0, abi.s1, align 16
+            r_s0 := a0
+            r_s1 := a1
+            t0 := r_s0
+            if t0 == 0 then
+            t0 = 0
+            r0 := t0
+            goto .ret
+            end
+            a0 := r_s0
+            a1 := r_s1
+            invoke veng.engine_pop_event
+            t0 := r0
+            if t0 ~= 0 then
+            t0 = 1
+            r0 := t0
+            goto .ret
+            end
+            t0 = 0
+            r0 := t0
+        .ret:
+        end
+        ret
+    end
+
+align 4
 vapor_engine_reset_all:
     do
         let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
@@ -993,13 +866,13 @@ vapor_engine_run_steps:
         elseif_arch aarch64
             mov @t0, x4
         end
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, outargs 48, align 16
-            r_s4 := t0
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l4: u64), outargs 48, align 16
+            mem64[stack + frame.l4] = t0
             r_s1 := a0
             r_s0 := a1
             r_s2 := a2
-            r_s3 := a3
-            r_s3:32 := r_s3:32
+            r_s4 := a3
+            r_s4:32 := r_s4:32
             t0 := r_s1
             if t0 == 0 then
                 goto .L13
@@ -1020,6 +893,11 @@ vapor_engine_run_steps:
             a1 := t0
             invoke veng.engine_set_step_dt
             end
+            r_s3 := r_s4
+            t0 := r_s2
+            if t0 == 0 then
+            r_s3 = 0
+            end
             a0 := r_s1
             t0 = mem64[r_s0]
             a1 := t0
@@ -1034,7 +912,7 @@ vapor_engine_run_steps:
             elseif_arch aarch64
                 mov x4, @t0
             end
-            t0 := r_s4
+            t0 = mem64[stack + frame.l4]
             if_abi win64_x64
                 mov [rsp + 40], @t0
             elseif_arch x86_64
@@ -1062,22 +940,33 @@ vapor_net_init:
         elseif_arch aarch64
             mov @t0, x4
         end
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, outargs 48, align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l2: u64, l4: u64), outargs 48, align 16
             t0:32 := t0:32
-            r_s4 := t0
+            mem64[stack + frame.l4] = t0
             r_s0 := a0
             r_s1 := a1
-            r_s2 := a2
-            r_s2:32 := r_s2:32
-            r_s3 := a3
+            t0 := a2
+            t0:32 := t0:32
+            mem64[stack + frame.l2] = t0
+            r_s2 := a3
             t0 := r_s0
             if t0 == 0 then
             goto .ret
             end
+            r_s3 = mem64[stack + frame.l2]
+            t0 := r_s1
+            if t0 == 0 then
+            r_s3 = 0
+            end
+            r_s4 = mem64[stack + frame.l4]
+            t0 := r_s2
+            if t0 == 0 then
+            r_s4 = 0
+            end
             a0 := r_s0
             a1 := r_s1
-            a2 := r_s2
-            a3 := r_s3
+            a2 := r_s3
+            a3 := r_s2
             t0 := r_s4
             if_abi win64_x64
                 mov [rsp + 32], @t0
@@ -1098,15 +987,20 @@ vapor_net_set_payload_buf:
         let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
-        let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+        let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
             r_s0 := a0
             r_s1 := a1
-            r_s2 := a2
-            r_s2:32 := r_s2:32
+            r_s3 := a2
+            r_s3:32 := r_s3:32
             t0 := r_s0
             if t0 == 0 then
             goto .ret
+            end
+            r_s2 := r_s3
+            t0 := r_s1
+            if t0 == 0 then
+            r_s2 = 0
             end
             a0 := r_s0
             a1 := r_s1
@@ -1384,22 +1278,33 @@ vapor_storage_init:
         elseif_arch aarch64
             mov @t0, x4
         end
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, outargs 48, align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l2: u64, l4: u64), outargs 48, align 16
             t0:32 := t0:32
-            r_s4 := t0
+            mem64[stack + frame.l4] = t0
             r_s0 := a0
             r_s1 := a1
-            r_s2 := a2
-            r_s2:32 := r_s2:32
-            r_s3 := a3
+            t0 := a2
+            t0:32 := t0:32
+            mem64[stack + frame.l2] = t0
+            r_s2 := a3
             t0 := r_s0
             if t0 == 0 then
             goto .ret
             end
+            r_s3 = mem64[stack + frame.l2]
+            t0 := r_s1
+            if t0 == 0 then
+            r_s3 = 0
+            end
+            r_s4 = mem64[stack + frame.l4]
+            t0 := r_s2
+            if t0 == 0 then
+            r_s4 = 0
+            end
             a0 := r_s0
             a1 := r_s1
-            a2 := r_s2
-            a3 := r_s3
+            a2 := r_s3
+            a3 := r_s2
             t0 := r_s4
             if_abi win64_x64
                 mov [rsp + 32], @t0
@@ -1570,15 +1475,20 @@ vapor_clock_init:
         let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
-        let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+        let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
             r_s0 := a0
             r_s1 := a1
-            r_s2 := a2
-            r_s2:32 := r_s2:32
+            r_s3 := a2
+            r_s3:32 := r_s3:32
             t0 := r_s0
             if t0 == 0 then
             goto .ret
+            end
+            r_s2 := r_s3
+            t0 := r_s1
+            if t0 == 0 then
+            r_s2 = 0
             end
             a0 := r_s0
             a1 := r_s1
@@ -1630,22 +1540,33 @@ vapor_coverage_init:
         elseif_arch aarch64
             mov @t0, x4
         end
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, outargs 48, align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l2: u64, l4: u64), outargs 48, align 16
             t0:32 := t0:32
-            r_s4 := t0
+            mem64[stack + frame.l4] = t0
             r_s0 := a0
             r_s1 := a1
-            r_s2 := a2
-            r_s2:32 := r_s2:32
-            r_s3 := a3
+            t0 := a2
+            t0:32 := t0:32
+            mem64[stack + frame.l2] = t0
+            r_s2 := a3
             t0 := r_s0
             if t0 == 0 then
             goto .ret
             end
+            r_s3 = mem64[stack + frame.l2]
+            t0 := r_s1
+            if t0 == 0 then
+            r_s3 = 0
+            end
+            r_s4 = mem64[stack + frame.l4]
+            t0 := r_s2
+            if t0 == 0 then
+            r_s4 = 0
+            end
             a0 := r_s0
             a1 := r_s1
-            a2 := r_s2
-            a3 := r_s3
+            a2 := r_s3
+            a3 := r_s2
             t0 := r_s4
             if_abi win64_x64
                 mov [rsp + 32], @t0
@@ -1710,6 +1631,12 @@ vapor_move_from_name:
         frame save abi.lr, abi.s0, abi.s1, align 16
             r_s0 := a0
             r_s1 := a1
+            t0 := r_s0
+            if t0 == 0 then
+            t0 = 0
+            r0 := t0
+            goto .ret
+            end
             a0 := r_s0
             a1 := r_s1
             invoke vscn.move_from_name
@@ -1821,18 +1748,23 @@ vapor_scenario_parse_toml:
         elseif_arch aarch64
             mov @t0, x4
         end
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, outargs 48, align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l4: u64), outargs 48, align 16
             t0:32 := t0:32
-            r_s4 := t0
-            r_s0 := a0
-            r_s1 := a1
-            r_s2 := a2
-            r_s3 := a3
-            a0 := r_s0
-            a1 := r_s1
-            a2 := r_s2
-            a3 := r_s3
-            t0 := r_s4
+            mem64[stack + frame.l4] = t0
+            r_s2 := a0
+            r_s3 := a1
+            r_s4 := a2
+            r_s0 := a3
+            r_s1 = mem64[stack + frame.l4]
+            t0 := r_s0
+            if t0 == 0 then
+            r_s1 = 0
+            end
+            a0 := r_s2
+            a1 := r_s3
+            a2 := r_s4
+            a3 := r_s0
+            t0 := r_s1
             if_abi win64_x64
                 mov [rsp + 32], @t0
             elseif_arch x86_64
@@ -1860,20 +1792,25 @@ vapor_scenario_generate_swarm:
         elseif_arch aarch64
             mov @t0, x4
         end
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, outargs 48, align 16
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l4: u64), outargs 48, align 16
             t0:32 := t0:32
-            r_s4 := t0
-            r_s0 := a0
-            r_s1 := a1
-            r_s1:32 := r_s1:32
-            r_s2 := a2
-            r_s2:32 := r_s2:32
-            r_s3 := a3
-            a0 := r_s0
-            a1 := r_s1
-            a2 := r_s2
-            a3 := r_s3
-            t0 := r_s4
+            mem64[stack + frame.l4] = t0
+            r_s2 := a0
+            r_s3 := a1
+            r_s3:32 := r_s3:32
+            r_s4 := a2
+            r_s4:32 := r_s4:32
+            r_s0 := a3
+            r_s1 = mem64[stack + frame.l4]
+            t0 := r_s0
+            if t0 == 0 then
+            r_s1 = 0
+            end
+            a0 := r_s2
+            a1 := r_s3
+            a2 := r_s4
+            a3 := r_s0
+            t0 := r_s1
             if_abi win64_x64
                 mov [rsp + 32], @t0
             elseif_arch x86_64
@@ -1983,18 +1920,23 @@ vapor_scenario_format_toml:
         elseif_arch aarch64
             mov @t0, x4
         end
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, outargs 48, align 16
-            r_s4 := t0
-            r_s0 := a0
-            r_s1 := a1
-            r_s2 := a2
-            r_s2:32 := r_s2:32
-            r_s3 := a3
-            a0 := r_s0
-            a1 := r_s1
-            a2 := r_s2
-            a3 := r_s3
-            t0 := r_s4
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, locals(l4: u64), outargs 48, align 16
+            mem64[stack + frame.l4] = t0
+            r_s2 := a0
+            r_s0 := a1
+            r_s3 := a2
+            r_s3:32 := r_s3:32
+            r_s4 := a3
+            r_s1 := r_s3
+            t0 := r_s0
+            if t0 == 0 then
+            r_s1 = 0
+            end
+            a0 := r_s2
+            a1 := r_s0
+            a2 := r_s1
+            a3 := r_s4
+            t0 = mem64[stack + frame.l4]
             if_abi win64_x64
                 mov [rsp + 32], @t0
             elseif_arch x86_64
@@ -2003,6 +1945,100 @@ vapor_scenario_format_toml:
                 mov x4, @t0
             end
             invoke vscn.scenario_format_toml
+        .ret:
+        end
+        ret
+    end
+
+align 4
+vapor_rng_seed:
+    do
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+        let r0 @ abi.ret0, r1 @ abi.ret1
+        let t0 @ abi.t0, t1 @ abi.t1
+        let r_s0 @ abi.s0, r_s1 @ abi.s1
+        frame save abi.lr, abi.s0, abi.s1, align 16
+            r_s0 := a0
+            r_s1 := a1
+            t0 := r_s0
+            if t0 == 0 then
+            goto .ret
+            end
+            a0 := r_s0
+            a1 := r_s1
+            invoke vt.rng_seed
+        .ret:
+        end
+        ret
+    end
+
+align 4
+vapor_rng_derive:
+    do
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+        let r0 @ abi.ret0, r1 @ abi.ret1
+        let t0 @ abi.t0, t1 @ abi.t1
+        let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2, r_s3 @ abi.s3
+        frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, align 16
+            r_s0 := a0
+            r_s1 := a1
+            r_s2 := a2
+            r_s3 := a3
+            t0 := r_s0
+            if t0 == 0 then
+            goto .ret
+            end
+            a0 := r_s0
+            a1 := r_s1
+            a2 := r_s2
+            a3 := r_s3
+            invoke vt.rng_derive
+        .ret:
+        end
+        ret
+    end
+
+align 4
+vapor_rng_next_u64:
+    do
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+        let r0 @ abi.ret0, r1 @ abi.ret1
+        let t0 @ abi.t0, t1 @ abi.t1
+        let r_s0 @ abi.s0
+        frame save abi.lr, abi.s0, align 16
+            r_s0 := a0
+            t0 := r_s0
+            if t0 == 0 then
+            t0 = 0
+            r0 := t0
+            goto .ret
+            end
+            a0 := r_s0
+            invoke vt.rng_next_u64
+        .ret:
+        end
+        ret
+    end
+
+align 4
+vapor_rng_range:
+    do
+        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+        let r0 @ abi.ret0, r1 @ abi.ret1
+        let t0 @ abi.t0, t1 @ abi.t1
+        let r_s0 @ abi.s0, r_s1 @ abi.s1
+        frame save abi.lr, abi.s0, abi.s1, align 16
+            r_s0 := a0
+            r_s1 := a1
+            t0 := r_s0
+            if t0 == 0 then
+            t0 = 0
+            r0 := t0
+            goto .ret
+            end
+            a0 := r_s0
+            a1 := r_s1
+            invoke vt.rng_range
         .ret:
         end
         ret
@@ -2059,15 +2095,15 @@ end
 
 // @hydro-provenance v1
 // @hydro-tool ver=0.1.0 commit=dev blake3=5abb370a78a4aa33746612c852d2134ac341ed4f0044608e4f542262660ee4b0 target=portable
-// @hydro-input kind=hydro path=c_api.hydro ver=1.0.0 blake3=677470a688ee1f51cfc06cdf51d4c7321f343587e9b91c927223d965bd278ea6
+// @hydro-input kind=hydro path=c_api.hydro ver=1.0.0 blake3=576f63818bd37623ba1ea6f599df341cb5ae564505e78faa5aef56ef76f8b0ce
 // @hydro-input kind=asm path=std/mem.asm ver=1.0.0 blake3=fd1f6813a4ebc53f61a3d3b344443c6f9a4699fafd712cd1757ffbb641b735e3
 // @hydro-input kind=asm path=std/toml.asm ver=1.0.0 blake3=e828e2f8c281b49a724d2142835014482a887075c562d20a4d7d0acf2a8f3af7
-// @hydro-input kind=asm path=vapor/clock.asm ver=1.0.0 blake3=049516b046b20446ed272bc694bf799a5af02676879ca1f882dd5ba34dcb29be
-// @hydro-input kind=asm path=vapor/coverage.asm ver=1.0.0 blake3=fddba3a4d9994d673e52c8b02130f830d593950ae521c831d0ebff967524e118
-// @hydro-input kind=asm path=vapor/dispatch.asm ver=1.0.0 blake3=765057525b72cfda72f72e61e17fca685a1529da602558578935a24d2e30ea7e
-// @hydro-input kind=asm path=vapor/engine.asm ver=1.0.0 blake3=54d4513a1a8d8b78b38fcdfd70664ea6de1e0ca616370aa7a010fd30a2b55a4c
-// @hydro-input kind=asm path=vapor/net.asm ver=1.0.0 blake3=ec45ffe3395386716732f98ec011000f6a8339d29fddd8739f8e433c9ccec2c4
-// @hydro-input kind=asm path=vapor/scenario.asm ver=1.0.0 blake3=18f7652d11d45157ea003b9aedcf4481b9c9f250e5d24d2af3da7927388b65c0
-// @hydro-input kind=asm path=vapor/storage.asm ver=1.0.0 blake3=f35868ed060922318819bbbeb509be9c9fcb8996e6806eab9c2aa830e1c5c004
-// @hydro-input kind=asm path=vapor/types.asm ver=1.0.0 blake3=cf9dc2370f325f883808bd44d6712fc7357028b6e0190e9ac4497811b6301fef
+// @hydro-input kind=asm path=vapor/clock.asm ver=1.0.0 blake3=1e8e5499dbf2aeed4707ae503cbb8a4b0a0598294e1336289cc8fabb29eb6e63
+// @hydro-input kind=asm path=vapor/coverage.asm ver=1.0.0 blake3=53383d9b177e58834acf04f32956504e994977ab2fcc007535ce99b7411bc82c
+// @hydro-input kind=asm path=vapor/dispatch.asm ver=1.0.0 blake3=87afd23dce5e4e622f26e0b99d4779e0aaf04bee07f54ba01841a2856bfac83a
+// @hydro-input kind=asm path=vapor/engine.asm ver=1.0.0 blake3=8d6a094189d125ad786668f8599304daa32ceef9826f98b1180730f56274709b
+// @hydro-input kind=asm path=vapor/net.asm ver=1.0.0 blake3=51d7fcb0024dfe7ee35a60c21ee63d46faf6d7f1bfed06e7a3a854dc6e47d669
+// @hydro-input kind=asm path=vapor/scenario.asm ver=1.0.0 blake3=3aa773a4970a7a4fb3149f6a1819351d63c448589ff0ad2a03c8030c6b5588c9
+// @hydro-input kind=asm path=vapor/storage.asm ver=1.0.0 blake3=ef8d6e8770d3160797a25f301ec16ff7d75f55feaffc7d57cbaa98e7e19166ef
+// @hydro-input kind=asm path=vapor/types.asm ver=1.0.0 blake3=ae7c26e13374246a89f98f4c0f1ae0af5dc79dbb27b824deb2264e206e6b577e
 // @hydro-provenance-end

@@ -27,6 +27,8 @@ export const CLK_NODES:    u32   = 8
 export const COV_WORDS:    u32   = 64
 export const CMD_BUF_CAP:  usize = 4096
 export const OUT_BUF_CAP:  usize = 4096
+export const TMP_PATH_CAP: usize = 512
+export const ERR_EEXIST:   i64   = -17
 
 export const CAP_ID_NET:   u32 = 1
 export const CAP_ID_STO:   u32 = 2
@@ -97,6 +99,9 @@ export struct CliWorkspace
 	cov_tbits:   [64]u64
 	cmd_buf:     [4096]u8
 	out_buf:     [4096]u8
+	tmp_path:    [512]u8
+	envp:        **const u8
+	tmp_seq:     u64
 	eng:         veng.VaporEngine
 	net:         vnet.VaporNet
 	sto:         vsto.VaporStorage
@@ -171,17 +176,25 @@ function parse_u64_cstr(s: *const u8): (u64, bool)
 			else
 				return 0, false
 			end
+			if (val >> 60) ~= 0 then
+				return 0, false
+			end
 			val = (val << 4) | d
 			i += 1
 		end
 		return val, true
 	end
+	local max_u64: u64 = 0xFFFFFFFFFFFFFFFF
 	while s[i] ~= 0 do
 		local c: u8 = s[i]
 		if c < ('0' as u8) or c > ('9' as u8) then
 			return 0, false
 		end
-		val = val * 10 + ((c - ('0' as u8)) as u64)
+		local d: u64 = (c - ('0' as u8)) as u64
+		if val > (max_u64 - d) / 10 then
+			return 0, false
+		end
+		val = val * 10 + d
 		i += 1
 	end
 	return val, true
@@ -259,11 +272,13 @@ function ob_hex64(ob: *OutBuf, val: u64)
 	end
 end
 
-function ob_flush_out(ob: *OutBuf)
+function ob_flush_out(ob: *OutBuf): i64
 	if ob.len > 0 then
-		hio.write_stdout(ob.buf as *const u8, ob.len)
+		local rc: i64 = hio.write_stdout(ob.buf as *const u8, ob.len)
 		ob.len = 0
+		return rc
 	end
+	return 0
 end
 
 function ob_flush_err(ob: *OutBuf)
@@ -273,8 +288,8 @@ function ob_flush_err(ob: *OutBuf)
 	end
 end
 
-function write_out_cstr(s: *const u8)
-	hio.write_stdout(s, cstr_len(s))
+function write_out_cstr(s: *const u8): i64
+	return hio.write_stdout(s, cstr_len(s))
 end
 
 function write_err_cstr(s: *const u8)
@@ -332,7 +347,7 @@ export function ref_proto_reset(eng_raw: *u8, cap_raw: *u8): i32
 	st.clk = saved_clk
 	st.node_count = saved_nc
 	if st.node_count == 0 or st.node_count > NET_NODES then
-		st.node_count = 4
+		st.node_count = NET_NODES
 	end
 	st.target_mode = saved_tm
 	return vt.VAPOR_OK
@@ -514,19 +529,19 @@ end
 
 // Wire up full multi-capability VAPOR engine in CliWorkspace
 function setup_ref_engine(ws: *CliWorkspace, cbs: *const CliCbTable, target_mode: u32, step_ms: u32)
-	vnet.net_init(&ws.net, &ws.net_nodes[0], 4, &ws.net_pkts[0], NET_PKTS)
+	vnet.net_init(&ws.net, &ws.net_nodes[0], NET_NODES, &ws.net_pkts[0], NET_PKTS)
 	vnet.net_set_payload_buf(&ws.net, &ws.net_pbuf[0], NET_PBUF_CAP as u32)
 	vnet.net_set_base_latency(&ws.net, 1000000)
 
 	vsto.storage_init(&ws.sto, &ws.sto_entries[0], STO_ENTRIES, &ws.sto_dbuf[0], STO_DBUF_CAP as u32)
-	vclk.clock_init(&ws.clk, &ws.clk_nodes[0], 4)
+	vclk.clock_init(&ws.clk, &ws.clk_nodes[0], CLK_NODES)
 	vcov.coverage_init(&ws.cov, &ws.cov_sbits[0], COV_WORDS, &ws.cov_tbits[0], COV_WORDS)
 
 	smem.zero(&ws.proto as *u8, sizeof(RefProtoState))
 	ws.proto.net = &ws.net
 	ws.proto.sto = &ws.sto
 	ws.proto.clk = &ws.clk
-	ws.proto.node_count = 4
+	ws.proto.node_count = NET_NODES
 	ws.proto.target_mode = target_mode
 
 	veng.engine_init(&ws.eng, &ws.caps[0], MAX_CAPS, &ws.events[0], MAX_EVENTS)
@@ -554,9 +569,62 @@ function setup_ref_engine(ws: *CliWorkspace, cbs: *const CliCbTable, target_mode
 end
 
 // ============================================================================
-// Shell Command Wrapper for `--exec` Oracles
+// Auto Move-Seed Re-Derivation & Secure Unique Temp File Oracle Execution
 // Exports VAPOR_SCENARIO="$1" and passes "$1" automatically for simple commands.
 // ============================================================================
+
+function rederive_auto_move_seeds(moves: *vt.VaporMove, count: u32, cur_seed: u64)
+	local i: u32 = 0
+	while i < count do
+		if (moves[i].flags & vt.MOVE_FLAG_AUTO_SEED) ~= 0 then
+			moves[i].move_seed = vt.splitmix64_mix((cur_seed ^ vt.DOMAIN_MOVE) + (i as u64))
+		end
+		i += 1
+	end
+end
+
+function lookup_tmpdir(envp: **const u8): (*const u8, usize)
+	if (envp as u64) ~= 0 then
+		local i: usize = 0
+		while (envp[i] as u64) ~= 0 do
+			local e: *const u8 = envp[i]
+			local elen: usize = cstr_len(e)
+			if elen > 7 and smem.eq(e, "TMPDIR=", 7) then
+				local val: *const u8 = &e[7]
+				local vlen: usize = elen - 7
+				while vlen > 1 and val[vlen - 1] == ('/' as u8) do
+					vlen -= 1
+				end
+				if vlen > 0 and vlen <= TMP_PATH_CAP - 64 then
+					return val, vlen
+				end
+				break
+			end
+			i += 1
+		end
+	end
+	return "/tmp", 4
+end
+
+function build_temp_path(ws: *CliWorkspace, pid: u64, seq: u64): bool
+	local dir_ptr, dir_len = lookup_tmpdir(ws.envp)
+	local ob: OutBuf
+	ob_init(&ob, &ws.tmp_path[0], TMP_PATH_CAP - 1)
+	ob_bytes(&ob, dir_ptr, dir_len)
+	if dir_len == 0 or dir_ptr[dir_len - 1] ~= ('/' as u8) then
+		ob_bytes(&ob, "/", 1)
+	end
+	ob_cstr(&ob, "vapor_")
+	ob_u64(&ob, pid)
+	ob_bytes(&ob, "_", 1)
+	ob_u64(&ob, seq)
+	ob_cstr(&ob, ".toml")
+	if ob.len >= TMP_PATH_CAP - 1 then
+		return false
+	end
+	ws.tmp_path[ob.len] = 0
+	return true
+end
 
 function has_shell_syntax_or_env(cmd: *const u8): bool
 	local len: usize = cstr_len(cmd)
@@ -565,7 +633,10 @@ function has_shell_syntax_or_env(cmd: *const u8): bool
 		local c: u8 = cmd[i]
 		if c == ('$' as u8) or c == (';' as u8) or c == ('|' as u8) or c == ('&' as u8)
 			or c == ('>' as u8) or c == ('<' as u8) or c == ('(' as u8) or c == (')' as u8)
-			or c == ('`' as u8) then
+			or c == ('`' as u8) or c == (10 as u8) or c == (13 as u8) or c == ('#' as u8)
+			or c == (39 as u8) or c == ('"' as u8) or c == ('\\' as u8)
+			or c == ('{' as u8) or c == ('}' as u8)
+			or c == ('*' as u8) or c == ('?' as u8) or c == ('[' as u8) then
 			return true
 		end
 		// Check for literal "VAPOR_SCENARIO"
@@ -599,21 +670,41 @@ function exec_scenario_oracle(
 	cfg: *const vscn.VaporScenarioConfig,
 	moves: *const vt.VaporMove,
 	move_count: u32,
-	tmp_path: *const u8,
 	raw_cmd: *const u8
 ): i32
 	local flen: usize = vscn.scenario_format_toml(cfg, moves, move_count, &ws.toml_out[0], TOML_BUF_CAP)
 	if flen == 0 then
 		return -1
 	end
-	local wrc: i64 = hio.write_file(tmp_path, &ws.toml_out[0] as *const u8, flen)
-	if wrc < 0 then
-		return -1
-	end
 	if not build_exec_wrapper(&ws.cmd_buf[0], CMD_BUF_CAP, raw_cmd) then
 		return -1
 	end
-	return hio.exec_oracle(&ws.cmd_buf[0] as *const u8, tmp_path, 0 as *const u8)
+
+	local pid: u64 = hio.get_pid()
+	local created: bool = false
+	local tries: u32 = 0
+	while tries < 256 do
+		ws.tmp_seq += 1
+		if not build_temp_path(ws, pid, ws.tmp_seq) then
+			return -1
+		end
+		local wrc: i64 = hio.write_temp_file_excl(&ws.tmp_path[0] as *const u8, &ws.toml_out[0] as *const u8, flen)
+		if wrc >= 0 then
+			created = true
+			break
+		end
+		if wrc ~= ERR_EEXIST then
+			return -1
+		end
+		tries += 1
+	end
+	if not created then
+		return -1
+	end
+
+	local rc: i32 = hio.exec_oracle(&ws.cmd_buf[0] as *const u8, &ws.tmp_path[0] as *const u8, 0 as *const u8)
+	hio.unlink_file(&ws.tmp_path[0] as *const u8)
+	return rc
 end
 
 // ============================================================================
@@ -931,7 +1022,7 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 			end
 			i += 1
 			local v, ok = parse_u64_cstr(argv[i])
-			if not ok or v == 0 then
+			if not ok or v == 0 or v > 0xFFFFFFFF then
 				write_err_cstr("vapor run: invalid --seeds value\n")
 				return 1
 			end
@@ -944,7 +1035,7 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 			end
 			i += 1
 			local v, ok = parse_u64_cstr(argv[i])
-			if not ok then
+			if not ok or v > 0xFFFFFFFF then
 				write_err_cstr("vapor run: invalid --steps value\n")
 				return 1
 			end
@@ -982,6 +1073,13 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 			ob_flush_err(&ob)
 			return 1
 		else
+			if (scenario_path as u64) ~= 0 then
+				ob_cstr(&ob, "vapor run: unexpected extra positional argument ")
+				ob_cstr(&ob, arg)
+				ob_cstr(&ob, "\n")
+				ob_flush_err(&ob)
+				return 1
+			end
 			scenario_path = arg
 		end
 		i += 1
@@ -1030,7 +1128,8 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 		local si: u32 = 0
 		while si < cfg.seeds do
 			run_cfg.seed = cfg.seed + (si as u64)
-			local rc: i32 = exec_scenario_oracle(ws, &run_cfg, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, "/tmp/vapor_run.toml", exec_cmd)
+			rederive_auto_move_seeds(&ws.moves_in[0], cfg.move_count, run_cfg.seed)
+			local rc: i32 = exec_scenario_oracle(ws, &run_cfg, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, exec_cmd)
 			if rc ~= 0 then
 				ob_cstr(&ob, "[VAPOR FAIL] name=")
 				if cfg.name_len > 0 then
@@ -1069,7 +1168,10 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 		ob_cstr(&ob, " steps=")
 		ob_u64(&ob, cfg.steps as u64)
 		ob_cstr(&ob, " exec=ok\n")
-		ob_flush_out(&ob)
+		if ob_flush_out(&ob) < 0 then
+			write_err_cstr("vapor run: failed to write output to stdout\n")
+			return 1
+		end
 		return 0
 	end
 
@@ -1081,6 +1183,7 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 	local si: u32 = 0
 	while si < cfg.seeds do
 		local cur_seed: u64 = cfg.seed + (si as u64)
+		rederive_auto_move_seeds(&ws.moves_in[0], cfg.move_count, cur_seed)
 		local res: vt.VaporResult
 		local erc: i32 = veng.engine_run_steps(&ws.eng, cur_seed, cfg.steps, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, &res)
 		if erc ~= vt.VAPOR_OK then
@@ -1160,7 +1263,10 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 	ob_cstr(&ob, " trace_hash=")
 	ob_hex64(&ob, combined_hash)
 	ob_cstr(&ob, "\n")
-	ob_flush_out(&ob)
+	if ob_flush_out(&ob) < 0 then
+		write_err_cstr("vapor run: failed to write output to stdout\n")
+		return 1
+	end
 	return 0
 end
 
@@ -1181,7 +1287,6 @@ function shrink_exec_ddmin(
 	exec_cmd: *const u8,
 	verbose: bool
 ): (u32, i32)
-	local tmp_cand: *const u8 = "/tmp/vapor_shrink_cand.toml"
 	local cur: *vt.VaporMove = &ws.moves_out[0]
 	local scr: *vt.VaporMove = &ws.moves_scr[0]
 
@@ -1189,14 +1294,14 @@ function shrink_exec_ddmin(
 	local cur_n: u32 = in_count
 
 	// Initial oracle run to establish target non-zero exit code
-	local orig_rc: i32 = exec_scenario_oracle(ws, cfg, cur as *const vt.VaporMove, cur_n, tmp_cand, exec_cmd)
-	if orig_rc <= 0 then
+	local orig_rc: i32 = exec_scenario_oracle(ws, cfg, cur as *const vt.VaporMove, cur_n, exec_cmd)
+	if orig_rc <= 0 or orig_rc == 126 or orig_rc == 127 then
 		return cur_n, orig_rc
 	end
 
 	// Quick check: empty move schedule already reproduces exact failure?
 	if cur_n > 0 then
-		local rc_empty: i32 = exec_scenario_oracle(ws, cfg, scr as *const vt.VaporMove, 0, tmp_cand, exec_cmd)
+		local rc_empty: i32 = exec_scenario_oracle(ws, cfg, scr as *const vt.VaporMove, 0, exec_cmd)
 		if rc_empty == orig_rc then
 			return 0, orig_rc
 		end
@@ -1213,12 +1318,12 @@ function shrink_exec_ddmin(
 		// 1a. Try single chunks (subsets)
 		local ci: u32 = 0
 		while ci < gran do
-			local lo: u32 = (ci * cur_n) / gran
-			local hi: u32 = ((ci + 1) * cur_n) / gran
+			local lo: u32 = (((ci as u64) * (cur_n as u64)) / (gran as u64)) as u32
+			local hi: u32 = ((((ci as u64) + 1) * (cur_n as u64)) / (gran as u64)) as u32
 			local clen: u32 = hi - lo
 			if clen > 0 and clen < cur_n then
 				copy_moves_buf(scr, &cur[lo] as *const vt.VaporMove, clen)
-				local rc: i32 = exec_scenario_oracle(ws, cfg, scr as *const vt.VaporMove, clen, tmp_cand, exec_cmd)
+				local rc: i32 = exec_scenario_oracle(ws, cfg, scr as *const vt.VaporMove, clen, exec_cmd)
 				if rc == orig_rc then
 					copy_moves_buf(cur, scr as *const vt.VaporMove, clen)
 					cur_n = clen
@@ -1244,8 +1349,8 @@ function shrink_exec_ddmin(
 		// 1b. Try complements (removing chunk ci)
 		ci = 0
 		while ci < gran do
-			local lo: u32 = (ci * cur_n) / gran
-			local hi: u32 = ((ci + 1) * cur_n) / gran
+			local lo: u32 = (((ci as u64) * (cur_n as u64)) / (gran as u64)) as u32
+			local hi: u32 = ((((ci as u64) + 1) * (cur_n as u64)) / (gran as u64)) as u32
 			local comp_n: u32 = cur_n - (hi - lo)
 			if comp_n > 0 and comp_n < cur_n then
 				if lo > 0 then
@@ -1254,7 +1359,7 @@ function shrink_exec_ddmin(
 				if hi < cur_n then
 					copy_moves_buf(&scr[lo], &cur[hi] as *const vt.VaporMove, cur_n - hi)
 				end
-				local rc: i32 = exec_scenario_oracle(ws, cfg, scr as *const vt.VaporMove, comp_n, tmp_cand, exec_cmd)
+				local rc: i32 = exec_scenario_oracle(ws, cfg, scr as *const vt.VaporMove, comp_n, exec_cmd)
 				if rc == orig_rc then
 					copy_moves_buf(cur, scr as *const vt.VaporMove, comp_n)
 					cur_n = comp_n
@@ -1282,9 +1387,11 @@ function shrink_exec_ddmin(
 		end
 
 		if gran < cur_n then
-			gran = gran * 2
-			if gran > cur_n then
+			local next_gran: u64 = (gran as u64) * 2
+			if next_gran > (cur_n as u64) then
 				gran = cur_n
+			else
+				gran = next_gran as u32
 			end
 		else
 			break
@@ -1308,7 +1415,7 @@ function shrink_exec_ddmin(
 					end
 					m += 1
 				end
-				local rc: i32 = exec_scenario_oracle(ws, cfg, scr as *const vt.VaporMove, out_k, tmp_cand, exec_cmd)
+				local rc: i32 = exec_scenario_oracle(ws, cfg, scr as *const vt.VaporMove, out_k, exec_cmd)
 				if rc == orig_rc then
 					copy_moves_buf(cur, scr as *const vt.VaporMove, out_k)
 					cur_n = out_k
@@ -1322,7 +1429,7 @@ function shrink_exec_ddmin(
 	end
 
 	// Final verification run on minimized schedule
-	local verify_rc: i32 = exec_scenario_oracle(ws, cfg, cur as *const vt.VaporMove, cur_n, tmp_cand, exec_cmd)
+	local verify_rc: i32 = exec_scenario_oracle(ws, cfg, cur as *const vt.VaporMove, cur_n, exec_cmd)
 	if verify_rc ~= orig_rc then
 		return cur_n, -1
 	end
@@ -1373,7 +1480,7 @@ function cmd_shrink(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 			end
 			i += 1
 			local v, ok = parse_u64_cstr(argv[i])
-			if not ok then
+			if not ok or v > 0xFFFFFFFF then
 				write_err_cstr("vapor shrink: invalid --steps value\n")
 				return 1
 			end
@@ -1411,6 +1518,13 @@ function cmd_shrink(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 			ob_flush_err(&ob)
 			return 1
 		else
+			if (scenario_path as u64) ~= 0 then
+				ob_cstr(&ob, "vapor shrink: unexpected extra positional argument ")
+				ob_cstr(&ob, arg)
+				ob_cstr(&ob, "\n")
+				ob_flush_err(&ob)
+				return 1
+			end
 			scenario_path = arg
 		end
 		i += 1
@@ -1448,12 +1562,17 @@ function cmd_shrink(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 
 	if has_seed then cfg.seed = ov_seed end
 	if has_steps then cfg.steps = ov_steps end
+	rederive_auto_move_seeds(&ws.moves_in[0], cfg.move_count, cfg.seed)
 
 	local to_stdout: bool = cstr_eq(out_path, "-")
 
 	// Mode A: External --exec ddmin shrinker
 	if (exec_cmd as u64) ~= 0 then
 		local min_n, exit_rc = shrink_exec_ddmin(ws, &cfg, cfg.move_count, exec_cmd, verbose)
+		if exit_rc == 126 or exit_rc == 127 then
+			write_err_cstr("[VAPOR SHRINK FAIL] external command not executable or not found (exit 126/127)\n")
+			return 1
+		end
 		if exit_rc < 0 then
 			write_err_cstr("[VAPOR SHRINK FAIL] external oracle execution failed or non-deterministic\n")
 			return 1
@@ -1470,7 +1589,11 @@ function cmd_shrink(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 		end
 
 		if to_stdout then
-			hio.write_stdout(&ws.toml_out[0] as *const u8, flen)
+			local wrc: i64 = hio.write_stdout(&ws.toml_out[0] as *const u8, flen)
+			if wrc < 0 then
+				write_err_cstr("[VAPOR SHRINK FAIL] failed to write minimal TOML to stdout\n")
+				return 1
+			end
 			ob_cstr(&ob, "[VAPOR SHRINK PASS] original=")
 			ob_u64(&ob, cfg.move_count as u64)
 			ob_cstr(&ob, " minimal=")
@@ -1497,7 +1620,10 @@ function cmd_shrink(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 			ob_cstr(&ob, " out=")
 			ob_cstr(&ob, out_path)
 			ob_cstr(&ob, "\n")
-			ob_flush_out(&ob)
+			if ob_flush_out(&ob) < 0 then
+				write_err_cstr("[VAPOR SHRINK FAIL] failed to write summary to stdout\n")
+				return 1
+			end
 		end
 		return 0
 	end
@@ -1536,7 +1662,11 @@ function cmd_shrink(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 	end
 
 	if to_stdout then
-		hio.write_stdout(&ws.toml_out[0] as *const u8, flen)
+		local wrc: i64 = hio.write_stdout(&ws.toml_out[0] as *const u8, flen)
+		if wrc < 0 then
+			write_err_cstr("[VAPOR SHRINK FAIL] failed to write repro TOML to stdout\n")
+			return 1
+		end
 		ob_cstr(&ob, "[VAPOR SHRINK PASS] original=")
 		ob_u64(&ob, cfg.move_count as u64)
 		ob_cstr(&ob, " minimal=")
@@ -1567,7 +1697,10 @@ function cmd_shrink(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 		ob_cstr(&ob, " out=")
 		ob_cstr(&ob, out_path)
 		ob_cstr(&ob, "\n")
-		ob_flush_out(&ob)
+		if ob_flush_out(&ob) < 0 then
+			write_err_cstr("[VAPOR SHRINK FAIL] failed to write summary to stdout\n")
+			return 1
+		end
 	end
 	return 0
 end
@@ -1584,6 +1717,8 @@ export function cli_main(
 	cbs: *const CliCbTable
 ): i32
 	hio.set_envp(envp)
+	ws.envp = envp
+	ws.tmp_seq = 0
 
 	if argc < 2 then
 		return cmd_help()

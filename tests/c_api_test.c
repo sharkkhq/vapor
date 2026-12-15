@@ -38,11 +38,11 @@ _Static_assert(sizeof(vapor_net_node_t) == 32, "vapor_net_node_t size");
 _Static_assert(sizeof(vapor_net_packet_t) == 40, "vapor_net_packet_t size");
 _Static_assert(sizeof(vapor_net_t) == 208, "vapor_net_t size");
 _Static_assert(sizeof(vapor_storage_entry_t) == 64, "vapor_storage_entry_t size");
-_Static_assert(sizeof(vapor_storage_t) == 120, "vapor_storage_t size");
+_Static_assert(sizeof(vapor_storage_t) == 144, "vapor_storage_t size");
 _Static_assert(sizeof(vapor_clock_node_t) == 32, "vapor_clock_node_t size");
 _Static_assert(sizeof(vapor_clock_t) == 48, "vapor_clock_t size");
 _Static_assert(sizeof(vapor_coverage_t) == 56, "vapor_coverage_t size");
-_Static_assert(sizeof(vapor_engine_t) == 160, "vapor_engine_t size");
+_Static_assert(sizeof(vapor_engine_t) == 168, "vapor_engine_t size");
 
 _Static_assert(offsetof(vapor_move_t, param_i64) == 32, "vapor_move_t.param_i64 offset");
 _Static_assert(offsetof(vapor_move_t, move_seed) == 40, "vapor_move_t.move_seed offset");
@@ -55,6 +55,15 @@ _Static_assert(offsetof(vapor_result_t, faults_injected) == 56, "vapor_result_t.
 _Static_assert(offsetof(vapor_scenario_config_t, seed) == 32, "vapor_scenario_config_t.seed offset");
 _Static_assert(offsetof(vapor_scenario_config_t, move_count) == 60, "vapor_scenario_config_t.move_count offset");
 _Static_assert(offsetof(vapor_shrink_result_t, original_count) == 64, "vapor_shrink_result_t.original_count offset");
+_Static_assert(offsetof(vapor_net_t, in_deliver) == 0xCC, "vapor_net_t.in_deliver offset");
+_Static_assert(offsetof(vapor_storage_t, disable_pct) == 0x74, "vapor_storage_t.disable_pct offset");
+_Static_assert(offsetof(vapor_storage_t, master_seed) == 0x78, "vapor_storage_t.master_seed offset");
+_Static_assert(offsetof(vapor_storage_t, op_seq) == 0x80, "vapor_storage_t.op_seq offset");
+_Static_assert(offsetof(vapor_storage_t, cap_id) == 0x88, "vapor_storage_t.cap_id offset");
+_Static_assert(offsetof(vapor_engine_t, cure_gen) == 0xA0, "vapor_engine_t.cure_gen offset");
+_Static_assert(VAPOR_MOVE_FLAG_EXPIRE == 1u, "VAPOR_MOVE_FLAG_EXPIRE");
+_Static_assert(VAPOR_MOVE_FLAG_INTERNAL == 2u, "VAPOR_MOVE_FLAG_INTERNAL");
+_Static_assert(VAPOR_MOVE_FLAG_AUTO_SEED == 4u, "VAPOR_MOVE_FLAG_AUTO_SEED");
 
 #define CHECK(cond, msg)                                                      \
     do {                                                                      \
@@ -719,13 +728,132 @@ static int test_c5_ddmin_shrink_and_repro(void) {
     return 0;
 }
 
+/* ============================================================================
+ * C6: Public PRNG, Event Queue Peek/Pop & NULL-Buffer Safety (#16, #17)
+ * ============================================================================ */
+
+static int test_c6_rng_events_and_null_safety(void) {
+    /* 6a. Deterministic PRNG API (vapor_rng_seed, derive, next_u64, range) */
+    vapor_rng_t r1, r2, r3;
+    vapor_rng_seed(&r1, UINT64_C(0x123456789ABCDEF0));
+    vapor_rng_seed(&r2, UINT64_C(0x123456789ABCDEF0));
+    vapor_rng_seed(&r3, 0);
+    CHECK((r3.s0 | r3.s1 | r3.s2 | r3.s3) != 0, "seed 0 produces non-zero RNG state");
+
+    for (int i = 0; i < 16; ++i) {
+        uint64_t v1 = vapor_rng_next_u64(&r1);
+        uint64_t v2 = vapor_rng_next_u64(&r2);
+        CHECK(v1 == v2, "vapor_rng_next_u64 deterministic for identical seed");
+    }
+
+    vapor_rng_derive(&r1, UINT64_C(0xCAFE), VAPOR_DOMAIN_NET, 7);
+    vapor_rng_derive(&r2, UINT64_C(0xCAFE), VAPOR_DOMAIN_NET, 7);
+    vapor_rng_derive(&r3, UINT64_C(0xCAFE), VAPOR_DOMAIN_STORAGE, 7);
+    uint64_t d1 = vapor_rng_next_u64(&r1);
+    uint64_t d2 = vapor_rng_next_u64(&r2);
+    uint64_t d3 = vapor_rng_next_u64(&r3);
+    CHECK(d1 == d2, "vapor_rng_derive deterministic");
+    CHECK(d1 != d3, "vapor_rng_derive domain-separated");
+
+    CHECK(vapor_rng_range(&r1, 0) == 0, "vapor_rng_range bound 0 -> 0");
+    CHECK(vapor_rng_range(&r1, 1) == 0, "vapor_rng_range bound 1 -> 0");
+    for (int i = 0; i < 32; ++i) {
+        CHECK(vapor_rng_range(&r1, 17) < 17, "vapor_rng_range strictly < bound");
+    }
+
+    /* NULL RNG guards */
+    vapor_rng_seed(NULL, 42);
+    vapor_rng_derive(NULL, 42, VAPOR_DOMAIN_ENGINE, 1);
+    CHECK(vapor_rng_next_u64(NULL) == 0, "vapor_rng_next_u64(NULL) == 0");
+    CHECK(vapor_rng_range(NULL, 100) == 0, "vapor_rng_range(NULL, 100) == 0");
+
+    /* 6b. Engine Event Queue Peek & Pop (vapor_engine_peek_ns, vapor_engine_pop_event) */
+    vapor_capability_t caps[2];
+    vapor_event_t events[8];
+    vapor_engine_t eng;
+    vapor_engine_init(&eng, caps, 2, events, 8);
+
+    CHECK(vapor_engine_peek_ns(NULL) == UINT64_MAX, "peek_ns(NULL) == UINT64_MAX");
+    CHECK(vapor_engine_pop_event(NULL, NULL) == 0, "pop_event(NULL) == 0");
+    CHECK(vapor_engine_peek_ns(&eng) == UINT64_MAX, "empty engine peek_ns == UINT64_MAX");
+    vapor_event_t popped;
+    CHECK(vapor_engine_pop_event(&eng, &popped) == 0, "empty engine pop_event == 0");
+
+    vapor_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = VAPOR_EVENT_KIND_CUSTOM;
+    ev.a0 = 500;
+    CHECK(vapor_engine_schedule_event(&eng, 500, &ev) == VAPOR_OK, "schedule delay 500");
+    ev.a0 = 1001;
+    CHECK(vapor_engine_schedule_event(&eng, 100, &ev) == VAPOR_OK, "schedule delay 100 (#1)");
+    ev.a0 = 1002;
+    CHECK(vapor_engine_schedule_event(&eng, 100, &ev) == VAPOR_OK, "schedule delay 100 (#2)");
+    ev.a0 = 300;
+    CHECK(vapor_engine_schedule_event(&eng, 300, &ev) == VAPOR_OK, "schedule delay 300");
+
+    CHECK(vapor_engine_peek_ns(&eng) == 100, "peek_ns returns earliest 100");
+    CHECK(vapor_engine_pop_event(&eng, &popped) == 1 && popped.deliver_at_ns == 100 && popped.a0 == 1001,
+          "pop 1st earliest (tie_seq order)");
+    CHECK(vapor_engine_pop_event(&eng, &popped) == 1 && popped.deliver_at_ns == 100 && popped.a0 == 1002,
+          "pop 2nd earliest (tie_seq order)");
+    CHECK(vapor_engine_peek_ns(&eng) == 300, "peek_ns advances to 300");
+    CHECK(vapor_engine_pop_event(&eng, NULL) == 1, "pop with out_ev=NULL drops event safely");
+    CHECK(vapor_engine_peek_ns(&eng) == 500, "peek_ns advances to 500");
+    CHECK(vapor_engine_pop_event(&eng, &popped) == 1 && popped.deliver_at_ns == 500 && popped.a0 == 500,
+          "pop final event 500");
+    CHECK(vapor_engine_peek_ns(&eng) == UINT64_MAX, "queue empty after draining");
+    CHECK(vapor_engine_pop_event(&eng, &popped) == 0, "pop on drained queue returns 0");
+
+    /* 6c. NULL Buffer + Nonzero Cap Safety (#16) */
+    vapor_engine_t null_eng;
+    vapor_engine_init(&null_eng, NULL, 16, NULL, 32);
+    CHECK(null_eng.cap_cap == 0 && null_eng.event_cap == 0, "engine_init clamps NULL buffer caps to 0");
+    vapor_capability_t dummy_cap;
+    memset(&dummy_cap, 0, sizeof(dummy_cap));
+    CHECK(vapor_engine_register_cap(&null_eng, &dummy_cap) == VAPOR_ERR_FULL, "NULL caps rejects register");
+    CHECK(vapor_engine_schedule_event(&null_eng, 10, &ev) == VAPOR_ERR_FULL, "NULL events rejects schedule");
+
+    vapor_net_t null_net;
+    vapor_net_init(&null_net, NULL, 8, NULL, 16);
+    CHECK(null_net.node_cap == 0 && null_net.pkt_cap == 0, "net_init clamps NULL buffer caps to 0");
+    vapor_net_set_payload_buf(&null_net, NULL, 4096);
+    CHECK(null_net.payload_cap == 0, "net_set_payload_buf clamps NULL buffer cap to 0");
+    CHECK(vapor_net_send(&null_net, 0, 0, 0, (const uint8_t *)"x", 1) == VAPOR_ERR_INVAL, "NULL net rejects send");
+
+    vapor_storage_t null_st;
+    vapor_storage_init(&null_st, NULL, 16, NULL, 4096);
+    CHECK(null_st.entry_cap == 0 && null_st.data_cap == 0, "storage_init clamps NULL buffer caps to 0");
+    CHECK(vapor_storage_put(&null_st, 0, 1, (const uint8_t *)"x", 1) == VAPOR_ERR_FULL, "NULL storage rejects put");
+
+    vapor_clock_t null_clk;
+    vapor_clock_init(&null_clk, NULL, 8);
+    CHECK(null_clk.node_cap == 0, "clock_init clamps NULL buffer cap to 0");
+    CHECK(vapor_clock_now_ns(&null_clk, 9999ULL, 0) == 9999ULL, "NULL clock nodes safe in now_ns");
+
+    vapor_coverage_t null_cov;
+    vapor_coverage_init(&null_cov, NULL, 16, NULL, 16);
+    CHECK(null_cov.state_words == 0 && null_cov.trans_words == 0, "coverage_init clamps NULL buffer words to 0");
+    vapor_coverage_reset(&null_cov);
+
+    /* NULL moves + nonzero count/cap safety */
+    vapor_scenario_config_t scfg;
+    vapor_scenario_config_init(&scfg);
+    char tbuf[256];
+    CHECK(vapor_scenario_format_toml(&scfg, NULL, 5, tbuf, sizeof(tbuf)) > 0, "format_toml clamps NULL moves");
+    CHECK(vapor_move_from_name(NULL, 10) == VAPOR_MOVE_NONE, "move_from_name(NULL, 10) == NONE");
+
+    printf("[PASS] C6: Public PRNG + engine peek/pop + NULL-buffer safety verified\n");
+    return 0;
+}
+
 int main(void) {
     if (test_c1_moves_and_types() != 0) return 1;
     if (test_c2_custom_c_capability() != 0) return 1;
     if (test_c3_builtin_capabilities() != 0) return 1;
     if (test_c4_toml_and_roundtrip() != 0) return 1;
     if (test_c5_ddmin_shrink_and_repro() != 0) return 1;
+    if (test_c6_rng_events_and_null_safety() != 0) return 1;
 
-    printf("ALL 5 C ABI SUITES PASSED (C1..C5)!\n");
+    printf("ALL 6 C ABI SUITES PASSED (C1..C6)!\n");
     return 0;
 }

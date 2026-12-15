@@ -31,9 +31,17 @@ export function coverage_init(
 )
 	smem.zero(cov as *u8, sizeof(VaporCoverage))
 	cov.state_bits = state_bits
-	cov.state_words = state_words
+	if (state_bits as u64) == 0 then
+		cov.state_words = 0
+	else
+		cov.state_words = state_words
+	end
 	cov.trans_bits = trans_bits
-	cov.trans_words = trans_words
+	if (trans_bits as u64) == 0 then
+		cov.trans_words = 0
+	else
+		cov.trans_words = trans_words
+	end
 	coverage_reset(cov)
 end
 
