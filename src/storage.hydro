@@ -1,0 +1,484 @@
+// src/storage.hydro — VAPOR Built-in CAP_STORAGE Crashable Durable Storage
+// Strictly separates volatile vs durable (fsync'd) state, crash-at-write, intra-episode Recover vs inter-episode Reset.
+
+module_version 1, 0, 0
+
+import "std/mem.asm" as smem
+import "vapor/types.asm" as vt
+
+export const ST_ENTRY_OCCUPIED: u32 = 1
+export const ST_HAS_VOL:        u32 = 2
+export const ST_HAS_DUR:        u32 = 4
+export const ST_CORRUPTED:      u32 = 8
+
+export const ST_INV_DURABLE_CORRUPT: i32 = 201
+export const ST_INV_BOUNDS:          i32 = 202
+
+export struct VaporStorageEntry
+	node_id:  u32
+	flags:    u32
+	key:      u64
+	vol_off:  u32
+	vol_len:  u32
+	dur_off:  u32
+	dur_len:  u32
+	dur_hash: u64
+	vol_hash: u64
+	sync_gen: u64
+	_pad:     u64
+end
+
+const assert(sizeof(VaporStorageEntry) == 64)
+
+export struct VaporStorage
+	entries:              *VaporStorageEntry
+	data_buf:             *u8
+	write_count:          u64
+	sync_count:           u64
+	crash_count:          u64
+	recover_count:        u64
+	crash_on_write:       u64
+	crashed_mask:         u64
+	faults_injected:      u64
+	entry_cap:            u32
+	entry_count:          u32
+	data_cap:             u32
+	data_used:            u32
+	crash_target_node:    u32
+	crashed_all:          u32
+	disable_node:         u32
+	disable_err:          i32
+	disable_active:       u32
+	safeguard_until_step: u32
+	cur_step:             u32
+	_pad:                 u32
+end
+
+const assert(sizeof(VaporStorage) == 120)
+
+region text
+
+function node_bit(n: u32): u64
+	return (1 as u64) << ((n & 63) as u64)
+end
+
+function is_safeguarded(st: *const VaporStorage): bool
+	return st.safeguard_until_step ~= 0 and st.cur_step < st.safeguard_until_step
+end
+
+export function storage_is_crashed(st: *const VaporStorage, node: u32): bool
+	if st.crashed_all ~= 0 then
+		return true
+	end
+	return (st.crashed_mask & node_bit(node)) ~= 0
+end
+
+// Zero-heap in-place compaction of all active volatile + durable slices in data_buf.
+function storage_compact(st: *VaporStorage)
+	local write_pos: u32 = 0
+	local min_cursor: u32 = 0
+	while true do
+		local best_idx: u32 = 0xFFFFFFFF
+		local best_is_dur: u32 = 0
+		local best_off: u32 = 0xFFFFFFFF
+		local i: u32 = 0
+		while i < st.entry_cap do
+			if (st.entries[i].flags & ST_ENTRY_OCCUPIED) ~= 0 then
+				if (st.entries[i].flags & ST_HAS_VOL) ~= 0 and st.entries[i].vol_len > 0 then
+					local vo: u32 = st.entries[i].vol_off
+					if vo >= min_cursor and vo < best_off then
+						best_off = vo
+						best_idx = i
+						best_is_dur = 0
+					end
+				end
+				if (st.entries[i].flags & ST_HAS_DUR) ~= 0 and st.entries[i].dur_len > 0 then
+					local doff: u32 = st.entries[i].dur_off
+					if doff >= min_cursor and doff < best_off then
+						best_off = doff
+						best_idx = i
+						best_is_dur = 1
+					end
+				end
+			end
+			i += 1
+		end
+		if best_idx == 0xFFFFFFFF then
+			break
+		end
+		local slen: u32 = 0
+		if best_is_dur == 0 then
+			slen = st.entries[best_idx].vol_len
+		else
+			slen = st.entries[best_idx].dur_len
+		end
+		if best_off ~= write_pos then
+			smem.move(&st.data_buf[write_pos], &st.data_buf[best_off] as *const u8, slen as usize)
+		end
+		if best_is_dur == 0 then
+			st.entries[best_idx].vol_off = write_pos
+		else
+			st.entries[best_idx].dur_off = write_pos
+		end
+		write_pos += slen
+		min_cursor = best_off + slen
+	end
+	st.data_used = write_pos
+end
+
+function alloc_data(st: *VaporStorage, len: u32): (u32, bool)
+	if len == 0 then
+		return 0, true
+	end
+	if len > st.data_cap then
+		return 0, false
+	end
+	if st.data_used + len > st.data_cap then
+		storage_compact(st)
+		if st.data_used + len > st.data_cap then
+			return 0, false
+		end
+	end
+	local off: u32 = st.data_used
+	st.data_used += len
+	return off, true
+end
+
+function find_entry(st: *const VaporStorage, node: u32, key: u64): u32
+	local i: u32 = 0
+	while i < st.entry_cap do
+		if (st.entries[i].flags & ST_ENTRY_OCCUPIED) ~= 0 then
+			if st.entries[i].node_id == node and st.entries[i].key == key then
+				return i
+			end
+		end
+		i += 1
+	end
+	return 0xFFFFFFFF
+end
+
+function find_or_alloc_entry(st: *VaporStorage, node: u32, key: u64): u32
+	local idx: u32 = find_entry(st, node, key)
+	if idx ~= 0xFFFFFFFF then
+		return idx
+	end
+	local i: u32 = 0
+	while i < st.entry_cap do
+		if (st.entries[i].flags & ST_ENTRY_OCCUPIED) == 0 then
+			smem.zero(&st.entries[i] as *u8, sizeof(VaporStorageEntry))
+			st.entries[i].node_id = node
+			st.entries[i].key = key
+			st.entries[i].flags = ST_ENTRY_OCCUPIED
+			st.entry_count += 1
+			return i
+		end
+		i += 1
+	end
+	return 0xFFFFFFFF
+end
+
+export function storage_init(
+	st: *VaporStorage,
+	entries: *VaporStorageEntry,
+	entry_cap: u32,
+	data_buf: *u8,
+	data_cap: u32
+)
+	smem.zero(st as *u8, sizeof(VaporStorage))
+	st.entries = entries
+	st.entry_cap = entry_cap
+	st.data_buf = data_buf
+	st.data_cap = data_cap
+	storage_reset(st)
+end
+
+// Inter-episode wipe: volatile := 0, durable := 0, all fault latches cleared.
+export function storage_reset(st: *VaporStorage): i32
+	if (st.entries as u64) ~= 0 and st.entry_cap > 0 then
+		smem.zero(st.entries as *u8, (st.entry_cap as usize) * sizeof(VaporStorageEntry))
+	end
+	st.entry_count = 0
+	st.data_used = 0
+	st.write_count = 0
+	st.sync_count = 0
+	st.crash_count = 0
+	st.recover_count = 0
+	st.crash_on_write = 0
+	st.crash_target_node = vt.NODE_ALL
+	st.crashed_mask = 0
+	st.crashed_all = 0
+	st.disable_node = vt.NODE_ALL
+	st.disable_err = 0
+	st.disable_active = 0
+	st.safeguard_until_step = 0
+	st.cur_step = 0
+	st.faults_injected = 0
+	return vt.VAPOR_OK
+end
+
+// Drops all unsynced volatile writes on node while preserving durable (synced) state intact.
+export function storage_crash(st: *VaporStorage, node: u32)
+	if node == vt.NODE_ALL then
+		st.crashed_all = 1
+		st.crashed_mask = 0xFFFFFFFFFFFFFFFF
+	else
+		st.crashed_mask = st.crashed_mask | node_bit(node)
+	end
+	st.crash_count += 1
+	local i: u32 = 0
+	while i < st.entry_cap do
+		if (st.entries[i].flags & ST_ENTRY_OCCUPIED) ~= 0 then
+			if node == vt.NODE_ALL or st.entries[i].node_id == node then
+				st.entries[i].flags = st.entries[i].flags & (~ST_HAS_VOL)
+				st.entries[i].vol_off = 0
+				st.entries[i].vol_len = 0
+				st.entries[i].vol_hash = 0
+			end
+		end
+		i += 1
+	end
+end
+
+// Intra-episode reboot: volatile := durable on node, clears crashed flag.
+export function storage_recover(st: *VaporStorage, node: u32): i32
+	if node == vt.NODE_ALL then
+		st.crashed_all = 0
+		st.crashed_mask = 0
+	else
+		st.crashed_all = 0
+		st.crashed_mask = st.crashed_mask & (~node_bit(node))
+	end
+	st.recover_count += 1
+	local i: u32 = 0
+	while i < st.entry_cap do
+		if (st.entries[i].flags & ST_ENTRY_OCCUPIED) ~= 0 then
+			if node == vt.NODE_ALL or st.entries[i].node_id == node then
+				if (st.entries[i].flags & ST_HAS_DUR) ~= 0 then
+					local dlen: u32 = st.entries[i].dur_len
+					local voff, ok = alloc_data(st, dlen)
+					if not ok then
+						return vt.VAPOR_ERR_FULL
+					end
+					if dlen > 0 then
+						smem.copy(&st.data_buf[voff], &st.data_buf[st.entries[i].dur_off] as *const u8, dlen as usize)
+					end
+					st.entries[i].vol_off = voff
+					st.entries[i].vol_len = dlen
+					st.entries[i].vol_hash = st.entries[i].dur_hash
+					st.entries[i].flags = st.entries[i].flags | ST_HAS_VOL
+				else
+					// Never synced -> vanishes on reboot
+					st.entries[i].flags = 0
+					if st.entry_count > 0 then
+						st.entry_count -= 1
+					end
+				end
+			end
+		end
+		i += 1
+	end
+	return storage_check_inv(st)
+end
+
+export function storage_put(st: *VaporStorage, node: u32, key: u64, data: *const u8, len: u32): i32
+	if len > 0 and (data as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if storage_is_crashed(st, node) then
+		return vt.VAPOR_ERR_CRASHED
+	end
+	local safe: bool = is_safeguarded(st)
+	if not safe and st.disable_active ~= 0 then
+		if st.disable_node == vt.NODE_ALL or st.disable_node == node then
+			st.faults_injected += 1
+			if st.disable_err ~= 0 then
+				return st.disable_err
+			end
+			return vt.VAPOR_ERR_DISABLED
+		end
+	end
+
+	st.write_count += 1
+
+	// Torn-write / power-loss crash trigger on write #N (WillOWisp)
+	if not safe and st.crash_on_write ~= 0 and st.write_count >= st.crash_on_write then
+		if st.crash_target_node == vt.NODE_ALL or st.crash_target_node == node then
+			st.crash_on_write = 0
+			st.faults_injected += 1
+			storage_crash(st, node)
+			return vt.VAPOR_ERR_CRASHED
+		end
+	end
+
+	local idx: u32 = find_or_alloc_entry(st, node, key)
+	if idx == 0xFFFFFFFF then
+		return vt.VAPOR_ERR_FULL
+	end
+	local voff, ok = alloc_data(st, len)
+	if not ok then
+		return vt.VAPOR_ERR_FULL
+	end
+	if len > 0 then
+		smem.copy(&st.data_buf[voff], data, len as usize)
+	end
+	st.entries[idx].vol_off = voff
+	st.entries[idx].vol_len = len
+	st.entries[idx].vol_hash = vt.hash_bytes(data, len as usize)
+	st.entries[idx].flags = st.entries[idx].flags | ST_HAS_VOL
+	return vt.VAPOR_OK
+end
+
+export function storage_sync(st: *VaporStorage, node: u32): i32
+	if node ~= vt.NODE_ALL and storage_is_crashed(st, node) then
+		return vt.VAPOR_ERR_CRASHED
+	end
+	local i: u32 = 0
+	while i < st.entry_cap do
+		if (st.entries[i].flags & ST_ENTRY_OCCUPIED) ~= 0 then
+			if node == vt.NODE_ALL or st.entries[i].node_id == node then
+				if (st.entries[i].flags & ST_HAS_VOL) ~= 0 then
+					local vlen: u32 = st.entries[i].vol_len
+					local doff, ok = alloc_data(st, vlen)
+					if not ok then
+						return vt.VAPOR_ERR_FULL
+					end
+					if vlen > 0 then
+						smem.copy(&st.data_buf[doff], &st.data_buf[st.entries[i].vol_off] as *const u8, vlen as usize)
+					end
+					st.entries[i].dur_off = doff
+					st.entries[i].dur_len = vlen
+					st.entries[i].dur_hash = st.entries[i].vol_hash
+					st.entries[i].sync_gen += 1
+					st.entries[i].flags = st.entries[i].flags | ST_HAS_DUR
+				end
+			end
+		end
+		i += 1
+	end
+	st.sync_count += 1
+	return vt.VAPOR_OK
+end
+
+export function storage_get(st: *const VaporStorage, node: u32, key: u64, out_buf: *u8, out_cap: u32): i32
+	if storage_is_crashed(st, node) then
+		return vt.VAPOR_ERR_CRASHED
+	end
+	local idx: u32 = find_entry(st, node, key)
+	if idx == 0xFFFFFFFF then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	if (st.entries[idx].flags & ST_HAS_VOL) == 0 then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	local vlen: u32 = st.entries[idx].vol_len
+	local clen: u32 = vlen
+	if clen > out_cap then
+		clen = out_cap
+	end
+	if clen > 0 and (out_buf as u64) ~= 0 then
+		smem.copy(out_buf, &st.data_buf[st.entries[idx].vol_off] as *const u8, clen as usize)
+	end
+	return vlen as i32
+end
+
+export function storage_apply_move(st: *VaporStorage, mv: *const vt.VaporMove): i32
+	local k: u32 = mv.kind
+	local is_exp: bool = (mv.flags & vt.MOVE_FLAG_EXPIRE) ~= 0
+	if is_exp then
+		if k == vt.MOVE_DISABLE then
+			st.disable_active = 0
+		elseif k == vt.MOVE_WILL_O_WISP then
+			st.crash_on_write = 0
+		end
+		return vt.VAPOR_OK
+	end
+
+	if k == vt.MOVE_WILL_O_WISP then
+		if mv.param_u32 > 0 then
+			st.crash_on_write = st.write_count + (mv.param_u32 as u64)
+			st.crash_target_node = mv.target_node
+		else
+			storage_crash(st, mv.target_node)
+			st.faults_injected += 1
+		end
+	elseif k == vt.MOVE_PERISH_SONG then
+		if mv.duration_steps == 0 then
+			storage_crash(st, mv.target_node)
+			st.faults_injected += 1
+		end
+	elseif k == vt.MOVE_DISABLE then
+		st.disable_active = 1
+		st.disable_node = mv.target_node
+		st.disable_err = mv.param_i64 as i32
+	elseif k == vt.MOVE_RECOVER then
+		return storage_recover(st, mv.target_node)
+	elseif k == vt.MOVE_REFRESH or k == vt.MOVE_HEAL_BELL then
+		st.disable_active = 0
+	elseif k == vt.MOVE_HAZE then
+		st.crash_on_write = 0
+		st.disable_active = 0
+	elseif k == vt.MOVE_SAFEGUARD then
+		local dur: u32 = mv.duration_steps
+		if dur == 0 then dur = 1 end
+		st.safeguard_until_step = st.cur_step + dur
+		return storage_check_inv(st)
+	end
+	return vt.VAPOR_OK
+end
+
+export function storage_step(st: *VaporStorage, now_ns: u64): i32
+	local _unused: u64 = now_ns
+	st.cur_step += 1
+	return vt.VAPOR_OK
+end
+
+// Invariant: every previously synced durable key MUST remain intact & uncorrupted across crashes.
+export function storage_check_inv(st: *const VaporStorage): i32
+	if st.data_used > st.data_cap then
+		return ST_INV_BOUNDS
+	end
+	local i: u32 = 0
+	while i < st.entry_cap do
+		if (st.entries[i].flags & ST_ENTRY_OCCUPIED) ~= 0 then
+			if (st.entries[i].flags & ST_CORRUPTED) ~= 0 then
+				return ST_INV_DURABLE_CORRUPT
+			end
+			if (st.entries[i].flags & ST_HAS_DUR) ~= 0 then
+				local doff: u32 = st.entries[i].dur_off
+				local dlen: u32 = st.entries[i].dur_len
+				if doff > st.data_cap or dlen > st.data_cap - doff then
+					return ST_INV_BOUNDS
+				end
+				local h: u64 = vt.hash_bytes(&st.data_buf[doff] as *const u8, dlen as usize)
+				if h ~= st.entries[i].dur_hash then
+					return ST_INV_DURABLE_CORRUPT
+				end
+			end
+		end
+		i += 1
+	end
+	return vt.VAPOR_OK
+end
+
+export function storage_snap_hash(st: *const VaporStorage): u64
+	local h: u64 = 0x53544F534E415031 // "STOSNAP1"
+	h = vt.hash_mix_u64(h, st.write_count)
+	h = vt.hash_mix_u64(h, st.sync_count)
+	h = vt.hash_mix_u64(h, st.crash_count)
+	h = vt.hash_mix_u64(h, st.recover_count)
+	h = vt.hash_mix_u64(h, st.crashed_mask)
+	local i: u32 = 0
+	while i < st.entry_cap do
+		if (st.entries[i].flags & ST_ENTRY_OCCUPIED) ~= 0 then
+			h = vt.hash_mix_u64(h, ((st.entries[i].node_id as u64) << 32) | (st.entries[i].flags as u64))
+			h = vt.hash_mix_u64(h, st.entries[i].key)
+			h = vt.hash_mix_u64(h, st.entries[i].vol_hash)
+			h = vt.hash_mix_u64(h, st.entries[i].dur_hash)
+			h = vt.hash_mix_u64(h, st.entries[i].sync_gen)
+		end
+		i += 1
+	end
+	return h
+end
+
+end

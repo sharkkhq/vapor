@@ -1,0 +1,324 @@
+// src/types.hydro — VAPOR Core Types, Pokemon Move IDs, Deterministic PRNG & Integer Hashing
+// Zero libc, zero heap, zero float/SIMD, 100% deterministic across x86_64 and aarch64.
+
+module_version 1, 0, 0
+
+// ============================================================================
+// Pokemon Move IDs (Orthogonal, Zero-Bloat Set)
+// ============================================================================
+
+// Adversarial Condition Moves (Cause Faults)
+export const MOVE_NONE:         u32 = 0
+export const MOVE_SMOKESCREEN:  u32 = 1   // packet drop / visibility loss (intensity_pct 0..100)
+export const MOVE_CONFUSE_RAY:  u32 = 2   // packet reorder & jitter (intensity_pct, param_i64 = max jitter ns)
+export const MOVE_DOUBLE_TEAM:  u32 = 3   // packet duplication storm (intensity_pct, param_u32 = extra copies)
+export const MOVE_TRICK_ROOM:   u32 = 4   // clock skew / time warp (target_node or NODE_ALL, param_i64 = skew_ns)
+export const MOVE_SANDSTORM:    u32 = 5   // compound chaos: drop + reorder + dup + latency burst
+export const MOVE_SPIKES:       u32 = 6   // tail latency spikes (intensity_pct, param_i64 = spike delay ns)
+export const MOVE_THUNDER_WAVE: u32 = 7   // node stall / freeze / EAGAIN backpressure (target_node, duration_steps)
+export const MOVE_TOXIC:        u32 = 8   // escalating fault intensity compounding every step (intensity_pct delta)
+export const MOVE_WILL_O_WISP:  u32 = 9   // bit-flip payload corruption OR torn write / power-loss crash at param_u32
+export const MOVE_WHIRLPOOL:    u32 = 10  // asymmetric network partition isolating target_node or group_mask in param_i64
+export const MOVE_DISABLE:      u32 = 11  // targeted capability/syscall error injection (param_i64 = err_code, intensity_pct)
+export const MOVE_PERISH_SONG:  u32 = 12  // bounded countdown duration_steps to forced node kill/crash
+
+// Cure, Recovery & Verification Moves (Heal & Prove Invariants)
+export const MOVE_REFRESH:      u32 = 101 // cure all faults on single target_node
+export const MOVE_HEAL_BELL:    u32 = 102 // cure all node status/partition faults globally & flush delayed queues
+export const MOVE_HAZE:         u32 = 103 // reset all global environmental modifiers
+export const MOVE_SAFEGUARD:    u32 = 104 // enforce all capability invariants now + arm fault-immunity shield
+export const MOVE_RECOVER:      u32 = 105 // reboot crashed target_node from durable storage snapshot
+export const MOVE_MIST:         u32 = 106 // commit all capability snapshot_hash digests into trace_hash checkpoint
+
+// ============================================================================
+// Sentinel IDs, Capability Kinds, Flags & Error Codes
+// ============================================================================
+
+export const CAP_ID_ALL:  u32 = 0
+export const NODE_ALL:    u32 = 0xFFFFFFFF
+
+export const CAP_KIND_CUSTOM:  u32 = 0
+export const CAP_KIND_NET:     u32 = 1
+export const CAP_KIND_STORAGE: u32 = 2
+export const CAP_KIND_CLOCK:   u32 = 3
+
+export const MOVE_FLAG_EXPIRE: u32 = 1
+
+export const EVENT_KIND_CUSTOM:      u32 = 0
+export const EVENT_KIND_MOVE_EXPIRE: u32 = 1
+export const EVENT_KIND_NET_DELIVER: u32 = 2
+export const EVENT_KIND_PERISH_KILL: u32 = 3
+
+export const VAPOR_OK:                 i32 = 0
+export const VAPOR_ERR_INVAL:          i32 = -1
+export const VAPOR_ERR_FULL:           i32 = -2
+export const VAPOR_ERR_NOT_FOUND:      i32 = -3
+export const VAPOR_ERR_PARSE:          i32 = -4
+export const VAPOR_ERR_FLOAT_REJECTED: i32 = -5
+export const VAPOR_ERR_DISABLED:       i32 = -6
+export const VAPOR_ERR_CRASHED:        i32 = -7
+export const VAPOR_ERR_STALLED:        i32 = -8
+
+export const FAIL_NONE:        u32 = 0
+export const FAIL_INVARIANT:   u32 = 1
+export const FAIL_STEP_ERROR:  u32 = 2
+export const FAIL_MOVE_ERROR:  u32 = 3
+export const FAIL_CONVERGENCE: u32 = 4
+
+// Domain separation constants for independent deterministic PRNG streams
+export const DOMAIN_ENGINE:  u64 = 0x5641504F52454E47
+export const DOMAIN_NET:     u64 = 0x5641504F524E4554
+export const DOMAIN_STORAGE: u64 = 0x5641504F5253544F
+export const DOMAIN_CLOCK:   u64 = 0x5641504F52434C4B
+export const DOMAIN_SWARM:   u64 = 0x5641504F5253574D
+export const DOMAIN_MOVE:    u64 = 0x5641504F524D4F56
+
+// ============================================================================
+// Frozen POD Structs (layout=c, compile-time size & offset proofs)
+// ============================================================================
+
+export struct VaporRng
+	s0: u64
+	s1: u64
+	s2: u64
+	s3: u64
+end
+
+const assert(sizeof(VaporRng) == 32)
+const assert(offsetof(VaporRng, s0) == 0)
+const assert(offsetof(VaporRng, s1) == 8)
+const assert(offsetof(VaporRng, s2) == 16)
+const assert(offsetof(VaporRng, s3) == 24)
+
+export struct VaporMove
+	kind:           u32 // +0x00 MOVE_*
+	cap_id:         u32 // +0x04 CAP_ID_ALL (0) or specific capability ID
+	at_step:        u32 // +0x08 simulation step at which to apply move
+	duration_steps: u32 // +0x0C 0 = until cured, >0 = auto-expire after duration_steps
+	target_node:    u32 // +0x10 NODE_ALL (0xFFFFFFFF) or specific node index
+	intensity_pct:  u32 // +0x14 0..100
+	param_u32:      u32 // +0x18 extra copies / crash_write / misc u32
+	order_idx:      u32 // +0x1C deterministic tie-breaker preserving original schedule order
+	param_i64:      i64 // +0x20 skew_ns / latency_ns / err_code / group_mask
+	move_seed:      u64 // +0x28 explicit per-move seed so ddmin never shifts PRNG phase
+	flags:          u32 // +0x30 MOVE_FLAG_*
+	_pad:           u32 // +0x34 reserved zero
+	extra_u64:      u64 // +0x38 extension field
+end
+
+const assert(sizeof(VaporMove) == 64)
+const assert(offsetof(VaporMove, kind) == 0)
+const assert(offsetof(VaporMove, cap_id) == 4)
+const assert(offsetof(VaporMove, at_step) == 8)
+const assert(offsetof(VaporMove, duration_steps) == 12)
+const assert(offsetof(VaporMove, target_node) == 16)
+const assert(offsetof(VaporMove, intensity_pct) == 20)
+const assert(offsetof(VaporMove, param_u32) == 24)
+const assert(offsetof(VaporMove, order_idx) == 28)
+const assert(offsetof(VaporMove, param_i64) == 32)
+const assert(offsetof(VaporMove, move_seed) == 40)
+const assert(offsetof(VaporMove, flags) == 48)
+const assert(offsetof(VaporMove, extra_u64) == 56)
+
+export struct VaporEvent
+	deliver_at_ns: u64 // +0x00
+	tie_seq:       u64 // +0x08
+	cap_id:        u32 // +0x10
+	kind:          u32 // +0x14
+	src_node:      u32 // +0x18
+	dst_node:      u32 // +0x1C
+	a0:            u64 // +0x20
+	a1:            u64 // +0x28
+	a2:            u64 // +0x30
+	a3:            u64 // +0x38
+end
+
+const assert(sizeof(VaporEvent) == 64)
+const assert(offsetof(VaporEvent, deliver_at_ns) == 0)
+const assert(offsetof(VaporEvent, tie_seq) == 8)
+const assert(offsetof(VaporEvent, cap_id) == 16)
+const assert(offsetof(VaporEvent, kind) == 20)
+const assert(offsetof(VaporEvent, src_node) == 24)
+const assert(offsetof(VaporEvent, dst_node) == 28)
+const assert(offsetof(VaporEvent, a0) == 32)
+const assert(offsetof(VaporEvent, a3) == 56)
+
+export struct VaporCapability
+	id:            u32 // +0x00
+	kind:          u32 // +0x04 CAP_KIND_*
+	flags:         u32 // +0x08
+	_pad:          u32 // +0x0C
+	name_hash:     u64 // +0x10
+	user_ctx:      u64 // +0x18 opaque integer or pointer (Go cgo-safe)
+	apply_move_fn: u64 // +0x20 plain u64 callback address
+	step_fn:       u64 // +0x28 plain u64 callback address
+	check_inv_fn:  u64 // +0x30 plain u64 callback address
+	snap_hash_fn:  u64 // +0x38 plain u64 callback address
+	reset_fn:      u64 // +0x40 plain u64 callback address
+	reserved0:     u64 // +0x48 reserved zero
+	reserved1:     u64 // +0x50 reserved zero
+end
+
+const assert(sizeof(VaporCapability) == 88)
+const assert(offsetof(VaporCapability, id) == 0)
+const assert(offsetof(VaporCapability, kind) == 4)
+const assert(offsetof(VaporCapability, user_ctx) == 24)
+const assert(offsetof(VaporCapability, apply_move_fn) == 32)
+const assert(offsetof(VaporCapability, reset_fn) == 64)
+
+export struct VaporResult
+	passed:           u32 // +0x00 1 = passed, 0 = failed
+	fail_kind:        u32 // +0x04 FAIL_*
+	fail_cap_id:      u32 // +0x08 failing capability ID
+	fail_inv_code:    i32 // +0x0C failing invariant or error code
+	fail_step:        u32 // +0x10 step at which failure occurred
+	steps_run:        u32 // +0x14 total steps executed
+	moves_applied:    u32 // +0x18 total moves dispatched
+	events_processed: u32 // +0x1C total discrete events processed
+	trace_hash:       u64 // +0x20 deterministic ASLR-independent trace digest
+	final_now_ns:     u64 // +0x28 final causal simulation clock
+	seed:             u64 // +0x30 master simulation seed
+	faults_injected:  u64 // +0x38 total faults injected across episode
+end
+
+const assert(sizeof(VaporResult) == 64)
+const assert(offsetof(VaporResult, passed) == 0)
+const assert(offsetof(VaporResult, fail_kind) == 4)
+const assert(offsetof(VaporResult, fail_cap_id) == 8)
+const assert(offsetof(VaporResult, fail_inv_code) == 12)
+const assert(offsetof(VaporResult, trace_hash) == 32)
+const assert(offsetof(VaporResult, faults_injected) == 56)
+
+// ============================================================================
+// Pure Integer PRNG (SplitMix64 + Xoshiro256**), Hashing & Saturating Math
+// ============================================================================
+
+region text
+
+function rotl64(x: u64, k: u64): u64
+	return (x << k) | (x >> (64 - k))
+end
+
+export function splitmix64_mix(x: u64): u64
+	local z: u64 = x + 0x9E3779B97F4A7C15
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+	return z ^ (z >> 31)
+end
+
+export function splitmix64_next(state: *u64): u64
+	local s: u64 = state[0] + 0x9E3779B97F4A7C15
+	state[0] = s
+	local z: u64 = s
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+	return z ^ (z >> 31)
+end
+
+export function rng_seed(rng: *VaporRng, seed: u64)
+	local sm: u64 = seed
+	rng.s0 = splitmix64_next(&sm)
+	rng.s1 = splitmix64_next(&sm)
+	rng.s2 = splitmix64_next(&sm)
+	rng.s3 = splitmix64_next(&sm)
+	// Guarantee non-zero state even if SplitMix ever hits all-zero (impossible, but safe)
+	if (rng.s0 | rng.s1 | rng.s2 | rng.s3) == 0 then
+		rng.s0 = 0x9E3779B97F4A7C15
+	end
+end
+
+export function rng_derive(rng: *VaporRng, master_seed: u64, domain: u64, id: u64)
+	local h: u64 = splitmix64_mix(master_seed ^ domain)
+	h = splitmix64_mix(h ^ id)
+	rng_seed(rng, h)
+end
+
+export function rng_next_u64(rng: *VaporRng): u64
+	local result: u64 = rotl64(rng.s1 * 5, 7) * 9
+	local t: u64 = rng.s1 << 17
+	rng.s2 = rng.s2 ^ rng.s0
+	rng.s3 = rng.s3 ^ rng.s1
+	rng.s1 = rng.s1 ^ rng.s2
+	rng.s0 = rng.s0 ^ rng.s3
+	rng.s2 = rng.s2 ^ t
+	rng.s3 = rotl64(rng.s3, 45)
+	return result
+end
+
+export function rng_range(rng: *VaporRng, bound: u64): u64
+	if bound <= 1 then
+		return 0
+	end
+	return rng_next_u64(rng) % bound
+end
+
+export function rng_chance_pct(rng: *VaporRng, pct: u32): bool
+	if pct == 0 then
+		return false
+	end
+	if pct >= 100 then
+		return true
+	end
+	return (rng_next_u64(rng) % 100) < (pct as u64)
+end
+
+export function hash_mix_u64(acc: u64, val: u64): u64
+	local m: u64 = splitmix64_mix(val ^ 0x9E3779B97F4A7C15)
+	return splitmix64_mix(acc ^ m)
+end
+
+export function hash_bytes(data: *const u8, len: usize): u64
+	local h: u64 = 0xCBF29CE484222325
+	local i: usize = 0
+	while i < len do
+		h = (h ^ (data[i] as u64)) * 0x100000001B3
+		i += 1
+	end
+	return splitmix64_mix(h ^ (len as u64))
+end
+
+export function sat_add_u64(a: u64, b: u64): u64
+	local max_u64: u64 = 0xFFFFFFFFFFFFFFFF
+	if a > max_u64 - b then
+		return max_u64
+	end
+	return a + b
+end
+
+export function sat_add_u64_i64(base: u64, delta: i64): u64
+	if delta >= 0 then
+		return sat_add_u64(base, delta as u64)
+	end
+	// Negative delta without signed-min overflow: compute magnitude in u64 safely
+	local mag: u64 = (0 as u64) - (delta as u64)
+	if mag >= base then
+		return 0
+	end
+	return base - mag
+end
+
+export function move_init(mv: *VaporMove)
+	mv.kind = MOVE_NONE
+	mv.cap_id = CAP_ID_ALL
+	mv.at_step = 0
+	mv.duration_steps = 0
+	mv.target_node = NODE_ALL
+	mv.intensity_pct = 0
+	mv.param_u32 = 0
+	mv.order_idx = 0
+	mv.param_i64 = 0
+	mv.move_seed = 0
+	mv.flags = 0
+	mv._pad = 0
+	mv.extra_u64 = 0
+end
+
+export function move_is_cause(kind: u32): bool
+	return kind >= MOVE_SMOKESCREEN and kind <= MOVE_PERISH_SONG
+end
+
+export function move_is_cure(kind: u32): bool
+	return kind >= MOVE_REFRESH and kind <= MOVE_MIST
+end
+
+end

@@ -1,0 +1,195 @@
+// src/clock.hydro — VAPOR Built-in CAP_CLOCK Per-Node Skewed & Freezable Clock
+// Never rewinds causal engine.now_ns; saturating signed skew & ThunderWave freeze.
+
+module_version 1, 0, 0
+
+import "std/mem.asm" as smem
+import "vapor/types.asm" as vt
+
+export struct VaporClockNode
+	skew_ns:           i64
+	frozen_ns:         u64
+	frozen:            u8
+	_pad0:             [3]u8
+	freeze_until_step: u32
+	_pad1:             u64
+end
+
+const assert(sizeof(VaporClockNode) == 32)
+
+export struct VaporClock
+	nodes:                *VaporClockNode
+	global_skew_ns:       i64
+	last_now_ns:          u64
+	faults_injected:      u64
+	node_cap:             u32
+	cur_step:             u32
+	safeguard_until_step: u32
+	_pad:                 u32
+end
+
+const assert(sizeof(VaporClock) == 48)
+
+region text
+
+function is_safeguarded(clk: *const VaporClock): bool
+	return clk.safeguard_until_step ~= 0 and clk.cur_step < clk.safeguard_until_step
+end
+
+export function clock_init(clk: *VaporClock, nodes: *VaporClockNode, node_cap: u32)
+	smem.zero(clk as *u8, sizeof(VaporClock))
+	clk.nodes = nodes
+	clk.node_cap = node_cap
+	clock_reset(clk)
+end
+
+export function clock_reset(clk: *VaporClock): i32
+	if (clk.nodes as u64) ~= 0 and clk.node_cap > 0 then
+		smem.zero(clk.nodes as *u8, (clk.node_cap as usize) * sizeof(VaporClockNode))
+	end
+	clk.global_skew_ns = 0
+	clk.last_now_ns = 0
+	clk.cur_step = 0
+	clk.safeguard_until_step = 0
+	clk.faults_injected = 0
+	return vt.VAPOR_OK
+end
+
+export function clock_now_ns(clk: *const VaporClock, causal_now_ns: u64, node: u32): u64
+	if node < clk.node_cap and clk.nodes[node].frozen ~= 0 then
+		return clk.nodes[node].frozen_ns
+	end
+	local t: u64 = vt.sat_add_u64_i64(causal_now_ns, clk.global_skew_ns)
+	if node < clk.node_cap then
+		t = vt.sat_add_u64_i64(t, clk.nodes[node].skew_ns)
+	end
+	return t
+end
+
+export function clock_apply_move(clk: *VaporClock, mv: *const vt.VaporMove, causal_now_ns: u64): i32
+	local k: u32 = mv.kind
+	local is_exp: bool = (mv.flags & vt.MOVE_FLAG_EXPIRE) ~= 0
+
+	if is_exp then
+		if k == vt.MOVE_TRICK_ROOM then
+			if mv.target_node == vt.NODE_ALL then
+				clk.global_skew_ns = 0
+			elseif mv.target_node < clk.node_cap then
+				clk.nodes[mv.target_node].skew_ns = 0
+			end
+		elseif k == vt.MOVE_THUNDER_WAVE then
+			if mv.target_node == vt.NODE_ALL then
+				local i: u32 = 0
+				while i < clk.node_cap do
+					clk.nodes[i].frozen = 0
+					clk.nodes[i].freeze_until_step = 0
+					i += 1
+				end
+			elseif mv.target_node < clk.node_cap then
+				clk.nodes[mv.target_node].frozen = 0
+				clk.nodes[mv.target_node].freeze_until_step = 0
+			end
+		end
+		return vt.VAPOR_OK
+	end
+
+	if k == vt.MOVE_TRICK_ROOM then
+		if not is_safeguarded(clk) then
+			if mv.target_node == vt.NODE_ALL then
+				clk.global_skew_ns = mv.param_i64
+			elseif mv.target_node < clk.node_cap then
+				clk.nodes[mv.target_node].skew_ns = mv.param_i64
+			end
+			clk.faults_injected += 1
+		end
+	elseif k == vt.MOVE_THUNDER_WAVE then
+		if not is_safeguarded(clk) then
+			local until_st: u32 = 0
+			if mv.duration_steps > 0 then
+				until_st = clk.cur_step + mv.duration_steps
+			end
+			if mv.target_node == vt.NODE_ALL then
+				local i: u32 = 0
+				while i < clk.node_cap do
+					clk.nodes[i].frozen_ns = clock_now_ns(clk, causal_now_ns, i)
+					clk.nodes[i].frozen = 1
+					clk.nodes[i].freeze_until_step = until_st
+					i += 1
+				end
+			elseif mv.target_node < clk.node_cap then
+				clk.nodes[mv.target_node].frozen_ns = clock_now_ns(clk, causal_now_ns, mv.target_node)
+				clk.nodes[mv.target_node].frozen = 1
+				clk.nodes[mv.target_node].freeze_until_step = until_st
+			end
+			clk.faults_injected += 1
+		end
+	elseif k == vt.MOVE_REFRESH then
+		if mv.target_node == vt.NODE_ALL then
+			local i: u32 = 0
+			while i < clk.node_cap do
+				clk.nodes[i].frozen = 0
+				clk.nodes[i].freeze_until_step = 0
+				clk.nodes[i].skew_ns = 0
+				i += 1
+			end
+		elseif mv.target_node < clk.node_cap then
+			clk.nodes[mv.target_node].frozen = 0
+			clk.nodes[mv.target_node].freeze_until_step = 0
+			clk.nodes[mv.target_node].skew_ns = 0
+		end
+	elseif k == vt.MOVE_HEAL_BELL then
+		local i: u32 = 0
+		while i < clk.node_cap do
+			clk.nodes[i].frozen = 0
+			clk.nodes[i].freeze_until_step = 0
+			i += 1
+		end
+	elseif k == vt.MOVE_HAZE then
+		clk.global_skew_ns = 0
+		local i: u32 = 0
+		while i < clk.node_cap do
+			clk.nodes[i].skew_ns = 0
+			clk.nodes[i].frozen = 0
+			clk.nodes[i].freeze_until_step = 0
+			i += 1
+		end
+	elseif k == vt.MOVE_SAFEGUARD then
+		local dur: u32 = mv.duration_steps
+		if dur == 0 then dur = 1 end
+		clk.safeguard_until_step = clk.cur_step + dur
+	end
+	return vt.VAPOR_OK
+end
+
+export function clock_step(clk: *VaporClock, now_ns: u64): i32
+	clk.last_now_ns = now_ns
+	clk.cur_step += 1
+	local i: u32 = 0
+	while i < clk.node_cap do
+		if clk.nodes[i].freeze_until_step ~= 0 and clk.cur_step >= clk.nodes[i].freeze_until_step then
+			clk.nodes[i].frozen = 0
+			clk.nodes[i].freeze_until_step = 0
+		end
+		i += 1
+	end
+	return vt.VAPOR_OK
+end
+
+export function clock_check_inv(clk: *const VaporClock): i32
+	local _unused: *const VaporClock = clk
+	return vt.VAPOR_OK
+end
+
+export function clock_snap_hash(clk: *const VaporClock): u64
+	local h: u64 = 0x434C4B534E415031 // "CLKSNAP1"
+	h = vt.hash_mix_u64(h, clk.global_skew_ns as u64)
+	local i: u32 = 0
+	while i < clk.node_cap do
+		h = vt.hash_mix_u64(h, clk.nodes[i].skew_ns as u64)
+		h = vt.hash_mix_u64(h, ((clk.nodes[i].frozen as u64) << 56) ^ clk.nodes[i].frozen_ns)
+		i += 1
+	end
+	return h
+end
+
+end

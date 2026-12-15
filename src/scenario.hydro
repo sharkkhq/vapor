@@ -1,0 +1,825 @@
+// src/scenario.hydro — VAPOR Declarative TOML Parser, Swarm Generator, Zeller ddmin Shrinker & Repro Formatter
+// Zero libc, zero heap, zero float/SIMD, strict integer determinism.
+
+module_version 1, 0, 0
+
+import "std/mem.asm" as smem
+import "std/toml.asm" as toml
+import "vapor/types.asm" as vt
+import "vapor/engine.asm" as veng
+
+export const SCENARIO_NAME_CAP: usize = 32
+
+export struct VaporScenarioConfig
+	name:       [32]u8
+	seed:       u64
+	name_len:   u32
+	seeds:      u32
+	steps:      u32
+	step_ms:    u32
+	shrink:     u32
+	move_count: u32
+end
+
+const assert(sizeof(VaporScenarioConfig) == 64)
+
+export struct VaporShrinkPlan
+	in_moves:      *const vt.VaporMove
+	out_moves:     *vt.VaporMove
+	scratch_moves: *vt.VaporMove
+	in_count:      u32
+	out_count:     u32
+	max_iters:     u32
+	_pad:          u32
+end
+
+const assert(sizeof(VaporShrinkPlan) == 40)
+
+region text
+
+// ============================================================================
+// Bounded ASCII Helpers & Integer Decimal Formatting
+// ============================================================================
+
+function ascii_lower(b: u8): u8
+	if b >= ('A' as u8) and b <= ('Z' as u8) then
+		return b + 32
+	end
+	return b
+end
+
+function span_eq_lit(a: *const u8, alen: usize, b: *const u8, blen: usize): bool
+	if alen ~= blen then
+		return false
+	end
+	local i: usize = 0
+	while i < alen do
+		if a[i] ~= b[i] then
+			return false
+		end
+		i += 1
+	end
+	return true
+end
+
+// Case-insensitive match ignoring '-' and '_' so "WillOWisp", "will_o_wisp", "will-o-wisp" all match "willowisp".
+function norm_eq_lower(a: *const u8, alen: usize, target_lower: *const u8, tlen: usize): bool
+	local ai: usize = 0
+	local ti: usize = 0
+	while ai < alen do
+		local c: u8 = a[ai]
+		ai += 1
+		if c == ('_' as u8) or c == ('-' as u8) or c == (' ' as u8) then
+			continue
+		end
+		if ti >= tlen then
+			return false
+		end
+		if ascii_lower(c) ~= target_lower[ti] then
+			return false
+		end
+		ti += 1
+	end
+	return ti == tlen
+end
+
+function append_bytes(dst: *u8, pos: usize, cap: usize, src: *const u8, len: usize): usize
+	local p: usize = pos
+	local i: usize = 0
+	while i < len and p < cap do
+		dst[p] = src[i]
+		p += 1
+		i += 1
+	end
+	return p
+end
+
+function append_u64(dst: *u8, pos: usize, cap: usize, val: u64): usize
+	local tmp: [24]u8
+	local n: usize = 0
+	local v: u64 = val
+	if v == 0 then
+		tmp[0] = '0' as u8
+		n = 1
+	else
+		while v > 0 do
+			local d: u64 = v % 10
+			tmp[n] = (('0' as u64) + d) as u8
+			n += 1
+			v = v / 10
+		end
+	end
+	local p: usize = pos
+	while n > 0 and p < cap do
+		n -= 1
+		dst[p] = tmp[n]
+		p += 1
+	end
+	return p
+end
+
+function append_i64(dst: *u8, pos: usize, cap: usize, val: i64): usize
+	local p: usize = pos
+	if val < 0 then
+		if p < cap then
+			dst[p] = '-' as u8
+			p += 1
+		end
+		local mag: u64 = (0 as u64) - (val as u64)
+		return append_u64(dst, p, cap, mag)
+	end
+	return append_u64(dst, p, cap, val as u64)
+end
+
+// ============================================================================
+// Pokemon Move Name Parser & Formatter
+// ============================================================================
+
+export function move_from_name(name: *const u8, len: usize): u32
+	if (name as u64) == 0 or len == 0 then
+		return vt.MOVE_NONE
+	end
+	if norm_eq_lower(name, len, "smokescreen", 11) then return vt.MOVE_SMOKESCREEN
+	elseif norm_eq_lower(name, len, "confuseray", 10) then return vt.MOVE_CONFUSE_RAY
+	elseif norm_eq_lower(name, len, "doubleteam", 10) then return vt.MOVE_DOUBLE_TEAM
+	elseif norm_eq_lower(name, len, "trickroom", 9) then return vt.MOVE_TRICK_ROOM
+	elseif norm_eq_lower(name, len, "sandstorm", 9) then return vt.MOVE_SANDSTORM
+	elseif norm_eq_lower(name, len, "spikes", 6) then return vt.MOVE_SPIKES
+	elseif norm_eq_lower(name, len, "thunderwave", 11) then return vt.MOVE_THUNDER_WAVE
+	elseif norm_eq_lower(name, len, "toxic", 5) then return vt.MOVE_TOXIC
+	elseif norm_eq_lower(name, len, "willowisp", 9) then return vt.MOVE_WILL_O_WISP
+	elseif norm_eq_lower(name, len, "whirlpool", 9) then return vt.MOVE_WHIRLPOOL
+	elseif norm_eq_lower(name, len, "disable", 7) then return vt.MOVE_DISABLE
+	elseif norm_eq_lower(name, len, "perishsong", 10) then return vt.MOVE_PERISH_SONG
+	elseif norm_eq_lower(name, len, "refresh", 7) then return vt.MOVE_REFRESH
+	elseif norm_eq_lower(name, len, "healbell", 8) then return vt.MOVE_HEAL_BELL
+	elseif norm_eq_lower(name, len, "aromatherapy", 12) then return vt.MOVE_HEAL_BELL
+	elseif norm_eq_lower(name, len, "haze", 4) then return vt.MOVE_HAZE
+	elseif norm_eq_lower(name, len, "safeguard", 9) then return vt.MOVE_SAFEGUARD
+	elseif norm_eq_lower(name, len, "recover", 7) then return vt.MOVE_RECOVER
+	elseif norm_eq_lower(name, len, "mist", 4) then return vt.MOVE_MIST
+	end
+	return vt.MOVE_NONE
+end
+
+export function move_name(kind: u32, out_len: *usize): *const u8
+	local p: *const u8 = "None"
+	local n: usize = 4
+	if kind == vt.MOVE_SMOKESCREEN then p = "Smokescreen"; n = 11
+	elseif kind == vt.MOVE_CONFUSE_RAY then p = "ConfuseRay"; n = 10
+	elseif kind == vt.MOVE_DOUBLE_TEAM then p = "DoubleTeam"; n = 10
+	elseif kind == vt.MOVE_TRICK_ROOM then p = "TrickRoom"; n = 9
+	elseif kind == vt.MOVE_SANDSTORM then p = "Sandstorm"; n = 9
+	elseif kind == vt.MOVE_SPIKES then p = "Spikes"; n = 6
+	elseif kind == vt.MOVE_THUNDER_WAVE then p = "ThunderWave"; n = 11
+	elseif kind == vt.MOVE_TOXIC then p = "Toxic"; n = 5
+	elseif kind == vt.MOVE_WILL_O_WISP then p = "WillOWisp"; n = 9
+	elseif kind == vt.MOVE_WHIRLPOOL then p = "Whirlpool"; n = 9
+	elseif kind == vt.MOVE_DISABLE then p = "Disable"; n = 7
+	elseif kind == vt.MOVE_PERISH_SONG then p = "PerishSong"; n = 10
+	elseif kind == vt.MOVE_REFRESH then p = "Refresh"; n = 7
+	elseif kind == vt.MOVE_HEAL_BELL then p = "HealBell"; n = 8
+	elseif kind == vt.MOVE_HAZE then p = "Haze"; n = 4
+	elseif kind == vt.MOVE_SAFEGUARD then p = "Safeguard"; n = 9
+	elseif kind == vt.MOVE_RECOVER then p = "Recover"; n = 7
+	elseif kind == vt.MOVE_MIST then p = "Mist"; n = 4
+	end
+	if (out_len as u64) ~= 0 then
+		out_len[0] = n
+	end
+	return p
+end
+
+export function move_is_cure(kind: u32): bool
+	return vt.move_is_cure(kind)
+end
+
+// ============================================================================
+// Declarative vapor.toml Parser (via std/toml.asm)
+// ============================================================================
+
+export function scenario_config_init(cfg: *VaporScenarioConfig)
+	smem.zero(cfg as *u8, sizeof(VaporScenarioConfig))
+	cfg.seed = 1
+	cfg.seeds = 1
+	cfg.steps = 100
+	cfg.step_ms = 1
+	cfg.shrink = 1
+end
+
+export function scenario_parse_toml(
+	src: *const u8,
+	slen: usize,
+	cfg: *VaporScenarioConfig,
+	moves: *vt.VaporMove,
+	move_cap: u32
+): i32
+	if (src as u64) == 0 or (cfg as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	scenario_config_init(cfg)
+
+	local p: toml.TomlParser
+	local ev: toml.TomlEvent
+	toml.init(&p, src, slen)
+
+	// section: 0 = root, 1 = [vapor], 2 = [[move]], 3 = other
+	local section: u32 = 0
+	local cur_idx: u32 = 0xFFFFFFFF
+	local unesc: [64]u8
+
+	while true do
+		local kind: i64 = toml.next(&p, &ev)
+		if kind == (toml.TOML_EOF as i64) then
+			break
+		end
+		if kind == (toml.TOML_ERR as i64) then
+			return vt.VAPOR_ERR_PARSE
+		end
+		if kind == (toml.TOML_KV_FLOAT as i64) then
+			// Hard-reject floating point for strict integer determinism!
+			return vt.VAPOR_ERR_FLOAT_REJECTED
+		end
+
+		local kp: *const u8 = ev.key_ptr as *const u8
+		local kl: usize = ev.key_len as usize
+
+		if kind == (toml.TOML_TABLE as i64) then
+			if span_eq_lit(kp, kl, "vapor", 5) then
+				section = 1
+			else
+				section = 3
+			end
+		elseif kind == (toml.TOML_ARRAY_TABLE as i64) then
+			if span_eq_lit(kp, kl, "move", 4) then
+				if (moves as u64) == 0 or cfg.move_count >= move_cap then
+					return vt.VAPOR_ERR_FULL
+				end
+				cur_idx = cfg.move_count
+				cfg.move_count += 1
+				vt.move_init(&moves[cur_idx])
+				moves[cur_idx].order_idx = cur_idx
+				section = 2
+			else
+				section = 3
+			end
+		elseif section == 1 then
+			// [vapor] section
+			if kind == (toml.TOML_KV_STR as i64) and span_eq_lit(kp, kl, "name", 4) then
+				local vp: *const u8 = ev.val_ptr as *const u8
+				local vl: usize = ev.val_len as usize
+				local ulen, uok = toml.unescape(vp, vl, &unesc[0], 63)
+				local sp: *const u8 = vp
+				local sl: usize = vl
+				if uok then
+					sp = &unesc[0] as *const u8
+					sl = ulen
+				end
+				if sl > SCENARIO_NAME_CAP then
+					sl = SCENARIO_NAME_CAP
+				end
+				if sl > 0 then
+					smem.copy(&cfg.name[0], sp, sl)
+				end
+				cfg.name_len = sl as u32
+			elseif kind == (toml.TOML_KV_INT as i64) then
+				if span_eq_lit(kp, kl, "seed", 4) then
+					cfg.seed = ev.int_val as u64
+				elseif span_eq_lit(kp, kl, "seeds", 5) then
+					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					cfg.seeds = ev.int_val as u32
+				elseif span_eq_lit(kp, kl, "steps", 5) then
+					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					cfg.steps = ev.int_val as u32
+				elseif span_eq_lit(kp, kl, "step_ms", 7) then
+					if ev.int_val <= 0 then return vt.VAPOR_ERR_PARSE end
+					cfg.step_ms = ev.int_val as u32
+				end
+			elseif kind == (toml.TOML_KV_BOOL as i64) then
+				if span_eq_lit(kp, kl, "shrink", 6) then
+					if ev.int_val ~= 0 then
+						cfg.shrink = 1
+					else
+						cfg.shrink = 0
+					end
+				end
+			end
+		elseif section == 2 and cur_idx ~= 0xFFFFFFFF then
+			// [[move]] section
+			local mv: *vt.VaporMove = &moves[cur_idx]
+			if kind == (toml.TOML_KV_STR as i64) then
+				local vp: *const u8 = ev.val_ptr as *const u8
+				local vl: usize = ev.val_len as usize
+				local ulen, uok = toml.unescape(vp, vl, &unesc[0], 63)
+				local sp: *const u8 = vp
+				local sl: usize = vl
+				if uok then
+					sp = &unesc[0] as *const u8
+					sl = ulen
+				end
+				if span_eq_lit(kp, kl, "name", 4) then
+					local mk: u32 = move_from_name(sp, sl)
+					if mk == vt.MOVE_NONE then
+						return vt.VAPOR_ERR_PARSE
+					end
+					mv.kind = mk
+				elseif span_eq_lit(kp, kl, "target", 6) then
+					if norm_eq_lower(sp, sl, "all", 3) then
+						mv.target_node = vt.NODE_ALL
+					else
+						return vt.VAPOR_ERR_PARSE
+					end
+				end
+			elseif kind == (toml.TOML_KV_INT as i64) then
+				if span_eq_lit(kp, kl, "at_step", 7) then
+					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					mv.at_step = ev.int_val as u32
+				elseif span_eq_lit(kp, kl, "target", 6) then
+					if ev.int_val < 0 then
+						mv.target_node = vt.NODE_ALL
+					else
+						mv.target_node = ev.int_val as u32
+					end
+				elseif span_eq_lit(kp, kl, "cap", 3) then
+					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					mv.cap_id = ev.int_val as u32
+				elseif span_eq_lit(kp, kl, "intensity", 9) then
+					if ev.int_val < 0 or ev.int_val > 100 then return vt.VAPOR_ERR_PARSE end
+					mv.intensity_pct = ev.int_val as u32
+				elseif span_eq_lit(kp, kl, "duration", 8) then
+					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					mv.duration_steps = ev.int_val as u32
+				elseif span_eq_lit(kp, kl, "latency_ms", 10) then
+					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					mv.param_i64 = ev.int_val * 1000000
+				elseif span_eq_lit(kp, kl, "skew_ms", 7) then
+					mv.param_i64 = ev.int_val * 1000000
+				elseif span_eq_lit(kp, kl, "crash_write", 11) then
+					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					mv.param_u32 = ev.int_val as u32
+				elseif span_eq_lit(kp, kl, "copies", 6) then
+					if ev.int_val < 0 then return vt.VAPOR_ERR_PARSE end
+					mv.param_u32 = ev.int_val as u32
+				elseif span_eq_lit(kp, kl, "err_code", 8) then
+					mv.param_i64 = ev.int_val
+				elseif span_eq_lit(kp, kl, "mask", 4) then
+					mv.param_i64 = ev.int_val
+				elseif span_eq_lit(kp, kl, "move_seed", 9) then
+					mv.move_seed = ev.int_val as u64
+				end
+			end
+		end
+	end
+
+	// Validate every parsed move has a valid kind and deterministic fallback move_seed
+	local i: u32 = 0
+	while i < cfg.move_count do
+		if moves[i].kind == vt.MOVE_NONE then
+			return vt.VAPOR_ERR_PARSE
+		end
+		if moves[i].move_seed == 0 then
+			moves[i].move_seed = vt.splitmix64_mix((cfg.seed ^ vt.DOMAIN_MOVE) + (i as u64))
+		end
+		i += 1
+	end
+
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// Deterministic Swarm Schedule Generator (Cause -> Safeguard -> Cure -> Mist)
+// ============================================================================
+
+export function scenario_generate_swarm(
+	seed: u64,
+	steps: u32,
+	node_count: u32,
+	out_moves: *vt.VaporMove,
+	move_cap: u32
+): u32
+	if (out_moves as u64) == 0 or move_cap == 0 or steps == 0 then
+		return 0
+	end
+	local rng: vt.VaporRng
+	vt.rng_derive(&rng, seed, vt.DOMAIN_SWARM, 0)
+
+	local nc: u32 = node_count
+	if nc == 0 then nc = 1 end
+
+	local count: u32 = 0
+	local stride: u32 = steps / move_cap
+	if stride == 0 then stride = 1 end
+
+	local step: u32 = 1
+	while count < move_cap and step < steps do
+		local mv: *vt.VaporMove = &out_moves[count]
+		vt.move_init(mv)
+		mv.at_step = step
+		mv.order_idx = count
+		mv.move_seed = vt.splitmix64_mix((seed ^ vt.DOMAIN_MOVE) + (count as u64) + 1)
+
+		local phase: u32 = count & 7
+		if phase == 5 then
+			mv.kind = vt.MOVE_SAFEGUARD
+			mv.duration_steps = 2
+		elseif phase == 6 then
+			local cpick: u64 = vt.rng_range(&rng, 3)
+			if cpick == 0 then
+				mv.kind = vt.MOVE_HEAL_BELL
+			elseif cpick == 1 then
+				mv.kind = vt.MOVE_HAZE
+			else
+				mv.kind = vt.MOVE_REFRESH
+				mv.target_node = vt.rng_range(&rng, nc as u64) as u32
+			end
+		elseif phase == 7 then
+			mv.kind = vt.MOVE_MIST
+		else
+			// Weighted adversarial cause move (1..12)
+			local pick: u32 = (vt.rng_range(&rng, 12) as u32) + 1
+			mv.kind = pick
+			mv.intensity_pct = (vt.rng_range(&rng, 80) as u32) + 10
+			mv.duration_steps = (vt.rng_range(&rng, 6) as u32) + 1
+			if pick == vt.MOVE_TRICK_ROOM then
+				mv.target_node = vt.rng_range(&rng, nc as u64) as u32
+				local skew_ms: i64 = (vt.rng_range(&rng, 100) as i64) - 50
+				mv.param_i64 = skew_ms * 1000000
+			elseif pick == vt.MOVE_CONFUSE_RAY or pick == vt.MOVE_SPIKES or pick == vt.MOVE_SANDSTORM then
+				mv.param_i64 = ((vt.rng_range(&rng, 15) as i64) + 1) * 1000000
+			elseif pick == vt.MOVE_DOUBLE_TEAM then
+				mv.param_u32 = (vt.rng_range(&rng, 3) as u32) + 1
+			elseif pick == vt.MOVE_THUNDER_WAVE or pick == vt.MOVE_PERISH_SONG then
+				mv.target_node = vt.rng_range(&rng, nc as u64) as u32
+			elseif pick == vt.MOVE_WHIRLPOOL then
+				mv.target_node = vt.rng_range(&rng, nc as u64) as u32
+				local other: u32 = (mv.target_node + 1) % nc
+				mv.param_i64 = ((1 as u64) << ((other & 63) as u64)) as i64
+			elseif pick == vt.MOVE_DISABLE then
+				mv.target_node = vt.rng_range(&rng, nc as u64) as u32
+				mv.param_i64 = vt.VAPOR_ERR_DISABLED as i64
+			elseif pick == vt.MOVE_WILL_O_WISP then
+				mv.target_node = vt.rng_range(&rng, nc as u64) as u32
+				mv.param_u32 = (vt.rng_range(&rng, 3) as u32) + 1
+			end
+		end
+
+		count += 1
+		local adv: u32 = (vt.rng_range(&rng, (stride as u64) + 1) as u32) + 1
+		step += adv
+	end
+
+	return count
+end
+
+// ============================================================================
+// Zeller ddmin Delta-Debugging Shrinker (Exact Failure-Signature Oracle)
+// ============================================================================
+
+function matches_sig(
+	res: *const vt.VaporResult,
+	fail_kind: u32,
+	fail_cap_id: u32,
+	fail_inv_code: i32
+): bool
+	return res.passed == 0
+		and res.fail_kind == fail_kind
+		and res.fail_cap_id == fail_cap_id
+		and res.fail_inv_code == fail_inv_code
+end
+
+function test_candidate(
+	eng: *veng.VaporEngine,
+	seed: u64,
+	steps: u32,
+	cand: *const vt.VaporMove,
+	cand_count: u32,
+	out_res: *vt.VaporResult
+): bool
+	local rc: i32 = veng.engine_run_steps(eng, seed, steps, cand, cand_count, out_res)
+	return rc == vt.VAPOR_OK
+end
+
+function copy_moves(dst: *vt.VaporMove, src: *const vt.VaporMove, count: u32)
+	if count > 0 then
+		smem.copy(dst as *u8, src as *const u8, (count as usize) * sizeof(vt.VaporMove))
+	end
+end
+
+export function scenario_shrink(
+	eng: *veng.VaporEngine,
+	seed: u64,
+	steps: u32,
+	plan: *VaporShrinkPlan,
+	out_result: *vt.VaporResult
+): i32
+	if (eng as u64) == 0 or (plan as u64) == 0 or (plan.in_moves as u64) == 0 or (plan.out_moves as u64) == 0 or (plan.scratch_moves as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+
+	local orig_res: vt.VaporResult
+	local rc0: i32 = veng.engine_run_steps(eng, seed, steps, plan.in_moves, plan.in_count, &orig_res)
+	if rc0 ~= vt.VAPOR_OK then
+		return rc0
+	end
+
+	copy_moves(plan.out_moves, plan.in_moves, plan.in_count)
+	plan.out_count = plan.in_count
+
+	// Passing schedule: nothing to shrink
+	if orig_res.passed ~= 0 then
+		if (out_result as u64) ~= 0 then
+			smem.copy(out_result as *u8, &orig_res as *const u8, sizeof(vt.VaporResult))
+		end
+		return vt.VAPOR_OK
+	end
+
+	local target_kind: u32 = orig_res.fail_kind
+	local target_cap: u32 = orig_res.fail_cap_id
+	local target_code: i32 = orig_res.fail_inv_code
+
+	local cur_n: u32 = plan.in_count
+	local cur: *vt.VaporMove = plan.out_moves
+	local scr: *vt.VaporMove = plan.scratch_moves
+	local cand_res: vt.VaporResult
+
+	// Quick check: does empty schedule already trigger the exact same bug?
+	if cur_n > 0 then
+		if test_candidate(eng, seed, steps, scr, 0, &cand_res) then
+			if matches_sig(&cand_res, target_kind, target_cap, target_code) then
+				cur_n = 0
+			end
+		end
+	end
+
+	// Pass 1: Classic Zeller ddmin (chunks + complements)
+	local gran: u32 = 2
+	while cur_n > 1 do
+		if gran > cur_n then
+			gran = cur_n
+		end
+		local reduced: bool = false
+
+		// 1a. Try single chunks (subsets)
+		local ci: u32 = 0
+		while ci < gran do
+			local lo: u32 = (ci * cur_n) / gran
+			local hi: u32 = ((ci + 1) * cur_n) / gran
+			local clen: u32 = hi - lo
+			if clen > 0 and clen < cur_n then
+				copy_moves(scr, &cur[lo], clen)
+				if test_candidate(eng, seed, steps, scr, clen, &cand_res) then
+					if matches_sig(&cand_res, target_kind, target_cap, target_code) then
+						copy_moves(cur, scr, clen)
+						cur_n = clen
+						gran = 2
+						reduced = true
+						break
+					end
+				end
+			end
+			ci += 1
+		end
+		if reduced then
+			continue
+		end
+
+		// 1b. Try complements (removing chunk ci)
+		ci = 0
+		while ci < gran do
+			local lo: u32 = (ci * cur_n) / gran
+			local hi: u32 = ((ci + 1) * cur_n) / gran
+			local comp_n: u32 = cur_n - (hi - lo)
+			if comp_n > 0 and comp_n < cur_n then
+				if lo > 0 then
+					copy_moves(scr, cur, lo)
+				end
+				if hi < cur_n then
+					copy_moves(&scr[lo], &cur[hi], cur_n - hi)
+				end
+				if test_candidate(eng, seed, steps, scr, comp_n, &cand_res) then
+					if matches_sig(&cand_res, target_kind, target_cap, target_code) then
+						copy_moves(cur, scr, comp_n)
+						cur_n = comp_n
+						if gran > 2 then
+							gran -= 1
+						else
+							gran = 2
+						end
+						reduced = true
+						break
+					end
+				end
+			end
+			ci += 1
+		end
+		if reduced then
+			continue
+		end
+
+		if gran < cur_n then
+			gran = gran * 2
+			if gran > cur_n then
+				gran = cur_n
+			end
+		else
+			break
+		end
+	end
+
+	// Pass 1b: Pair-aware deletion (e.g. removing (cause, cure) pairs together) + 1-element sweep
+	local pair_progress: bool = true
+	while pair_progress and cur_n > 1 do
+		pair_progress = false
+		local i: u32 = 0
+		while i < cur_n and not pair_progress do
+			local j: u32 = i + 1
+			while j < cur_n do
+				local out_k: u32 = 0
+				local m: u32 = 0
+				while m < cur_n do
+					if m ~= i and m ~= j then
+						smem.copy(&scr[out_k] as *u8, &cur[m] as *const u8, sizeof(vt.VaporMove))
+						out_k += 1
+					end
+					m += 1
+				end
+				if test_candidate(eng, seed, steps, scr, out_k, &cand_res) then
+					if matches_sig(&cand_res, target_kind, target_cap, target_code) then
+						copy_moves(cur, scr, out_k)
+						cur_n = out_k
+						pair_progress = true
+						break
+					end
+				end
+				j += 1
+			end
+			i += 1
+		end
+	end
+
+	// Pass 2: Intensity & duration minimization on surviving moves
+	local mi: u32 = 0
+	while mi < cur_n do
+		// Binary search intensity_pct downward toward 0
+		if cur[mi].intensity_pct > 0 then
+			local orig_int: u32 = cur[mi].intensity_pct
+			local lo: u32 = 0
+			local hi: u32 = orig_int
+			while lo < hi do
+				local mid: u32 = lo + ((hi - lo) >> 1)
+				cur[mi].intensity_pct = mid
+				if test_candidate(eng, seed, steps, cur, cur_n, &cand_res) and matches_sig(&cand_res, target_kind, target_cap, target_code) then
+					hi = mid
+				else
+					lo = mid + 1
+				end
+			end
+			cur[mi].intensity_pct = hi
+		end
+
+		// Binary search duration_steps downward toward 0
+		if cur[mi].duration_steps > 0 then
+			local lo_d: u32 = 0
+			local hi_d: u32 = cur[mi].duration_steps
+			while lo_d < hi_d do
+				local mid_d: u32 = lo_d + ((hi_d - lo_d) >> 1)
+				cur[mi].duration_steps = mid_d
+				if test_candidate(eng, seed, steps, cur, cur_n, &cand_res) and matches_sig(&cand_res, target_kind, target_cap, target_code) then
+					hi_d = mid_d
+				else
+					lo_d = mid_d + 1
+				end
+			end
+			cur[mi].duration_steps = hi_d
+		end
+
+		mi += 1
+	end
+
+	// Pass 3: Double-replay determinism proof from freshly reset engine
+	local r1: vt.VaporResult
+	local r2: vt.VaporResult
+	local rc1: i32 = veng.engine_run_steps(eng, seed, steps, cur, cur_n, &r1)
+	local rc2: i32 = veng.engine_run_steps(eng, seed, steps, cur, cur_n, &r2)
+	if rc1 ~= vt.VAPOR_OK or rc2 ~= vt.VAPOR_OK then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if not matches_sig(&r1, target_kind, target_cap, target_code) then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if not matches_sig(&r2, target_kind, target_cap, target_code) then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if r1.trace_hash ~= r2.trace_hash then
+		return vt.VAPOR_ERR_INVAL
+	end
+
+	plan.out_count = cur_n
+	if (out_result as u64) ~= 0 then
+		smem.copy(out_result as *u8, &r1 as *const u8, sizeof(vt.VaporResult))
+	end
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// Reproducible repro.toml Formatter
+// ============================================================================
+
+export function scenario_format_toml(
+	cfg: *const VaporScenarioConfig,
+	moves: *const vt.VaporMove,
+	move_count: u32,
+	dst: *u8,
+	cap: usize
+): usize
+	if (cfg as u64) == 0 or (dst as u64) == 0 or cap == 0 then
+		return 0
+	end
+	local p: usize = 0
+	p = append_bytes(dst, p, cap, "# VAPOR Minimal Reproducible Counterexample\n[vapor]\nname = \"", 60)
+	if cfg.name_len > 0 then
+		local nl: usize = cfg.name_len as usize
+		if nl > SCENARIO_NAME_CAP then nl = SCENARIO_NAME_CAP end
+		p = append_bytes(dst, p, cap, &cfg.name[0] as *const u8, nl)
+	else
+		p = append_bytes(dst, p, cap, "repro", 5)
+	end
+	p = append_bytes(dst, p, cap, "\"\nseed = ", 9)
+	p = append_u64(dst, p, cap, cfg.seed)
+	p = append_bytes(dst, p, cap, "\nsteps = ", 9)
+	p = append_u64(dst, p, cap, cfg.steps as u64)
+	p = append_bytes(dst, p, cap, "\nstep_ms = ", 11)
+	local sms: u64 = cfg.step_ms as u64
+	if sms == 0 then sms = 1 end
+	p = append_u64(dst, p, cap, sms)
+	p = append_bytes(dst, p, cap, "\nshrink = false\n", 16)
+
+	local i: u32 = 0
+	while i < move_count do
+		local mv: *const vt.VaporMove = &moves[i]
+		p = append_bytes(dst, p, cap, "\n[[move]]\nat_step = ", 20)
+		p = append_u64(dst, p, cap, mv.at_step as u64)
+		p = append_bytes(dst, p, cap, "\nname = \"", 9)
+		local mlen: usize = 0
+		local mptr: *const u8 = move_name(mv.kind, &mlen)
+		p = append_bytes(dst, p, cap, mptr, mlen)
+		p = append_bytes(dst, p, cap, "\"\n", 2)
+
+		if mv.target_node ~= vt.NODE_ALL then
+			p = append_bytes(dst, p, cap, "target = ", 9)
+			p = append_u64(dst, p, cap, mv.target_node as u64)
+			p = append_bytes(dst, p, cap, "\n", 1)
+		end
+		if mv.cap_id ~= vt.CAP_ID_ALL then
+			p = append_bytes(dst, p, cap, "cap = ", 6)
+			p = append_u64(dst, p, cap, mv.cap_id as u64)
+			p = append_bytes(dst, p, cap, "\n", 1)
+		end
+		if mv.intensity_pct > 0 then
+			p = append_bytes(dst, p, cap, "intensity = ", 12)
+			p = append_u64(dst, p, cap, mv.intensity_pct as u64)
+			p = append_bytes(dst, p, cap, "\n", 1)
+		end
+		if mv.duration_steps > 0 then
+			p = append_bytes(dst, p, cap, "duration = ", 11)
+			p = append_u64(dst, p, cap, mv.duration_steps as u64)
+			p = append_bytes(dst, p, cap, "\n", 1)
+		end
+		if mv.kind == vt.MOVE_TRICK_ROOM and mv.param_i64 ~= 0 then
+			p = append_bytes(dst, p, cap, "skew_ms = ", 10)
+			p = append_i64(dst, p, cap, mv.param_i64 / 1000000)
+			p = append_bytes(dst, p, cap, "\n", 1)
+		elseif (mv.kind == vt.MOVE_CONFUSE_RAY or mv.kind == vt.MOVE_SPIKES or mv.kind == vt.MOVE_SANDSTORM) and mv.param_i64 > 0 then
+			p = append_bytes(dst, p, cap, "latency_ms = ", 13)
+			p = append_i64(dst, p, cap, mv.param_i64 / 1000000)
+			p = append_bytes(dst, p, cap, "\n", 1)
+		elseif mv.kind == vt.MOVE_WHIRLPOOL and mv.param_i64 ~= 0 then
+			p = append_bytes(dst, p, cap, "mask = ", 7)
+			p = append_i64(dst, p, cap, mv.param_i64)
+			p = append_bytes(dst, p, cap, "\n", 1)
+		elseif mv.kind == vt.MOVE_DISABLE and mv.param_i64 ~= 0 then
+			p = append_bytes(dst, p, cap, "err_code = ", 11)
+			p = append_i64(dst, p, cap, mv.param_i64)
+			p = append_bytes(dst, p, cap, "\n", 1)
+		end
+		if mv.kind == vt.MOVE_DOUBLE_TEAM and mv.param_u32 > 0 then
+			p = append_bytes(dst, p, cap, "copies = ", 9)
+			p = append_u64(dst, p, cap, mv.param_u32 as u64)
+			p = append_bytes(dst, p, cap, "\n", 1)
+		elseif mv.kind == vt.MOVE_WILL_O_WISP and mv.param_u32 > 0 then
+			p = append_bytes(dst, p, cap, "crash_write = ", 14)
+			p = append_u64(dst, p, cap, mv.param_u32 as u64)
+			p = append_bytes(dst, p, cap, "\n", 1)
+		end
+		if mv.move_seed ~= 0 then
+			p = append_bytes(dst, p, cap, "move_seed = ", 12)
+			p = append_u64(dst, p, cap, mv.move_seed)
+			p = append_bytes(dst, p, cap, "\n", 1)
+		end
+		i += 1
+	end
+
+	return p
+end
+
+end

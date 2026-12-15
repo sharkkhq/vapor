@@ -1,0 +1,789 @@
+// tests/test_core.hydro — Complete VAPOR Milestone 1 Verification Suite
+// Compiled to portable dual-arch Sapphire assembly and executed on x86_64 native & qemu-aarch64.
+
+module_version 1, 0, 0
+
+import "std/mem.asm" as smem
+import "vapor/types.asm" as vt
+import "vapor/dispatch.asm" as disp
+import "vapor/net.asm" as vnet
+import "vapor/storage.asm" as vsto
+import "vapor/clock.asm" as vclk
+import "vapor/coverage.asm" as vcov
+import "vapor/engine.asm" as veng
+import "vapor/scenario.asm" as vscn
+
+export const TEST_ARENA_BYTES: usize = 131072 // 128 KiB caller-owned BSS test arena
+export const CUSTOM_CAP_ID:    u32   = 99
+export const BUG_INV_CODE:     i32   = 777
+
+// Table of PC-relative function addresses populated by host_test.asm (zero relocations!)
+export struct TestCbTable
+	apply_move_fn:  u64
+	step_fn:        u64
+	check_inv_fn:   u64
+	snap_hash_fn:   u64
+	reset_fn:       u64
+	net_deliver_fn: u64
+end
+
+const assert(sizeof(TestCbTable) == 48)
+
+// Custom capability state for Tests 6, 8, and 9
+export struct CustomState
+	mode:            u32 // 0 = healthy custom cap (Test 6/9), 1 = planted split-brain bug (Test 8)
+	partition_seen:  u32
+	healed_after:    u32
+	safeguard_seen:  u32
+	apply_count:     u32
+	step_count:      u32
+	reset_count:     u32
+	mist_count:      u32
+	last_now_ns:     u64
+	accum:           u64
+end
+
+const assert(sizeof(CustomState) == 48)
+
+export struct NetDeliverState
+	rx_count:    u32
+	last_src:    u32
+	last_dst:    u32
+	last_len:    u32
+	payload_xor: u64
+end
+
+const assert(sizeof(NetDeliverState) == 24)
+
+region text
+
+// ============================================================================
+// Custom Capability Callbacks (invoked indirectly via vapor/dispatch.asm!)
+// ============================================================================
+
+export function custom_cap_reset(eng_raw: *u8, cap_raw: *u8): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *CustomState = cap.user_ctx as *CustomState
+	local saved_mode: u32 = st.mode
+	local saved_resets: u32 = st.reset_count
+	smem.zero(st as *u8, sizeof(CustomState))
+	st.mode = saved_mode
+	st.reset_count = saved_resets + 1
+	return vt.VAPOR_OK
+end
+
+export function custom_cap_apply_move(eng_raw: *u8, cap_raw: *u8, mv_raw: *const u8): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *CustomState = cap.user_ctx as *CustomState
+	local mv: *const vt.VaporMove = mv_raw as *const vt.VaporMove
+
+	st.apply_count += 1
+	st.accum = vt.hash_mix_u64(st.accum, ((mv.kind as u64) << 32) | (mv.target_node as u64))
+
+	if mv.kind == vt.MOVE_MIST then
+		st.mist_count += 1
+	end
+
+	// Planted split-brain bug for Test 8:
+	// Triggered ONLY when Whirlpool(target=1, mask=2) is followed by HealBell, then Safeguard checks invariants!
+	if st.mode == 1 then
+		if mv.kind == vt.MOVE_WHIRLPOOL and mv.target_node == 1 and mv.param_i64 == 2 then
+			st.partition_seen = 1
+		elseif mv.kind == vt.MOVE_HEAL_BELL and st.partition_seen ~= 0 then
+			st.healed_after = 1
+		elseif mv.kind == vt.MOVE_SAFEGUARD and st.healed_after ~= 0 then
+			st.safeguard_seen = 1
+		end
+	end
+
+	return vt.VAPOR_OK
+end
+
+export function custom_cap_step(eng_raw: *u8, cap_raw: *u8, now_ns: u64): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *CustomState = cap.user_ctx as *CustomState
+	st.step_count += 1
+	st.last_now_ns = now_ns
+	st.accum = vt.hash_mix_u64(st.accum, now_ns ^ (st.step_count as u64))
+	return vt.VAPOR_OK
+end
+
+export function custom_cap_check_inv(eng_raw: *u8, cap_raw: *u8): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *CustomState = cap.user_ctx as *CustomState
+	if st.mode == 1 and st.partition_seen ~= 0 and st.healed_after ~= 0 and st.safeguard_seen ~= 0 then
+		return BUG_INV_CODE
+	end
+	return vt.VAPOR_OK
+end
+
+export function custom_cap_snap_hash(eng_raw: *u8, cap_raw: *u8): u64
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *CustomState = cap.user_ctx as *CustomState
+	local h: u64 = 0x435553544F4D3031 // "CUSTOM01"
+	h = vt.hash_mix_u64(h, st.accum)
+	h = vt.hash_mix_u64(h, ((st.apply_count as u64) << 32) | (st.step_count as u64))
+	h = vt.hash_mix_u64(h, ((st.partition_seen as u64) << 16) | ((st.healed_after as u64) << 8) | (st.safeguard_seen as u64))
+	return h
+end
+
+export function custom_net_deliver(ctx: u64, packed_src_dst: u64, data: *const u8, len: u32): i32
+	local st: *NetDeliverState = ctx as *NetDeliverState
+	st.rx_count += 1
+	st.last_src = (packed_src_dst & 0xFFFFFFFF) as u32
+	st.last_dst = (packed_src_dst >> 32) as u32
+	st.last_len = len
+	local i: u32 = 0
+	while i < len do
+		st.payload_xor = st.payload_xor ^ ((data[i] as u64) << (((i & 7) * 8) as u64))
+		i += 1
+	end
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// Test 1: Struct Sizes, Alignment, Domain-Separated PRNG & Saturating Math
+// ============================================================================
+
+export function test_1_types_prng(arena: *u8): i32
+	local _a: *u8 = arena
+	if sizeof(vt.VaporRng) ~= 32 then return 1 end
+	if sizeof(vt.VaporMove) ~= 64 then return 2 end
+	if sizeof(vt.VaporEvent) ~= 64 then return 3 end
+	if sizeof(vt.VaporCapability) ~= 88 then return 4 end
+	if sizeof(vt.VaporResult) ~= 64 then return 5 end
+	if sizeof(vnet.VaporNetNode) ~= 32 then return 6 end
+	if sizeof(vnet.VaporNetPacket) ~= 40 then return 7 end
+	if sizeof(vsto.VaporStorageEntry) ~= 64 then return 8 end
+	if sizeof(vclk.VaporClockNode) ~= 32 then return 9 end
+	if sizeof(vcov.VaporCoverage) ~= 56 then return 10 end
+
+	// Domain-separated PRNG determinism & independence
+	local r1: vt.VaporRng
+	local r2: vt.VaporRng
+	local r3: vt.VaporRng
+	vt.rng_derive(&r1, 0xCAFEBABE12345678, vt.DOMAIN_NET, 42)
+	vt.rng_derive(&r2, 0xCAFEBABE12345678, vt.DOMAIN_NET, 42)
+	vt.rng_derive(&r3, 0xCAFEBABE12345678, vt.DOMAIN_STORAGE, 42)
+	local v1: u64 = vt.rng_next_u64(&r1)
+	local v2: u64 = vt.rng_next_u64(&r2)
+	local v3: u64 = vt.rng_next_u64(&r3)
+	if v1 ~= v2 then return 11 end
+	if v1 == v3 then return 12 end
+
+	// Saturating arithmetic edge cases
+	local umax: u64 = 0xFFFFFFFFFFFFFFFF
+	if vt.sat_add_u64(umax - 10, 20) ~= umax then return 13 end
+	if vt.sat_add_u64(100, 250) ~= 350 then return 14 end
+	if vt.sat_add_u64_i64(50, -100) ~= 0 then return 15 end
+	if vt.sat_add_u64_i64(50, -20) ~= 30 then return 16 end
+	if vt.sat_add_u64_i64(umax - 5, 100) ~= umax then return 17 end
+
+	return 0
+end
+
+// ============================================================================
+// Test 2: Discrete-Event Min-Heap Tie-Break Determinism & Saturating Delay
+// ============================================================================
+
+export function test_2_event_heap(arena: *u8): i32
+	local caps: *vt.VaporCapability = arena as *vt.VaporCapability
+	local evs: *vt.VaporEvent = &arena[1024] as *vt.VaporEvent
+	local eng: veng.VaporEngine
+	veng.engine_init(&eng, caps, 8, evs, 64)
+	eng.now_ns = 1000
+
+	local e: vt.VaporEvent
+	smem.zero(&e as *u8, sizeof(vt.VaporEvent))
+
+	// Schedule deliberately out-of-order with ties and saturating overflow
+	e.a0 = 1; if veng.engine_schedule_event(&eng, 500, &e) ~= 0 then return 1 end  // deliver 1500, tie 0
+	e.a0 = 2; if veng.engine_schedule_event(&eng, 100, &e) ~= 0 then return 2 end  // deliver 1100, tie 1
+	e.a0 = 3; if veng.engine_schedule_event(&eng, 100, &e) ~= 0 then return 3 end  // deliver 1100, tie 2
+	e.a0 = 4; if veng.engine_schedule_event(&eng, 0xFFFFFFFFFFFFFFFF, &e) ~= 0 then return 4 end // sat U64_MAX, tie 3
+	e.a0 = 5; if veng.engine_schedule_event(&eng, 100, &e) ~= 0 then return 5 end  // deliver 1100, tie 4
+	e.a0 = 6; if veng.engine_schedule_event(&eng, 50, &e) ~= 0 then return 6 end   // deliver 1050, tie 5
+
+	local out: vt.VaporEvent
+	if not veng.engine_pop_event(&eng, &out) or out.a0 ~= 6 or out.deliver_at_ns ~= 1050 then return 10 end
+	if not veng.engine_pop_event(&eng, &out) or out.a0 ~= 2 or out.deliver_at_ns ~= 1100 or out.tie_seq ~= 1 then return 11 end
+	if not veng.engine_pop_event(&eng, &out) or out.a0 ~= 3 or out.deliver_at_ns ~= 1100 or out.tie_seq ~= 2 then return 12 end
+	if not veng.engine_pop_event(&eng, &out) or out.a0 ~= 5 or out.deliver_at_ns ~= 1100 or out.tie_seq ~= 4 then return 13 end
+	if not veng.engine_pop_event(&eng, &out) or out.a0 ~= 1 or out.deliver_at_ns ~= 1500 then return 14 end
+	if not veng.engine_pop_event(&eng, &out) or out.a0 ~= 4 or out.deliver_at_ns ~= 0xFFFFFFFFFFFFFFFF then return 15 end
+	if veng.engine_pop_event(&eng, &out) then return 16 end
+
+	return 0
+end
+
+// ============================================================================
+// Test 3: CAP_NET Adversarial Moves + HealBell / Haze / Safeguard Recovery
+// ============================================================================
+
+export function test_3_cap_net(arena: *u8): i32
+	local nodes: *vnet.VaporNetNode = arena as *vnet.VaporNetNode
+	local pkts: *vnet.VaporNetPacket = &arena[1024] as *vnet.VaporNetPacket
+	local pbuf: *u8 = &arena[8192]
+	local net: vnet.VaporNet
+	vnet.net_init(&net, nodes, 4, pkts, 64)
+	vnet.net_set_payload_buf(&net, pbuf, 8192)
+	vnet.net_set_seed(&net, 0x1337C0DE)
+	vnet.net_set_base_latency(&net, 1000000)
+
+	local msg: [8]u8
+	msg[0] = 'V' as u8; msg[1] = 'A' as u8; msg[2] = 'P' as u8; msg[3] = 'O' as u8
+	msg[4] = 'R' as u8; msg[5] = '0' as u8; msg[6] = '1' as u8; msg[7] = '!' as u8
+	local rx: [16]u8
+	local meta: vnet.VaporNetPacket
+
+	// 1. Whirlpool asymmetric partition: block 0 -> 1 (bit 1 = mask 2), keep 1 -> 0 open!
+	local mv: vt.VaporMove
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_WHIRLPOOL
+	mv.target_node = 0
+	mv.param_i64 = 2
+	vnet.net_apply_move(&net, &mv)
+	if not vnet.net_is_partitioned(&net, 0, 1) then return 1 end
+	if vnet.net_is_partitioned(&net, 1, 0) then return 2 end
+
+	vnet.net_send(&net, 0, 0, 1, &msg[0] as *const u8, 8)
+	if net.partition_dropped ~= 1 then return 3 end
+	vnet.net_send(&net, 0, 1, 0, &msg[0] as *const u8, 8)
+	local rlen: i32 = vnet.net_recv(&net, 2000000, &meta, &rx[0], 16)
+	if rlen ~= 8 or meta.src_node ~= 1 or meta.dst_node ~= 0 then return 4 end
+
+	// 2. HealBell clears partition
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_HEAL_BELL
+	vnet.net_apply_move(&net, &mv)
+	if vnet.net_is_partitioned(&net, 0, 1) then return 5 end
+
+	// 3. Smokescreen 100% drop
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_SMOKESCREEN
+	mv.intensity_pct = 100
+	vnet.net_apply_move(&net, &mv)
+	vnet.net_send(&net, 3000000, 0, 1, &msg[0] as *const u8, 8)
+	if vnet.net_recv(&net, 9000000, &meta, &rx[0], 16) ~= vt.VAPOR_ERR_NOT_FOUND then return 6 end
+
+	// 4. Haze clears Smokescreen -> DoubleTeam 100% with 2 extra copies -> 3 packets delivered!
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_HAZE
+	vnet.net_apply_move(&net, &mv)
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_DOUBLE_TEAM
+	mv.intensity_pct = 100
+	mv.param_u32 = 2
+	vnet.net_apply_move(&net, &mv)
+	vnet.net_send(&net, 4000000, 0, 1, &msg[0] as *const u8, 8)
+	local dcnt: u32 = 0
+	while vnet.net_recv(&net, 9000000, &meta, &rx[0], 16) == 8 do
+		dcnt += 1
+	end
+	if dcnt ~= 3 then return 7 end
+
+	// 5. WillOWisp 100% 1-bit payload corruption
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_HAZE
+	vnet.net_apply_move(&net, &mv)
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_WILL_O_WISP
+	mv.intensity_pct = 100
+	vnet.net_apply_move(&net, &mv)
+	vnet.net_send(&net, 5000000, 0, 1, &msg[0] as *const u8, 8)
+	rlen = vnet.net_recv(&net, 9000000, &meta, &rx[0], 16)
+	if rlen ~= 8 or (meta.flags & vnet.PKT_FLAG_CORRUPTED) == 0 then return 8 end
+	// Verify exactly 1 bit differs!
+	local diff_bits: u32 = 0
+	local bi: u32 = 0
+	while bi < 8 do
+		local x: u8 = msg[bi] ^ rx[bi]
+		while x ~= 0 do
+			diff_bits += (x & 1) as u32
+			x = x >> 1
+		end
+		bi += 1
+	end
+	if diff_bits ~= 1 then return 9 end
+
+	// 6. Spikes + ConfuseRay delayed packet flushed immediately by HealBell!
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_HAZE
+	vnet.net_apply_move(&net, &mv)
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_SPIKES
+	mv.intensity_pct = 100
+	mv.param_i64 = 50000000 // +50 ms spike
+	vnet.net_apply_move(&net, &mv)
+	vnet.net_step(&net, 10000000)
+	vnet.net_send(&net, 10000000, 0, 1, &msg[0] as *const u8, 8)
+	// Not ready at 12 ms
+	if vnet.net_recv(&net, 12000000, &meta, &rx[0], 16) ~= vt.VAPOR_ERR_NOT_FOUND then return 10 end
+	// HealBell flushes delayed queue to last_now_ns (10 ms)
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_HEAL_BELL
+	vnet.net_apply_move(&net, &mv)
+	if vnet.net_recv(&net, 10000000, &meta, &rx[0], 16) ~= 8 then return 11 end
+
+	// 7. Sandstorm + Safeguard fault immunity window
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_SANDSTORM
+	mv.intensity_pct = 100
+	vnet.net_apply_move(&net, &mv)
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_SAFEGUARD
+	mv.duration_steps = 5
+	vnet.net_apply_move(&net, &mv)
+	vnet.net_send(&net, 20000000, 0, 1, &msg[0] as *const u8, 8)
+	rlen = vnet.net_recv(&net, 21000000, &meta, &rx[0], 16)
+	if rlen ~= 8 or (meta.flags & vnet.PKT_FLAG_CORRUPTED) ~= 0 then return 12 end
+	if not smem.eq(&msg[0] as *const u8, &rx[0] as *const u8, 8) then return 13 end
+
+	if vnet.net_check_inv(&net) ~= 0 then return 14 end
+	return 0
+end
+
+// ============================================================================
+// Test 4: CAP_STORAGE WillOWisp Crash-at-Write, Recover vs Reset & Invariant
+// ============================================================================
+
+export function test_4_cap_storage(arena: *u8): i32
+	local entries: *vsto.VaporStorageEntry = arena as *vsto.VaporStorageEntry
+	local dbuf: *u8 = &arena[4096]
+	local st: vsto.VaporStorage
+	vsto.storage_init(&st, entries, 32, dbuf, 8192)
+
+	local v1: [4]u8
+	v1[0] = 'D' as u8; v1[1] = 'U' as u8; v1[2] = 'R' as u8; v1[3] = '1' as u8
+	local v2: [4]u8
+	v2[0] = 'V' as u8; v2[1] = 'O' as u8; v2[2] = 'L' as u8; v2[3] = '2' as u8
+	local out: [8]u8
+
+	// Put key 10 and sync to durable storage
+	if vsto.storage_put(&st, 0, 10, &v1[0] as *const u8, 4) ~= 0 then return 1 end
+	if vsto.storage_sync(&st, 0) ~= 0 then return 2 end
+
+	// Overwrite key 10 in volatile only, and add unsynced key 20
+	if vsto.storage_put(&st, 0, 10, &v2[0] as *const u8, 4) ~= 0 then return 3 end
+	if vsto.storage_put(&st, 0, 20, &v2[0] as *const u8, 4) ~= 0 then return 4 end
+
+	// Arm WillOWisp crash on next write (param_u32 = 1)
+	local mv: vt.VaporMove
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_WILL_O_WISP
+	mv.target_node = 0
+	mv.param_u32 = 1
+	vsto.storage_apply_move(&st, &mv)
+
+	// Next write triggers power-loss crash!
+	if vsto.storage_put(&st, 0, 30, &v2[0] as *const u8, 4) ~= vt.VAPOR_ERR_CRASHED then return 5 end
+	if not vsto.storage_is_crashed(&st, 0) then return 6 end
+	if vsto.storage_get(&st, 0, 10, &out[0], 8) ~= vt.VAPOR_ERR_CRASHED then return 7 end
+
+	// Intra-episode Recover: volatile := durable
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_RECOVER
+	mv.target_node = 0
+	if vsto.storage_apply_move(&st, &mv) ~= 0 then return 8 end
+	if vsto.storage_is_crashed(&st, 0) then return 9 end
+
+	// Key 10 must revert to durable "DUR1", unsynced key 20 must be gone!
+	local rlen: i32 = vsto.storage_get(&st, 0, 10, &out[0], 8)
+	if rlen ~= 4 or not smem.eq(&out[0] as *const u8, &v1[0] as *const u8, 4) then return 10 end
+	if vsto.storage_get(&st, 0, 20, &out[0], 8) ~= vt.VAPOR_ERR_NOT_FOUND then return 11 end
+	if vsto.storage_check_inv(&st) ~= 0 then return 12 end
+
+	// Inter-episode Reset: full wipe of durable + volatile!
+	vsto.storage_reset(&st)
+	if vsto.storage_get(&st, 0, 10, &out[0], 8) ~= vt.VAPOR_ERR_NOT_FOUND then return 13 end
+
+	return 0
+end
+
+// ============================================================================
+// Test 5: CAP_CLOCK TrickRoom Skew, ThunderWave Freeze & Haze Reset
+// ============================================================================
+
+export function test_5_cap_clock(arena: *u8): i32
+	local cnodes: *vclk.VaporClockNode = arena as *vclk.VaporClockNode
+	local caps: *vt.VaporCapability = &arena[1024] as *vt.VaporCapability
+	local evs: *vt.VaporEvent = &arena[4096] as *vt.VaporEvent
+
+	local clk: vclk.VaporClock
+	vclk.clock_init(&clk, cnodes, 4)
+	local eng: veng.VaporEngine
+	veng.engine_init(&eng, caps, 8, evs, 32)
+	veng.engine_register_clock(&eng, 1, &clk)
+	veng.engine_reset_all(&eng, 42)
+	eng.now_ns = 100000000 // 100 ms causal clock
+
+	// TrickRoom: +50 ms on node 0, -500 ms on node 1 (clamps at 0, NEVER rewinds eng.now_ns!)
+	local mv: vt.VaporMove
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_TRICK_ROOM
+	mv.target_node = 0
+	mv.param_i64 = 50000000
+	veng.engine_apply_move(&eng, &mv)
+
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_TRICK_ROOM
+	mv.target_node = 1
+	mv.param_i64 = -500000000
+	veng.engine_apply_move(&eng, &mv)
+
+	if eng.now_ns ~= 100000000 then return 1 end
+	if vclk.clock_now_ns(&clk, eng.now_ns, 0) ~= 150000000 then return 2 end
+	if vclk.clock_now_ns(&clk, eng.now_ns, 1) ~= 0 then return 3 end
+
+	// ThunderWave freezes node 0 at 150 ms while causal clock advances to 200 ms
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_THUNDER_WAVE
+	mv.target_node = 0
+	mv.duration_steps = 0
+	veng.engine_apply_move(&eng, &mv)
+	eng.now_ns = 200000000
+	if vclk.clock_now_ns(&clk, eng.now_ns, 0) ~= 150000000 then return 4 end
+
+	// Haze zeroes all skews and unfreezes
+	vt.move_init(&mv)
+	mv.kind = vt.MOVE_HAZE
+	veng.engine_apply_move(&eng, &mv)
+	if vclk.clock_now_ns(&clk, eng.now_ns, 0) ~= 200000000 then return 5 end
+	if vclk.clock_now_ns(&clk, eng.now_ns, 1) ~= 200000000 then return 6 end
+
+	return 0
+end
+
+// ============================================================================
+// Test 6: Custom Programmable Capability via vapor/dispatch.asm Indirect CBs
+// ============================================================================
+
+export function test_6_custom_capability(arena: *u8, cbs: *const TestCbTable): i32
+	// Verify NULL callback safety first
+	if disp.call_apply_move(0, 0 as *u8, 0 as *u8, 0 as *const u8) ~= 0 then return 1 end
+	if disp.call_step(0, 0 as *u8, 0 as *u8, 0) ~= 0 then return 2 end
+	if disp.call_check_inv(0, 0 as *u8, 0 as *u8) ~= 0 then return 3 end
+	if disp.call_snap_hash(0, 0 as *u8, 0 as *u8) ~= 0 then return 4 end
+	if disp.call_reset(0, 0 as *u8, 0 as *u8) ~= 0 then return 5 end
+	if disp.call_net_deliver(0, 0, 0, 0 as *const u8, 0) ~= 0 then return 6 end
+
+	local caps: *vt.VaporCapability = arena as *vt.VaporCapability
+	local evs: *vt.VaporEvent = &arena[1024] as *vt.VaporEvent
+	local nodes: *vnet.VaporNetNode = &arena[8192] as *vnet.VaporNetNode
+	local pkts: *vnet.VaporNetPacket = &arena[9216] as *vnet.VaporNetPacket
+	local pbuf: *u8 = &arena[16384]
+
+	local eng: veng.VaporEngine
+	veng.engine_init(&eng, caps, 8, evs, 64)
+
+	local cst: CustomState
+	smem.zero(&cst as *u8, sizeof(CustomState))
+	cst.mode = 0
+
+	local cap: vt.VaporCapability
+	smem.zero(&cap as *u8, sizeof(vt.VaporCapability))
+	cap.id = CUSTOM_CAP_ID
+	cap.kind = vt.CAP_KIND_CUSTOM
+	cap.user_ctx = &cst as u64
+	cap.apply_move_fn = cbs.apply_move_fn
+	cap.step_fn = cbs.step_fn
+	cap.check_inv_fn = cbs.check_inv_fn
+	cap.snap_hash_fn = cbs.snap_hash_fn
+	cap.reset_fn = cbs.reset_fn
+	if veng.engine_register_cap(&eng, &cap) ~= 0 then return 7 end
+
+	// Also test CAP_NET push-delivery callback via dispatch.call_net_deliver!
+	local net: vnet.VaporNet
+	vnet.net_init(&net, nodes, 2, pkts, 16)
+	vnet.net_set_payload_buf(&net, pbuf, 1024)
+	local nds: NetDeliverState
+	smem.zero(&nds as *u8, sizeof(NetDeliverState))
+	vnet.net_set_deliver_cb(&net, cbs.net_deliver_fn, &nds as u64)
+	local payload: [4]u8
+	payload[0] = 0xAA; payload[1] = 0xBB; payload[2] = 0xCC; payload[3] = 0xDD
+	vnet.net_send(&net, 0, 0, 1, &payload[0] as *const u8, 4)
+	vnet.net_step(&net, 2000000)
+	if nds.rx_count ~= 1 or nds.last_src ~= 0 or nds.last_dst ~= 1 or nds.last_len ~= 4 then return 8 end
+
+	local moves: [3]vt.VaporMove
+	vt.move_init(&moves[0]); moves[0].kind = vt.MOVE_SMOKESCREEN; moves[0].at_step = 1; moves[0].order_idx = 0
+	vt.move_init(&moves[1]); moves[1].kind = vt.MOVE_SAFEGUARD; moves[1].at_step = 3; moves[1].order_idx = 1
+	vt.move_init(&moves[2]); moves[2].kind = vt.MOVE_MIST; moves[2].at_step = 5; moves[2].order_idx = 2
+
+	local res: vt.VaporResult
+	if veng.engine_run_steps(&eng, 999, 8, &moves[0] as *const vt.VaporMove, 3, &res) ~= 0 then return 9 end
+	if res.passed ~= 1 then return 10 end
+	if cst.reset_count ~= 1 or cst.apply_count ~= 3 or cst.step_count ~= 8 or cst.mist_count ~= 1 then return 11 end
+	if cst.accum == 0 or res.trace_hash == 0 then return 12 end
+
+	return 0
+end
+
+// ============================================================================
+// Test 7: Declarative vapor.toml Parser, Aliases, Float Reject & Round-Trip
+// ============================================================================
+
+function cstr_len(s: *const u8): usize
+	local n: usize = 0
+	while s[n] ~= 0 do
+		n += 1
+	end
+	return n
+end
+
+export function test_7_toml_roundtrip(arena: *u8): i32
+	local moves1: *vt.VaporMove = arena as *vt.VaporMove
+	local moves2: *vt.VaporMove = &arena[4096] as *vt.VaporMove
+	local fmt_buf: *u8 = &arena[8192]
+
+	local doc: *const u8 = "[vapor]\nname = \"chaos_demo\"\nseed = 12345\nsteps = 50\nstep_ms = 2\nshrink = true\n\n[[move]]\nat_step = 3\nname = \"Whirlpool\"\ntarget = 1\nmask = 2\n\n[[move]]\nat_step = 7\nname = \"Aromatherapy\"\ntarget = \"all\"\n\n[[move]]\nat_step = 10\nname = \"will_o_wisp\"\ntarget = 0\ncrash_write = 2\nintensity = 35\n\n[[move]]\nat_step = 12\nname = \"TrickRoom\"\ntarget = 2\nskew_ms = -25\n"
+	local dlen: usize = cstr_len(doc)
+
+	local cfg1: vscn.VaporScenarioConfig
+	local rc: i32 = vscn.scenario_parse_toml(doc, dlen, &cfg1, moves1, 32)
+	if rc ~= vt.VAPOR_OK then return 1 end
+	if cfg1.seed ~= 12345 or cfg1.steps ~= 50 or cfg1.step_ms ~= 2 or cfg1.shrink ~= 1 then return 2 end
+	if cfg1.move_count ~= 4 then return 3 end
+	if moves1[0].kind ~= vt.MOVE_WHIRLPOOL or moves1[0].target_node ~= 1 or moves1[0].param_i64 ~= 2 then return 4 end
+	if moves1[1].kind ~= vt.MOVE_HEAL_BELL or moves1[1].target_node ~= vt.NODE_ALL then return 5 end
+	if moves1[2].kind ~= vt.MOVE_WILL_O_WISP or moves1[2].param_u32 ~= 2 or moves1[2].intensity_pct ~= 35 then return 6 end
+	if moves1[3].kind ~= vt.MOVE_TRICK_ROOM or moves1[3].param_i64 ~= -25000000 then return 7 end
+
+	// Hard-reject floating point values!
+	local bad_float: *const u8 = "[vapor]\nseed = 1.5\nsteps = 10\n"
+	local cfg_bad: vscn.VaporScenarioConfig
+	if vscn.scenario_parse_toml(bad_float, cstr_len(bad_float), &cfg_bad, moves2, 16) ~= vt.VAPOR_ERR_FLOAT_REJECTED then return 8 end
+
+	// Reject unknown Pokemon move name
+	local bad_move: *const u8 = "[vapor]\nseed = 1\n[[move]]\nat_step = 1\nname = \"HyperBeam\"\n"
+	if vscn.scenario_parse_toml(bad_move, cstr_len(bad_move), &cfg_bad, moves2, 16) ~= vt.VAPOR_ERR_PARSE then return 9 end
+
+	// Reject malformed TOML syntax
+	local bad_toml: *const u8 = "[vapor\nseed = ???\n"
+	if vscn.scenario_parse_toml(bad_toml, cstr_len(bad_toml), &cfg_bad, moves2, 16) ~= vt.VAPOR_ERR_PARSE then return 10 end
+
+	// Round-trip format -> parse
+	local flen: usize = vscn.scenario_format_toml(&cfg1, moves1 as *const vt.VaporMove, cfg1.move_count, fmt_buf, 4096)
+	if flen == 0 then return 11 end
+	local cfg2: vscn.VaporScenarioConfig
+	if vscn.scenario_parse_toml(fmt_buf as *const u8, flen, &cfg2, moves2, 32) ~= vt.VAPOR_OK then return 12 end
+	if cfg2.seed ~= cfg1.seed or cfg2.steps ~= cfg1.steps or cfg2.move_count ~= cfg1.move_count then return 13 end
+	local i: u32 = 0
+	while i < cfg1.move_count do
+		if moves2[i].kind ~= moves1[i].kind then return 14 end
+		if moves2[i].at_step ~= moves1[i].at_step then return 15 end
+		if moves2[i].target_node ~= moves1[i].target_node then return 16 end
+		if moves2[i].param_i64 ~= moves1[i].param_i64 then return 17 end
+		if moves2[i].param_u32 ~= moves1[i].param_u32 then return 18 end
+		if moves2[i].move_seed ~= moves1[i].move_seed then return 19 end
+		i += 1
+	end
+
+	return 0
+end
+
+// ============================================================================
+// Test 8: Automatic ddmin Shrinking Proof (40 Moves -> <=3 + Repro TOML)
+// ============================================================================
+
+export function test_8_ddmin_shrink(arena: *u8, cbs: *const TestCbTable): i32
+	local caps: *vt.VaporCapability = arena as *vt.VaporCapability
+	local evs: *vt.VaporEvent = &arena[1024] as *vt.VaporEvent
+	local in_moves: *vt.VaporMove = &arena[8192] as *vt.VaporMove
+	local out_moves: *vt.VaporMove = &arena[16384] as *vt.VaporMove
+	local scr_moves: *vt.VaporMove = &arena[24576] as *vt.VaporMove
+	local repro_buf: *u8 = &arena[32768]
+	local repro_moves: *vt.VaporMove = &arena[40960] as *vt.VaporMove
+
+	local eng: veng.VaporEngine
+	veng.engine_init(&eng, caps, 8, evs, 128)
+
+	local cst: CustomState
+	smem.zero(&cst as *u8, sizeof(CustomState))
+	cst.mode = 1 // Enable planted split-brain bug (Whirlpool -> HealBell -> Safeguard => inv 777)
+
+	local cap: vt.VaporCapability
+	smem.zero(&cap as *u8, sizeof(vt.VaporCapability))
+	cap.id = CUSTOM_CAP_ID
+	cap.kind = vt.CAP_KIND_CUSTOM
+	cap.user_ctx = &cst as u64
+	cap.apply_move_fn = cbs.apply_move_fn
+	cap.step_fn = cbs.step_fn
+	cap.check_inv_fn = cbs.check_inv_fn
+	cap.snap_hash_fn = cbs.snap_hash_fn
+	cap.reset_fn = cbs.reset_fn
+	veng.engine_register_cap(&eng, &cap)
+
+	// Build 40-move adversarial schedule: 37 decoy moves + 3 planted trigger moves at indices 9, 23, 35
+	local i: u32 = 0
+	while i < 40 do
+		local mv: *vt.VaporMove = &in_moves[i]
+		vt.move_init(mv)
+		mv.at_step = i + 1
+		mv.order_idx = i
+		mv.move_seed = vt.splitmix64_mix(0xBADBEEF000000000 + (i as u64))
+		if i == 9 then
+			mv.kind = vt.MOVE_WHIRLPOOL
+			mv.target_node = 1
+			mv.param_i64 = 2
+			mv.intensity_pct = 80
+		elseif i == 23 then
+			mv.kind = vt.MOVE_HEAL_BELL
+			mv.intensity_pct = 50
+		elseif i == 35 then
+			mv.kind = vt.MOVE_SAFEGUARD
+			mv.duration_steps = 4
+		else
+			// Benign decoy moves that cannot trigger BUG_INV_CODE
+			local dec: u32 = i % 5
+			if dec == 0 then
+				mv.kind = vt.MOVE_SMOKESCREEN
+				mv.intensity_pct = 40
+			elseif dec == 1 then
+				mv.kind = vt.MOVE_CONFUSE_RAY
+				mv.intensity_pct = 30
+				mv.param_i64 = 3000000
+			elseif dec == 2 then
+				mv.kind = vt.MOVE_SPIKES
+				mv.intensity_pct = 20
+				mv.param_i64 = 5000000
+			elseif dec == 3 then
+				mv.kind = vt.MOVE_TRICK_ROOM
+				mv.target_node = 0
+				mv.param_i64 = 10000000
+			else
+				mv.kind = vt.MOVE_MIST
+			end
+		end
+		i += 1
+	end
+
+	local plan: vscn.VaporShrinkPlan
+	plan.in_moves = in_moves as *const vt.VaporMove
+	plan.out_moves = out_moves
+	plan.scratch_moves = scr_moves
+	plan.in_count = 40
+	plan.out_count = 0
+	plan.max_iters = 0
+	plan._pad = 0
+
+	local shrunk_res: vt.VaporResult
+	local src: i32 = vscn.scenario_shrink(&eng, 77777, 50, &plan, &shrunk_res)
+	if src ~= vt.VAPOR_OK then return 1 end
+	if shrunk_res.passed ~= 0 then return 2 end
+	if shrunk_res.fail_kind ~= vt.FAIL_INVARIANT then return 3 end
+	if shrunk_res.fail_cap_id ~= CUSTOM_CAP_ID then return 4 end
+	if shrunk_res.fail_inv_code ~= BUG_INV_CODE then return 5 end
+	if plan.out_count > 3 or plan.out_count == 0 then return 6 end
+
+	// Emit repro.toml, re-parse it, re-run, and prove IDENTICAL failure signature & trace_hash!
+	local rcfg: vscn.VaporScenarioConfig
+	vscn.scenario_config_init(&rcfg)
+	rcfg.seed = 77777
+	rcfg.steps = 50
+	rcfg.step_ms = 1
+	local rlen: usize = vscn.scenario_format_toml(&rcfg, out_moves as *const vt.VaporMove, plan.out_count, repro_buf, 8192)
+	if rlen == 0 then return 7 end
+
+	local parsed_cfg: vscn.VaporScenarioConfig
+	if vscn.scenario_parse_toml(repro_buf as *const u8, rlen, &parsed_cfg, repro_moves, 32) ~= vt.VAPOR_OK then return 8 end
+	if parsed_cfg.move_count ~= plan.out_count then return 9 end
+
+	local replay_res: vt.VaporResult
+	if veng.engine_run_steps(&eng, parsed_cfg.seed, parsed_cfg.steps, repro_moves as *const vt.VaporMove, parsed_cfg.move_count, &replay_res) ~= vt.VAPOR_OK then
+		return 10
+	end
+	if replay_res.passed ~= 0 then return 11 end
+	if replay_res.fail_kind ~= shrunk_res.fail_kind then return 12 end
+	if replay_res.fail_cap_id ~= shrunk_res.fail_cap_id then return 13 end
+	if replay_res.fail_inv_code ~= shrunk_res.fail_inv_code then return 14 end
+	if replay_res.trace_hash ~= shrunk_res.trace_hash then return 15 end
+
+	return 0
+end
+
+// ============================================================================
+// Test 9: Coverage Telemetry & Cross-Arch Determinism Proof (returns trace_hash)
+// ============================================================================
+
+export function test_9_coverage_determinism(arena: *u8, cbs: *const TestCbTable, out_hash: *u64): i32
+	local caps: *vt.VaporCapability = arena as *vt.VaporCapability
+	local evs: *vt.VaporEvent = &arena[1024] as *vt.VaporEvent
+	local nnodes: *vnet.VaporNetNode = &arena[16384] as *vnet.VaporNetNode
+	local npkts: *vnet.VaporNetPacket = &arena[17408] as *vnet.VaporNetPacket
+	local npbuf: *u8 = &arena[24576]
+	local sentries: *vsto.VaporStorageEntry = &arena[32768] as *vsto.VaporStorageEntry
+	local sdbuf: *u8 = &arena[40960]
+	local cnodes: *vclk.VaporClockNode = &arena[49152] as *vclk.VaporClockNode
+	local sbits: *u64 = &arena[53248] as *u64
+	local tbits: *u64 = &arena[57344] as *u64
+	local swarm: *vt.VaporMove = &arena[65536] as *vt.VaporMove
+
+	local net: vnet.VaporNet
+	vnet.net_init(&net, nnodes, 4, npkts, 64)
+	vnet.net_set_payload_buf(&net, npbuf, 8192)
+
+	local st: vsto.VaporStorage
+	vsto.storage_init(&st, sentries, 32, sdbuf, 8192)
+
+	local clk: vclk.VaporClock
+	vclk.clock_init(&clk, cnodes, 4)
+
+	local cst: CustomState
+	smem.zero(&cst as *u8, sizeof(CustomState))
+	cst.mode = 0
+
+	local cov: vcov.VaporCoverage
+	vcov.coverage_init(&cov, sbits, 64, tbits, 64)
+
+	local eng: veng.VaporEngine
+	veng.engine_init(&eng, caps, 8, evs, 128)
+	veng.engine_set_coverage(&eng, &cov)
+	veng.engine_register_net(&eng, 1, &net)
+	veng.engine_register_storage(&eng, 2, &st)
+	veng.engine_register_clock(&eng, 3, &clk)
+
+	local cap: vt.VaporCapability
+	smem.zero(&cap as *u8, sizeof(vt.VaporCapability))
+	cap.id = CUSTOM_CAP_ID
+	cap.kind = vt.CAP_KIND_CUSTOM
+	cap.user_ctx = &cst as u64
+	cap.apply_move_fn = cbs.apply_move_fn
+	cap.step_fn = cbs.step_fn
+	cap.check_inv_fn = cbs.check_inv_fn
+	cap.snap_hash_fn = cbs.snap_hash_fn
+	cap.reset_fn = cbs.reset_fn
+	veng.engine_register_cap(&eng, &cap)
+
+	local mcnt: u32 = vscn.scenario_generate_swarm(0x2026040156415052, 80, 4, swarm, 32)
+	if mcnt < 10 then return 1 end
+
+	local r1: vt.VaporResult
+	local r2: vt.VaporResult
+	if veng.engine_run_steps(&eng, 0x2026040156415052, 80, swarm as *const vt.VaporMove, mcnt, &r1) ~= vt.VAPOR_OK then
+		return 2
+	end
+	if r1.passed ~= 1 then return 3 end
+	if cov.unique_states < 5 then return 4 end
+	if cov.unique_transitions < 5 then return 5 end
+	if cov.total_samples ~= 80 then return 6 end
+
+	// Replay from scratch and verify bit-identical trace_hash
+	if veng.engine_run_steps(&eng, 0x2026040156415052, 80, swarm as *const vt.VaporMove, mcnt, &r2) ~= vt.VAPOR_OK then
+		return 7
+	end
+	if r1.trace_hash ~= r2.trace_hash then return 8 end
+	if r1.trace_hash == 0 then return 9 end
+
+	if (out_hash as u64) ~= 0 then
+		out_hash[0] = r1.trace_hash
+	end
+	return 0
+end
+
+end

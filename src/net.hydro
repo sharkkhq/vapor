@@ -1,0 +1,834 @@
+// src/net.hydro — VAPOR Built-in CAP_NET Virtual Packet Fabric
+// Zero artificial caps (caller-owned node/packet/payload buffers), zero heap, 100% deterministic.
+
+module_version 1, 0, 0
+
+import "std/mem.asm" as smem
+import "vapor/types.asm" as vt
+import "vapor/dispatch.asm" as disp
+
+export const PKT_FLAG_OCCUPIED:  u32 = 1
+export const PKT_FLAG_CORRUPTED: u32 = 2
+export const PKT_FLAG_DUP:       u32 = 4
+
+export struct VaporNetNode
+	stalled:          u8
+	crashed:          u8
+	disabled:         u8
+	_pad0:            u8
+	toxic_level:      u32
+	partition_mask:   u64 // bit (dst & 63) set => src -> dst blocked (asymmetric!)
+	disable_err:      i32
+	disable_pct:      u32
+	perish_at_step:   u32
+	stall_until_step: u32
+end
+
+const assert(sizeof(VaporNetNode) == 32)
+
+export struct VaporNetPacket
+	deliver_at_ns: u64
+	pkt_seq:       u64
+	src_node:      u32
+	dst_node:      u32
+	payload_off:   u32
+	payload_len:   u32
+	flags:         u32
+	_pad:          u32
+end
+
+const assert(sizeof(VaporNetPacket) == 40)
+
+export struct VaporNet
+	nodes:                *VaporNetNode
+	pkts:                 *VaporNetPacket
+	payload_buf:          *u8
+	deliver_fn:           u64
+	deliver_ctx:          u64
+	master_seed:          u64
+	pkt_seq:              u64
+	last_now_ns:          u64
+	base_latency_ns:      u64
+	jitter_ns:            u64
+	spike_ns:             u64
+	sent_count:           u64
+	delivered_count:      u64
+	dropped_count:        u64
+	duplicated_count:     u64
+	corrupted_count:      u64
+	partition_dropped:    u64
+	faults_injected:      u64
+	node_cap:             u32
+	pkt_cap:              u32
+	pkt_in_flight:        u32
+	payload_cap:          u32
+	payload_used:         u32
+	cur_step:             u32
+	safeguard_until_step: u32
+	drop_pct:             u32
+	reorder_pct:          u32
+	dup_pct:              u32
+	dup_copies:           u32
+	spike_pct:            u32
+	corrupt_pct:          u32
+	toxic_delta:          u32
+	toxic_active:         u32
+	_pad:                 u32
+end
+
+const assert(sizeof(VaporNet) == 208)
+
+region text
+
+function node_bit(n: u32): u64
+	return (1 as u64) << ((n & 63) as u64)
+end
+
+function is_safeguarded(net: *const VaporNet): bool
+	return net.safeguard_until_step ~= 0 and net.cur_step < net.safeguard_until_step
+end
+
+function clear_node_faults(node: *VaporNetNode)
+	node.stalled = 0
+	node.crashed = 0
+	node.disabled = 0
+	node.toxic_level = 0
+	node.partition_mask = 0
+	node.disable_err = 0
+	node.disable_pct = 0
+	node.perish_at_step = 0
+	node.stall_until_step = 0
+end
+
+function clear_env_modifiers(net: *VaporNet)
+	net.drop_pct = 0
+	net.reorder_pct = 0
+	net.jitter_ns = 0
+	net.dup_pct = 0
+	net.dup_copies = 0
+	net.spike_pct = 0
+	net.spike_ns = 0
+	net.corrupt_pct = 0
+	net.toxic_delta = 0
+	net.toxic_active = 0
+	local i: u32 = 0
+	while i < net.node_cap do
+		net.nodes[i].toxic_level = 0
+		i += 1
+	end
+end
+
+// Zero-heap in-place compaction of occupied packet payloads in payload_buf.
+function net_compact_payloads(net: *VaporNet)
+	if net.pkt_in_flight == 0 then
+		net.payload_used = 0
+		return
+	end
+	local write_pos: u32 = 0
+	local min_cursor: u32 = 0
+	while true do
+		local best_idx: u32 = 0xFFFFFFFF
+		local best_off: u32 = 0xFFFFFFFF
+		local i: u32 = 0
+		while i < net.pkt_cap do
+			if (net.pkts[i].flags & PKT_FLAG_OCCUPIED) ~= 0 and net.pkts[i].payload_len > 0 then
+				local off: u32 = net.pkts[i].payload_off
+				if off >= min_cursor and off < best_off then
+					best_off = off
+					best_idx = i
+				end
+			end
+			i += 1
+		end
+		if best_idx == 0xFFFFFFFF then
+			break
+		end
+		local plen: u32 = net.pkts[best_idx].payload_len
+		if best_off ~= write_pos then
+			smem.move(&net.payload_buf[write_pos], &net.payload_buf[best_off] as *const u8, plen as usize)
+		end
+		// Update any packets sharing this exact payload slice? Each packet owns its own slice.
+		net.pkts[best_idx].payload_off = write_pos
+		write_pos += plen
+		min_cursor = best_off + plen
+	end
+	net.payload_used = write_pos
+end
+
+function alloc_payload(net: *VaporNet, len: u32): (u32, bool)
+	if len == 0 then
+		return 0, true
+	end
+	if len > net.payload_cap then
+		return 0, false
+	end
+	if net.payload_used + len > net.payload_cap then
+		net_compact_payloads(net)
+		if net.payload_used + len > net.payload_cap then
+			return 0, false
+		end
+	end
+	local off: u32 = net.payload_used
+	net.payload_used += len
+	return off, true
+end
+
+function alloc_pkt_slot(net: *VaporNet): u32
+	local i: u32 = 0
+	while i < net.pkt_cap do
+		if (net.pkts[i].flags & PKT_FLAG_OCCUPIED) == 0 then
+			return i
+		end
+		i += 1
+	end
+	return 0xFFFFFFFF
+end
+
+export function net_init(
+	net: *VaporNet,
+	nodes: *VaporNetNode,
+	node_cap: u32,
+	pkts: *VaporNetPacket,
+	pkt_cap: u32
+)
+	smem.zero(net as *u8, sizeof(VaporNet))
+	net.nodes = nodes
+	net.node_cap = node_cap
+	net.pkts = pkts
+	net.pkt_cap = pkt_cap
+	net.base_latency_ns = 1000000 // 1 ms clean default
+	net_reset(net)
+end
+
+export function net_set_payload_buf(net: *VaporNet, payload_buf: *u8, payload_cap: u32)
+	net.payload_buf = payload_buf
+	net.payload_cap = payload_cap
+	net.payload_used = 0
+end
+
+export function net_set_deliver_cb(net: *VaporNet, fn_ptr: u64, ctx: u64)
+	net.deliver_fn = fn_ptr
+	net.deliver_ctx = ctx
+end
+
+export function net_set_base_latency(net: *VaporNet, base_latency_ns: u64)
+	net.base_latency_ns = base_latency_ns
+end
+
+export function net_set_seed(net: *VaporNet, master_seed: u64)
+	net.master_seed = master_seed
+end
+
+export function net_is_partitioned(net: *const VaporNet, src: u32, dst: u32): bool
+	if src >= net.node_cap or dst >= net.node_cap then
+		return false
+	end
+	return (net.nodes[src].partition_mask & node_bit(dst)) ~= 0
+end
+
+export function net_node_is_crashed(net: *const VaporNet, node: u32): bool
+	if node >= net.node_cap then
+		return false
+	end
+	return net.nodes[node].crashed ~= 0
+end
+
+export function net_node_is_stalled(net: *const VaporNet, node: u32): bool
+	if node >= net.node_cap then
+		return false
+	end
+	return net.nodes[node].stalled ~= 0
+end
+
+export function net_reset(net: *VaporNet): i32
+	if (net.nodes as u64) ~= 0 and net.node_cap > 0 then
+		smem.zero(net.nodes as *u8, (net.node_cap as usize) * sizeof(VaporNetNode))
+	end
+	if (net.pkts as u64) ~= 0 and net.pkt_cap > 0 then
+		smem.zero(net.pkts as *u8, (net.pkt_cap as usize) * sizeof(VaporNetPacket))
+	end
+	net.pkt_in_flight = 0
+	net.payload_used = 0
+	net.pkt_seq = 0
+	net.last_now_ns = 0
+	net.cur_step = 0
+	net.safeguard_until_step = 0
+	net.sent_count = 0
+	net.delivered_count = 0
+	net.dropped_count = 0
+	net.duplicated_count = 0
+	net.corrupted_count = 0
+	net.partition_dropped = 0
+	net.faults_injected = 0
+	clear_env_modifiers(net)
+	return vt.VAPOR_OK
+end
+
+// Internal helper: allocates packet + payload slot, returns slot index or 0xFFFFFFFF on full.
+function enqueue_one(
+	net: *VaporNet,
+	deliver_at_ns: u64,
+	seq: u64,
+	packed_src_dst: u64,
+	data: *const u8,
+	len: u32
+): u32
+	local slot: u32 = alloc_pkt_slot(net)
+	if slot == 0xFFFFFFFF then
+		return 0xFFFFFFFF
+	end
+	local off, ok = alloc_payload(net, len)
+	if not ok then
+		return 0xFFFFFFFF
+	end
+	if len > 0 then
+		smem.copy(&net.payload_buf[off], data, len as usize)
+	end
+	net.pkts[slot].deliver_at_ns = deliver_at_ns
+	net.pkts[slot].pkt_seq = seq
+	net.pkts[slot].src_node = (packed_src_dst & 0xFFFFFFFF) as u32
+	net.pkts[slot].dst_node = (packed_src_dst >> 32) as u32
+	net.pkts[slot].payload_off = off
+	net.pkts[slot].payload_len = len
+	net.pkts[slot].flags = PKT_FLAG_OCCUPIED
+	net.pkts[slot]._pad = 0
+	net.pkt_in_flight += 1
+	return slot
+end
+
+export function net_send(
+	net: *VaporNet,
+	now_ns: u64,
+	src: u32,
+	dst: u32,
+	data: *const u8,
+	len: u32
+): i32
+	if src >= net.node_cap or dst >= net.node_cap then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if len > 0 and (data as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if net.nodes[src].crashed ~= 0 then
+		return vt.VAPOR_ERR_CRASHED
+	end
+	if net.nodes[src].stalled ~= 0 then
+		return vt.VAPOR_ERR_STALLED
+	end
+
+	local seq: u64 = net.pkt_seq
+	net.pkt_seq += 1
+	net.sent_count += 1
+
+	// Domain-separated per-packet PRNG: 100% deterministic & decoupled from unrelated move deletions.
+	local rng: vt.VaporRng
+	vt.rng_derive(&rng, net.master_seed, vt.DOMAIN_NET, seq)
+
+	local safe: bool = is_safeguarded(net)
+
+	// Targeted node disable fault injection
+	if not safe and net.nodes[src].disabled ~= 0 then
+		if vt.rng_chance_pct(&rng, net.nodes[src].disable_pct) then
+			net.faults_injected += 1
+			if net.nodes[src].disable_err ~= 0 then
+				return net.nodes[src].disable_err
+			end
+			return vt.VAPOR_ERR_DISABLED
+		end
+	end
+
+	// Asymmetric partition check (Whirlpool)
+	if (net.nodes[src].partition_mask & node_bit(dst)) ~= 0 then
+		net.partition_dropped += 1
+		net.dropped_count += 1
+		net.faults_injected += 1
+		return vt.VAPOR_OK
+	end
+
+	// Packet drop check (Smokescreen + Toxic + Sandstorm)
+	if not safe then
+		local eff_drop: u32 = net.drop_pct + net.nodes[src].toxic_level
+		if eff_drop > 100 then
+			eff_drop = 100
+		end
+		if eff_drop > 0 and vt.rng_chance_pct(&rng, eff_drop) then
+			net.dropped_count += 1
+			net.faults_injected += 1
+			return vt.VAPOR_OK
+		end
+	end
+
+	// Latency, reorder jitter & tail spikes
+	local delay_ns: u64 = net.base_latency_ns
+	if not safe then
+		if net.reorder_pct > 0 and net.jitter_ns > 0 and vt.rng_chance_pct(&rng, net.reorder_pct) then
+			local jit: u64 = vt.rng_range(&rng, net.jitter_ns + 1)
+			delay_ns = vt.sat_add_u64(delay_ns, jit)
+			net.faults_injected += 1
+		end
+		if net.spike_pct > 0 and net.spike_ns > 0 and vt.rng_chance_pct(&rng, net.spike_pct) then
+			delay_ns = vt.sat_add_u64(delay_ns, net.spike_ns)
+			net.faults_injected += 1
+		end
+	end
+	local deliver_at: u64 = vt.sat_add_u64(now_ns, delay_ns)
+
+	// Bit-flip payload corruption (WillOWisp)
+	local pflags: u32 = 0
+	local c_idx: u32 = 0
+	local c_mask: u8 = 0
+	if not safe and net.corrupt_pct > 0 and len > 0 and vt.rng_chance_pct(&rng, net.corrupt_pct) then
+		pflags = PKT_FLAG_CORRUPTED
+		c_idx = vt.rng_range(&rng, len as u64) as u32
+		c_mask = ((1 as u32) << ((vt.rng_next_u64(&rng) & 7) as u32)) as u8
+		net.corrupted_count += 1
+		net.faults_injected += 1
+	end
+
+	local packed: u64 = (src as u64) | ((dst as u64) << 32)
+	local slot: u32 = enqueue_one(net, deliver_at, seq, packed, data, len)
+	if slot == 0xFFFFFFFF then
+		return vt.VAPOR_ERR_FULL
+	end
+	if pflags ~= 0 then
+		net.pkts[slot].flags = net.pkts[slot].flags | pflags
+		if (pflags & PKT_FLAG_CORRUPTED) ~= 0 and c_idx < len then
+			local poff: u32 = net.pkts[slot].payload_off
+			net.payload_buf[poff + c_idx] = net.payload_buf[poff + c_idx] ^ c_mask
+		end
+	end
+
+	// Packet duplication storm (DoubleTeam / Sandstorm)
+	if not safe and net.dup_pct > 0 and vt.rng_chance_pct(&rng, net.dup_pct) then
+		local copies: u32 = net.dup_copies
+		if copies == 0 then
+			copies = 1
+		end
+		local c: u32 = 0
+		while c < copies do
+			local dseq: u64 = net.pkt_seq
+			net.pkt_seq += 1
+			local d_deliv: u64 = vt.sat_add_u64(deliver_at, (c as u64) + 1)
+			local dslot: u32 = enqueue_one(net, d_deliv, dseq, packed, data, len)
+			if dslot ~= 0xFFFFFFFF then
+				net.pkts[dslot].flags = net.pkts[dslot].flags | PKT_FLAG_DUP
+				net.duplicated_count += 1
+				net.faults_injected += 1
+			else
+				break
+			end
+			c += 1
+		end
+	end
+
+	return vt.VAPOR_OK
+end
+
+function find_next_ready(net: *const VaporNet, now_ns: u64): u32
+	local best: u32 = 0xFFFFFFFF
+	local best_ns: u64 = 0xFFFFFFFFFFFFFFFF
+	local best_seq: u64 = 0xFFFFFFFFFFFFFFFF
+	local i: u32 = 0
+	while i < net.pkt_cap do
+		if (net.pkts[i].flags & PKT_FLAG_OCCUPIED) ~= 0 then
+			local deliv: u64 = net.pkts[i].deliver_at_ns
+			if deliv <= now_ns then
+				local pseq: u64 = net.pkts[i].pkt_seq
+				if best == 0xFFFFFFFF or deliv < best_ns or (deliv == best_ns and pseq < best_seq) then
+					best = i
+					best_ns = deliv
+					best_seq = pseq
+				end
+			end
+		end
+		i += 1
+	end
+	return best
+end
+
+// Sans-IO pull receive: delivers oldest ready packet in strict (deliver_at_ns, pkt_seq) order.
+// Writes full packet metadata into out_meta (if non-null) and payload into out_buf.
+// Returns payload length (>= 0) on delivery, or VAPOR_ERR_NOT_FOUND if no packet is ready.
+export function net_recv(
+	net: *VaporNet,
+	now_ns: u64,
+	out_meta: *VaporNetPacket,
+	out_buf: *u8,
+	out_cap: u32
+): i32
+	local idx: u32 = find_next_ready(net, now_ns)
+	if idx == 0xFFFFFFFF then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	local plen: u32 = net.pkts[idx].payload_len
+	local copy_len: u32 = plen
+	if copy_len > out_cap then
+		copy_len = out_cap
+	end
+	if copy_len > 0 and (out_buf as u64) ~= 0 then
+		smem.copy(out_buf, &net.payload_buf[net.pkts[idx].payload_off] as *const u8, copy_len as usize)
+	end
+	if (out_meta as u64) ~= 0 then
+		smem.copy(out_meta as *u8, &net.pkts[idx] as *const u8, sizeof(VaporNetPacket))
+	end
+	net.pkts[idx].flags = 0
+	if net.pkt_in_flight > 0 then
+		net.pkt_in_flight -= 1
+	end
+	if net.pkt_in_flight == 0 then
+		net.payload_used = 0
+	end
+	net.delivered_count += 1
+	return plen as i32
+end
+
+export function net_apply_move(net: *VaporNet, mv: *const vt.VaporMove): i32
+	local k: u32 = mv.kind
+	local is_exp: bool = (mv.flags & vt.MOVE_FLAG_EXPIRE) ~= 0
+
+	// Auto-expiry handling for timed moves
+	if is_exp then
+		if k == vt.MOVE_SMOKESCREEN then
+			net.drop_pct = 0
+		elseif k == vt.MOVE_CONFUSE_RAY then
+			net.reorder_pct = 0
+			net.jitter_ns = 0
+		elseif k == vt.MOVE_DOUBLE_TEAM then
+			net.dup_pct = 0
+			net.dup_copies = 0
+		elseif k == vt.MOVE_SPIKES then
+			net.spike_pct = 0
+			net.spike_ns = 0
+		elseif k == vt.MOVE_WILL_O_WISP then
+			net.corrupt_pct = 0
+		elseif k == vt.MOVE_SANDSTORM then
+			clear_env_modifiers(net)
+		elseif k == vt.MOVE_TOXIC then
+			net.toxic_active = 0
+			net.toxic_delta = 0
+		elseif k == vt.MOVE_THUNDER_WAVE then
+			if mv.target_node == vt.NODE_ALL then
+				local i: u32 = 0
+				while i < net.node_cap do
+					net.nodes[i].stalled = 0
+					net.nodes[i].stall_until_step = 0
+					i += 1
+				end
+			elseif mv.target_node < net.node_cap then
+				net.nodes[mv.target_node].stalled = 0
+				net.nodes[mv.target_node].stall_until_step = 0
+			end
+		elseif k == vt.MOVE_WHIRLPOOL then
+			if mv.target_node == vt.NODE_ALL then
+				local i: u32 = 0
+				while i < net.node_cap do
+					net.nodes[i].partition_mask = 0
+					i += 1
+				end
+			elseif mv.target_node < net.node_cap then
+				net.nodes[mv.target_node].partition_mask = 0
+			end
+		elseif k == vt.MOVE_DISABLE then
+			if mv.target_node == vt.NODE_ALL then
+				local i: u32 = 0
+				while i < net.node_cap do
+					net.nodes[i].disabled = 0
+					i += 1
+				end
+			elseif mv.target_node < net.node_cap then
+				net.nodes[mv.target_node].disabled = 0
+			end
+		end
+		return vt.VAPOR_OK
+	end
+
+	// Cause moves
+	if k == vt.MOVE_SMOKESCREEN then
+		net.drop_pct = mv.intensity_pct
+		if net.drop_pct > 100 then net.drop_pct = 100 end
+	elseif k == vt.MOVE_CONFUSE_RAY then
+		net.reorder_pct = mv.intensity_pct
+		if net.reorder_pct > 100 then net.reorder_pct = 100 end
+		if mv.param_i64 > 0 then
+			net.jitter_ns = mv.param_i64 as u64
+		else
+			net.jitter_ns = 5000000
+		end
+	elseif k == vt.MOVE_DOUBLE_TEAM then
+		net.dup_pct = mv.intensity_pct
+		if net.dup_pct > 100 then net.dup_pct = 100 end
+		if mv.param_u32 > 0 then
+			net.dup_copies = mv.param_u32
+		else
+			net.dup_copies = 1
+		end
+	elseif k == vt.MOVE_SANDSTORM then
+		local inten: u32 = mv.intensity_pct
+		if inten == 0 then inten = 50 end
+		if inten > 100 then inten = 100 end
+		net.drop_pct = inten / 2
+		net.reorder_pct = inten
+		net.dup_pct = inten / 3
+		net.dup_copies = 1
+		net.spike_pct = inten / 2
+		if mv.param_i64 > 0 then
+			net.jitter_ns = mv.param_i64 as u64
+			net.spike_ns = mv.param_i64 as u64
+		else
+			net.jitter_ns = 3000000
+			net.spike_ns = 8000000
+		end
+	elseif k == vt.MOVE_SPIKES then
+		net.spike_pct = mv.intensity_pct
+		if net.spike_pct > 100 then net.spike_pct = 100 end
+		if mv.param_i64 > 0 then
+			net.spike_ns = mv.param_i64 as u64
+		else
+			net.spike_ns = 10000000
+		end
+	elseif k == vt.MOVE_THUNDER_WAVE then
+		local until_st: u32 = 0
+		if mv.duration_steps > 0 then
+			until_st = net.cur_step + mv.duration_steps
+		end
+		if mv.target_node == vt.NODE_ALL then
+			local i: u32 = 0
+			while i < net.node_cap do
+				net.nodes[i].stalled = 1
+				net.nodes[i].stall_until_step = until_st
+				i += 1
+			end
+		elseif mv.target_node < net.node_cap then
+			net.nodes[mv.target_node].stalled = 1
+			net.nodes[mv.target_node].stall_until_step = until_st
+		end
+	elseif k == vt.MOVE_TOXIC then
+		net.toxic_active = 1
+		if mv.intensity_pct > 0 then
+			net.toxic_delta = mv.intensity_pct
+		else
+			net.toxic_delta = 5
+		end
+	elseif k == vt.MOVE_WILL_O_WISP then
+		// Bit-flip corruption when intensity_pct > 0
+		if mv.intensity_pct > 0 then
+			net.corrupt_pct = mv.intensity_pct
+			if net.corrupt_pct > 100 then net.corrupt_pct = 100 end
+		end
+	elseif k == vt.MOVE_WHIRLPOOL then
+		local mask: u64 = mv.param_i64 as u64
+		if mask ~= 0 then
+			if mv.target_node == vt.NODE_ALL then
+				// Split group A (bits in mask) from group B (bits not in mask)
+				local i: u32 = 0
+				while i < net.node_cap do
+					if (mask & node_bit(i)) ~= 0 then
+						net.nodes[i].partition_mask = net.nodes[i].partition_mask | (~mask)
+					else
+						net.nodes[i].partition_mask = net.nodes[i].partition_mask | mask
+					end
+					i += 1
+				end
+			elseif mv.target_node < net.node_cap then
+				// Asymmetric partition: block target_node -> dst for every bit in mask
+				net.nodes[mv.target_node].partition_mask = net.nodes[mv.target_node].partition_mask | mask
+			end
+		else
+			// Symmetric isolation of target_node
+			if mv.target_node < net.node_cap then
+				local b: u64 = node_bit(mv.target_node)
+				net.nodes[mv.target_node].partition_mask = 0xFFFFFFFFFFFFFFFF ^ b
+				local i: u32 = 0
+				while i < net.node_cap do
+					if i ~= mv.target_node then
+						net.nodes[i].partition_mask = net.nodes[i].partition_mask | b
+					end
+					i += 1
+				end
+			end
+		end
+	elseif k == vt.MOVE_DISABLE then
+		local pct: u32 = mv.intensity_pct
+		if pct == 0 then pct = 100 end
+		if pct > 100 then pct = 100 end
+		local err: i32 = mv.param_i64 as i32
+		if err == 0 then err = vt.VAPOR_ERR_DISABLED end
+		if mv.target_node == vt.NODE_ALL then
+			local i: u32 = 0
+			while i < net.node_cap do
+				net.nodes[i].disabled = 1
+				net.nodes[i].disable_pct = pct
+				net.nodes[i].disable_err = err
+				i += 1
+			end
+		elseif mv.target_node < net.node_cap then
+			net.nodes[mv.target_node].disabled = 1
+			net.nodes[mv.target_node].disable_pct = pct
+			net.nodes[mv.target_node].disable_err = err
+		end
+	elseif k == vt.MOVE_PERISH_SONG then
+		local kill_step: u32 = net.cur_step + mv.duration_steps
+		if mv.target_node == vt.NODE_ALL then
+			local i: u32 = 0
+			while i < net.node_cap do
+				if mv.duration_steps == 0 then
+					net.nodes[i].crashed = 1
+				else
+					net.nodes[i].perish_at_step = kill_step
+				end
+				i += 1
+			end
+		elseif mv.target_node < net.node_cap then
+			if mv.duration_steps == 0 then
+				net.nodes[mv.target_node].crashed = 1
+			else
+				net.nodes[mv.target_node].perish_at_step = kill_step
+			end
+		end
+	// Cure & Recovery moves
+	elseif k == vt.MOVE_REFRESH then
+		if mv.target_node == vt.NODE_ALL then
+			local i: u32 = 0
+			while i < net.node_cap do
+				clear_node_faults(&net.nodes[i])
+				i += 1
+			end
+		elseif mv.target_node < net.node_cap then
+			clear_node_faults(&net.nodes[mv.target_node])
+			local b: u64 = node_bit(mv.target_node)
+			local i: u32 = 0
+			while i < net.node_cap do
+				net.nodes[i].partition_mask = net.nodes[i].partition_mask & (~b)
+				i += 1
+			end
+		end
+	elseif k == vt.MOVE_HEAL_BELL then
+		local i: u32 = 0
+		while i < net.node_cap do
+			clear_node_faults(&net.nodes[i])
+			i += 1
+		end
+		// Flush delayed packet queues to deliver immediately at current simulation time
+		local j: u32 = 0
+		while j < net.pkt_cap do
+			if (net.pkts[j].flags & PKT_FLAG_OCCUPIED) ~= 0 then
+				if net.pkts[j].deliver_at_ns > net.last_now_ns then
+					net.pkts[j].deliver_at_ns = net.last_now_ns
+				end
+			end
+			j += 1
+		end
+	elseif k == vt.MOVE_HAZE then
+		clear_env_modifiers(net)
+	elseif k == vt.MOVE_SAFEGUARD then
+		local dur: u32 = mv.duration_steps
+		if dur == 0 then dur = 1 end
+		net.safeguard_until_step = net.cur_step + dur
+	elseif k == vt.MOVE_RECOVER then
+		if mv.target_node == vt.NODE_ALL then
+			local i: u32 = 0
+			while i < net.node_cap do
+				net.nodes[i].crashed = 0
+				net.nodes[i].perish_at_step = 0
+				i += 1
+			end
+		elseif mv.target_node < net.node_cap then
+			net.nodes[mv.target_node].crashed = 0
+			net.nodes[mv.target_node].perish_at_step = 0
+		end
+	end
+
+	return vt.VAPOR_OK
+end
+
+export function net_step(net: *VaporNet, now_ns: u64): i32
+	net.last_now_ns = now_ns
+	net.cur_step += 1
+
+	// Process per-node timed stalls, PerishSong countdowns, and Toxic escalation
+	local i: u32 = 0
+	while i < net.node_cap do
+		if net.nodes[i].stall_until_step ~= 0 and net.cur_step >= net.nodes[i].stall_until_step then
+			net.nodes[i].stalled = 0
+			net.nodes[i].stall_until_step = 0
+		end
+		if net.nodes[i].perish_at_step ~= 0 and net.cur_step >= net.nodes[i].perish_at_step then
+			net.nodes[i].crashed = 1
+			net.nodes[i].perish_at_step = 0
+			net.faults_injected += 1
+		end
+		if net.toxic_active ~= 0 and not is_safeguarded(net) then
+			local tl: u32 = net.nodes[i].toxic_level + net.toxic_delta
+			if tl > 100 then tl = 100 end
+			net.nodes[i].toxic_level = tl
+		end
+		i += 1
+	end
+
+	// Push delivery if caller registered a callback
+	if net.deliver_fn ~= 0 then
+		while true do
+			local idx: u32 = find_next_ready(net, now_ns)
+			if idx == 0xFFFFFFFF then
+				break
+			end
+			local src: u32 = net.pkts[idx].src_node
+			local dst: u32 = net.pkts[idx].dst_node
+			local off: u32 = net.pkts[idx].payload_off
+			local plen: u32 = net.pkts[idx].payload_len
+			local packed: u64 = (src as u64) | ((dst as u64) << 32)
+			local dptr: *const u8 = &net.payload_buf[off] as *const u8
+			net.pkts[idx].flags = 0
+			if net.pkt_in_flight > 0 then
+				net.pkt_in_flight -= 1
+			end
+			net.delivered_count += 1
+			local rc: i32 = disp.call_net_deliver(net.deliver_fn, net.deliver_ctx, packed, dptr, plen)
+			if rc ~= 0 then
+				return rc
+			end
+		end
+		if net.pkt_in_flight == 0 then
+			net.payload_used = 0
+		end
+	end
+
+	return vt.VAPOR_OK
+end
+
+export function net_check_inv(net: *const VaporNet): i32
+	if net.pkt_in_flight > net.pkt_cap then
+		return 1
+	end
+	if net.payload_used > net.payload_cap then
+		return 2
+	end
+	return vt.VAPOR_OK
+end
+
+export function net_snap_hash(net: *const VaporNet): u64
+	local h: u64 = 0x4E4554534E415031 // "NETSNAP1"
+	h = vt.hash_mix_u64(h, net.sent_count)
+	h = vt.hash_mix_u64(h, net.delivered_count)
+	h = vt.hash_mix_u64(h, net.dropped_count)
+	h = vt.hash_mix_u64(h, net.duplicated_count)
+	h = vt.hash_mix_u64(h, net.corrupted_count)
+	h = vt.hash_mix_u64(h, net.partition_dropped)
+	h = vt.hash_mix_u64(h, net.pkt_in_flight as u64)
+	h = vt.hash_mix_u64(h, ((net.drop_pct as u64) << 32) | (net.reorder_pct as u64))
+	h = vt.hash_mix_u64(h, ((net.dup_pct as u64) << 32) | (net.corrupt_pct as u64))
+	local i: u32 = 0
+	while i < net.node_cap do
+		local st: u64 = (net.nodes[i].stalled as u64)
+			| ((net.nodes[i].crashed as u64) << 8)
+			| ((net.nodes[i].disabled as u64) << 16)
+			| ((net.nodes[i].toxic_level as u64) << 32)
+		h = vt.hash_mix_u64(h, st)
+		h = vt.hash_mix_u64(h, net.nodes[i].partition_mask)
+		i += 1
+	end
+	return h
+end
+
+end

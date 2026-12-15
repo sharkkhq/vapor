@@ -1,0 +1,607 @@
+// src/engine.hydro — VAPOR Discrete-Event Simulation Orchestrator
+// Binary min-heap ordered strictly by (deliver_at_ns, tie_seq), saturating u64 time,
+// zero-indirect-relocation built-in dispatch + portable indirect dispatch for CAP_KIND_CUSTOM.
+
+module_version 1, 0, 0
+
+import "std/mem.asm" as smem
+import "vapor/types.asm" as vt
+import "vapor/dispatch.asm" as disp
+import "vapor/net.asm" as vnet
+import "vapor/storage.asm" as vsto
+import "vapor/clock.asm" as vclk
+import "vapor/coverage.asm" as vcov
+
+export struct VaporEngine
+	caps:             *vt.VaporCapability
+	events:           *vt.VaporEvent
+	cov:              *vcov.VaporCoverage
+	rng:              vt.VaporRng
+	seed:             u64
+	now_ns:           u64
+	next_tie_seq:     u64
+	step_dt_ns:       u64
+	trace_hash:       u64
+	events_processed: u64
+	moves_applied:    u64
+	faults_injected:  u64
+	cap_cap:          u32
+	cap_count:        u32
+	event_cap:        u32
+	event_count:      u32
+	cur_step:         u32
+	last_move_kind:   u32
+	fail_kind:        u32
+	fail_cap_id:      u32
+	fail_inv_code:    i32
+	fail_step:        u32
+end
+
+const assert(sizeof(VaporEngine) == 160)
+
+region text
+
+function event_less(a: *const vt.VaporEvent, b: *const vt.VaporEvent): bool
+	if a.deliver_at_ns < b.deliver_at_ns then
+		return true
+	end
+	if a.deliver_at_ns > b.deliver_at_ns then
+		return false
+	end
+	return a.tie_seq < b.tie_seq
+end
+
+function swap_events(a: *vt.VaporEvent, b: *vt.VaporEvent)
+	local tmp: vt.VaporEvent
+	smem.copy(&tmp as *u8, a as *const u8, sizeof(vt.VaporEvent))
+	smem.copy(a as *u8, b as *const u8, sizeof(vt.VaporEvent))
+	smem.copy(b as *u8, &tmp as *const u8, sizeof(vt.VaporEvent))
+end
+
+export function engine_init(
+	eng: *VaporEngine,
+	caps: *vt.VaporCapability,
+	cap_cap: u32,
+	events: *vt.VaporEvent,
+	event_cap: u32
+)
+	smem.zero(eng as *u8, sizeof(VaporEngine))
+	eng.caps = caps
+	eng.cap_cap = cap_cap
+	eng.events = events
+	eng.event_cap = event_cap
+	eng.step_dt_ns = 1000000 // 1 ms default step duration
+end
+
+export function engine_set_coverage(eng: *VaporEngine, cov: *vcov.VaporCoverage)
+	eng.cov = cov
+end
+
+export function engine_set_step_dt(eng: *VaporEngine, step_dt_ns: u64)
+	if step_dt_ns == 0 then
+		eng.step_dt_ns = 1000000
+	else
+		eng.step_dt_ns = step_dt_ns
+	end
+end
+
+export function engine_register_cap(eng: *VaporEngine, cap: *const vt.VaporCapability): i32
+	if eng.cap_count >= eng.cap_cap then
+		return vt.VAPOR_ERR_FULL
+	end
+	local idx: u32 = eng.cap_count
+	smem.copy(&eng.caps[idx] as *u8, cap as *const u8, sizeof(vt.VaporCapability))
+	eng.cap_count += 1
+	return vt.VAPOR_OK
+end
+
+export function engine_register_net(eng: *VaporEngine, id: u32, net: *vnet.VaporNet): i32
+	local cap: vt.VaporCapability
+	smem.zero(&cap as *u8, sizeof(vt.VaporCapability))
+	cap.id = id
+	cap.kind = vt.CAP_KIND_NET
+	cap.name_hash = vt.DOMAIN_NET
+	cap.user_ctx = net as u64
+	return engine_register_cap(eng, &cap)
+end
+
+export function engine_register_storage(eng: *VaporEngine, id: u32, st: *vsto.VaporStorage): i32
+	local cap: vt.VaporCapability
+	smem.zero(&cap as *u8, sizeof(vt.VaporCapability))
+	cap.id = id
+	cap.kind = vt.CAP_KIND_STORAGE
+	cap.name_hash = vt.DOMAIN_STORAGE
+	cap.user_ctx = st as u64
+	return engine_register_cap(eng, &cap)
+end
+
+export function engine_register_clock(eng: *VaporEngine, id: u32, clk: *vclk.VaporClock): i32
+	local cap: vt.VaporCapability
+	smem.zero(&cap as *u8, sizeof(vt.VaporCapability))
+	cap.id = id
+	cap.kind = vt.CAP_KIND_CLOCK
+	cap.name_hash = vt.DOMAIN_CLOCK
+	cap.user_ctx = clk as u64
+	return engine_register_cap(eng, &cap)
+end
+
+export function engine_schedule_event(
+	eng: *VaporEngine,
+	delay_ns: u64,
+	ev: *const vt.VaporEvent
+): i32
+	if eng.event_count >= eng.event_cap then
+		return vt.VAPOR_ERR_FULL
+	end
+	local idx: u32 = eng.event_count
+	smem.copy(&eng.events[idx] as *u8, ev as *const u8, sizeof(vt.VaporEvent))
+	eng.events[idx].deliver_at_ns = vt.sat_add_u64(eng.now_ns, delay_ns)
+	eng.events[idx].tie_seq = eng.next_tie_seq
+	eng.next_tie_seq += 1
+	eng.event_count += 1
+
+	// Sift up
+	while idx > 0 do
+		local parent: u32 = (idx - 1) >> 1
+		if event_less(&eng.events[idx], &eng.events[parent]) then
+			swap_events(&eng.events[idx], &eng.events[parent])
+			idx = parent
+		else
+			break
+		end
+	end
+	return vt.VAPOR_OK
+end
+
+export function engine_peek_ns(eng: *const VaporEngine): u64
+	if eng.event_count == 0 then
+		return 0xFFFFFFFFFFFFFFFF
+	end
+	return eng.events[0].deliver_at_ns
+end
+
+export function engine_pop_event(eng: *VaporEngine, out_ev: *vt.VaporEvent): bool
+	if eng.event_count == 0 then
+		return false
+	end
+	if (out_ev as u64) ~= 0 then
+		smem.copy(out_ev as *u8, &eng.events[0] as *const u8, sizeof(vt.VaporEvent))
+	end
+	eng.event_count -= 1
+	if eng.event_count > 0 then
+		smem.copy(&eng.events[0] as *u8, &eng.events[eng.event_count] as *const u8, sizeof(vt.VaporEvent))
+		// Sift down
+		local idx: u32 = 0
+		while true do
+			local left: u32 = (idx << 1) + 1
+			if left >= eng.event_count then
+				break
+			end
+			local best: u32 = left
+			local right: u32 = left + 1
+			if right < eng.event_count and event_less(&eng.events[right], &eng.events[left]) then
+				best = right
+			end
+			if event_less(&eng.events[best], &eng.events[idx]) then
+				swap_events(&eng.events[idx], &eng.events[best])
+				idx = best
+			else
+				break
+			end
+		end
+	end
+	return true
+end
+
+// ---- Direct Built-in + Indirect Custom Capability Dispatchers ----
+
+function cap_dispatch_reset(eng: *VaporEngine, cap: *vt.VaporCapability, seed: u64): i32
+	if cap.kind == vt.CAP_KIND_NET then
+		local net: *vnet.VaporNet = cap.user_ctx as *vnet.VaporNet
+		vnet.net_reset(net)
+		vnet.net_set_seed(net, seed)
+		return vt.VAPOR_OK
+	elseif cap.kind == vt.CAP_KIND_STORAGE then
+		local st: *vsto.VaporStorage = cap.user_ctx as *vsto.VaporStorage
+		return vsto.storage_reset(st)
+	elseif cap.kind == vt.CAP_KIND_CLOCK then
+		local clk: *vclk.VaporClock = cap.user_ctx as *vclk.VaporClock
+		return vclk.clock_reset(clk)
+	end
+	return disp.call_reset(cap.reset_fn, eng as *u8, cap as *u8)
+end
+
+function cap_dispatch_apply_move(eng: *VaporEngine, cap: *vt.VaporCapability, mv: *const vt.VaporMove): i32
+	if cap.kind == vt.CAP_KIND_NET then
+		local net: *vnet.VaporNet = cap.user_ctx as *vnet.VaporNet
+		return vnet.net_apply_move(net, mv)
+	elseif cap.kind == vt.CAP_KIND_STORAGE then
+		local st: *vsto.VaporStorage = cap.user_ctx as *vsto.VaporStorage
+		return vsto.storage_apply_move(st, mv)
+	elseif cap.kind == vt.CAP_KIND_CLOCK then
+		local clk: *vclk.VaporClock = cap.user_ctx as *vclk.VaporClock
+		return vclk.clock_apply_move(clk, mv, eng.now_ns)
+	end
+	return disp.call_apply_move(cap.apply_move_fn, eng as *u8, cap as *u8, mv as *const u8)
+end
+
+function cap_dispatch_step(eng: *VaporEngine, cap: *vt.VaporCapability, now_ns: u64): i32
+	if cap.kind == vt.CAP_KIND_NET then
+		local net: *vnet.VaporNet = cap.user_ctx as *vnet.VaporNet
+		return vnet.net_step(net, now_ns)
+	elseif cap.kind == vt.CAP_KIND_STORAGE then
+		local st: *vsto.VaporStorage = cap.user_ctx as *vsto.VaporStorage
+		return vsto.storage_step(st, now_ns)
+	elseif cap.kind == vt.CAP_KIND_CLOCK then
+		local clk: *vclk.VaporClock = cap.user_ctx as *vclk.VaporClock
+		return vclk.clock_step(clk, now_ns)
+	end
+	return disp.call_step(cap.step_fn, eng as *u8, cap as *u8, now_ns)
+end
+
+function cap_dispatch_check_inv(eng: *VaporEngine, cap: *vt.VaporCapability): i32
+	if cap.kind == vt.CAP_KIND_NET then
+		local net: *vnet.VaporNet = cap.user_ctx as *vnet.VaporNet
+		return vnet.net_check_inv(net)
+	elseif cap.kind == vt.CAP_KIND_STORAGE then
+		local st: *vsto.VaporStorage = cap.user_ctx as *vsto.VaporStorage
+		return vsto.storage_check_inv(st)
+	elseif cap.kind == vt.CAP_KIND_CLOCK then
+		local clk: *vclk.VaporClock = cap.user_ctx as *vclk.VaporClock
+		return vclk.clock_check_inv(clk)
+	end
+	return disp.call_check_inv(cap.check_inv_fn, eng as *u8, cap as *u8)
+end
+
+function cap_dispatch_snap_hash(eng: *VaporEngine, cap: *vt.VaporCapability): u64
+	if cap.kind == vt.CAP_KIND_NET then
+		local net: *vnet.VaporNet = cap.user_ctx as *vnet.VaporNet
+		return vnet.net_snap_hash(net)
+	elseif cap.kind == vt.CAP_KIND_STORAGE then
+		local st: *vsto.VaporStorage = cap.user_ctx as *vsto.VaporStorage
+		return vsto.storage_snap_hash(st)
+	elseif cap.kind == vt.CAP_KIND_CLOCK then
+		local clk: *vclk.VaporClock = cap.user_ctx as *vclk.VaporClock
+		return vclk.clock_snap_hash(clk)
+	end
+	return disp.call_snap_hash(cap.snap_hash_fn, eng as *u8, cap as *u8)
+end
+
+function compute_combined_snap(eng: *VaporEngine): u64
+	local h: u64 = 0x564150534E415031 // "VAPSNAP1"
+	local i: u32 = 0
+	while i < eng.cap_count do
+		local sh: u64 = cap_dispatch_snap_hash(eng, &eng.caps[i])
+		h = vt.hash_mix_u64(h, ((eng.caps[i].id as u64) << 32) ^ sh)
+		i += 1
+	end
+	return h
+end
+
+export function engine_reset_all(eng: *VaporEngine, seed: u64): i32
+	eng.seed = seed
+	vt.rng_derive(&eng.rng, seed, vt.DOMAIN_ENGINE, 0)
+	eng.now_ns = 0
+	eng.next_tie_seq = 0
+	eng.event_count = 0
+	eng.cur_step = 0
+	eng.trace_hash = vt.splitmix64_mix(seed ^ vt.DOMAIN_ENGINE)
+	eng.events_processed = 0
+	eng.moves_applied = 0
+	eng.faults_injected = 0
+	eng.last_move_kind = vt.MOVE_NONE
+	eng.fail_kind = vt.FAIL_NONE
+	eng.fail_cap_id = 0
+	eng.fail_inv_code = 0
+	eng.fail_step = 0
+
+	local i: u32 = 0
+	while i < eng.cap_count do
+		local rc: i32 = cap_dispatch_reset(eng, &eng.caps[i], seed)
+		if rc ~= 0 then
+			return rc
+		end
+		i += 1
+	end
+	return vt.VAPOR_OK
+end
+
+export function engine_apply_move(eng: *VaporEngine, mv: *const vt.VaporMove): i32
+	local is_exp: bool = (mv.flags & vt.MOVE_FLAG_EXPIRE) ~= 0
+
+	// Mix deterministic move descriptor into ASLR-independent trace_hash
+	eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, ((eng.cur_step as u64) << 32) | (mv.kind as u64))
+	eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, eng.now_ns)
+	eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, ((mv.cap_id as u64) << 32) | (mv.target_node as u64))
+	eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, ((mv.intensity_pct as u64) << 32) | (mv.flags as u64))
+
+	if not is_exp then
+		eng.moves_applied += 1
+		if vt.move_is_cause(mv.kind) then
+			eng.faults_injected += 1
+		end
+	end
+
+	// Dispatch to all matching capabilities
+	local i: u32 = 0
+	while i < eng.cap_count do
+		if mv.cap_id == vt.CAP_ID_ALL or eng.caps[i].id == mv.cap_id then
+			local rc: i32 = cap_dispatch_apply_move(eng, &eng.caps[i], mv)
+			if rc ~= 0 then
+				eng.fail_kind = vt.FAIL_MOVE_ERROR
+				eng.fail_cap_id = eng.caps[i].id
+				eng.fail_inv_code = rc
+				eng.fail_step = eng.cur_step
+				eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, rc as u64)
+				return rc
+			end
+		end
+		i += 1
+	end
+
+	// Special verification semantics for Mist (snapshot checkpoint) and Safeguard (immediate invariant check)
+	if not is_exp and mv.kind == vt.MOVE_MIST then
+		local snap: u64 = compute_combined_snap(eng)
+		eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, snap)
+	elseif not is_exp and mv.kind == vt.MOVE_SAFEGUARD then
+		local j: u32 = 0
+		while j < eng.cap_count do
+			if mv.cap_id == vt.CAP_ID_ALL or eng.caps[j].id == mv.cap_id then
+				local irc: i32 = cap_dispatch_check_inv(eng, &eng.caps[j])
+				if irc ~= 0 then
+					eng.fail_kind = vt.FAIL_INVARIANT
+					eng.fail_cap_id = eng.caps[j].id
+					eng.fail_inv_code = irc
+					eng.fail_step = eng.cur_step
+					eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, irc as u64)
+					return irc
+				end
+			end
+			j += 1
+		end
+	end
+
+	// Schedule automatic expiry or PerishSong kill event when duration_steps > 0
+	if not is_exp and mv.duration_steps > 0 and vt.move_is_cause(mv.kind) then
+		local ev: vt.VaporEvent
+		smem.zero(&ev as *u8, sizeof(vt.VaporEvent))
+		ev.cap_id = mv.cap_id
+		ev.dst_node = mv.target_node
+		local delay_ns: u64 = (mv.duration_steps as u64) * eng.step_dt_ns
+		if mv.kind == vt.MOVE_PERISH_SONG then
+			ev.kind = vt.EVENT_KIND_PERISH_KILL
+			ev.src_node = vt.MOVE_PERISH_SONG
+			ev.a0 = mv.move_seed
+		else
+			ev.kind = vt.EVENT_KIND_MOVE_EXPIRE
+			ev.src_node = mv.kind
+		end
+		engine_schedule_event(eng, delay_ns, &ev)
+	end
+
+	// Coverage transition telemetry
+	if not is_exp and (eng.cov as u64) ~= 0 then
+		local snap2: u64 = compute_combined_snap(eng)
+		vcov.coverage_record_transition(eng.cov, eng.last_move_kind, mv.kind, snap2)
+		eng.last_move_kind = mv.kind
+	end
+
+	return vt.VAPOR_OK
+end
+
+function drain_due_events(eng: *VaporEngine): i32
+	while eng.event_count > 0 do
+		if engine_peek_ns(eng) > eng.now_ns then
+			break
+		end
+		local ev: vt.VaporEvent
+		if not engine_pop_event(eng, &ev) then
+			break
+		end
+		eng.events_processed += 1
+		eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, ((ev.kind as u64) << 32) | (ev.cap_id as u64))
+		eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, ev.deliver_at_ns)
+
+		if ev.kind == vt.EVENT_KIND_MOVE_EXPIRE then
+			local emv: vt.VaporMove
+			vt.move_init(&emv)
+			emv.kind = ev.src_node
+			emv.cap_id = ev.cap_id
+			emv.target_node = ev.dst_node
+			emv.flags = vt.MOVE_FLAG_EXPIRE
+			local rc: i32 = engine_apply_move(eng, &emv)
+			if rc ~= 0 then
+				return rc
+			end
+		elseif ev.kind == vt.EVENT_KIND_PERISH_KILL then
+			local kmv: vt.VaporMove
+			vt.move_init(&kmv)
+			kmv.kind = vt.MOVE_PERISH_SONG
+			kmv.cap_id = ev.cap_id
+			kmv.target_node = ev.dst_node
+			kmv.duration_steps = 0
+			kmv.move_seed = ev.a0
+			local rc: i32 = engine_apply_move(eng, &kmv)
+			if rc ~= 0 then
+				return rc
+			end
+		end
+	end
+	return vt.VAPOR_OK
+end
+
+function apply_step_moves(eng: *VaporEngine, step: u32, moves: *const vt.VaporMove, move_count: u32): i32
+	if (moves as u64) == 0 or move_count == 0 then
+		return vt.VAPOR_OK
+	end
+	local has_prev: bool = false
+	local prev_ord: u32 = 0
+	local prev_idx: u32 = 0
+	while true do
+		local found: bool = false
+		local best_ord: u32 = 0xFFFFFFFF
+		local best_idx: u32 = 0xFFFFFFFF
+		local i: u32 = 0
+		while i < move_count do
+			if moves[i].at_step == step then
+				local ord: u32 = moves[i].order_idx
+				local after_prev: bool = true
+				if has_prev then
+					if ord < prev_ord or (ord == prev_ord and i <= prev_idx) then
+						after_prev = false
+					end
+				end
+				if after_prev then
+					if not found or ord < best_ord or (ord == best_ord and i < best_idx) then
+						found = true
+						best_ord = ord
+						best_idx = i
+					end
+				end
+			end
+			i += 1
+		end
+		if not found then
+			break
+		end
+		local rc: i32 = engine_apply_move(eng, &moves[best_idx])
+		if rc ~= 0 then
+			return rc
+		end
+		has_prev = true
+		prev_ord = best_ord
+		prev_idx = best_idx
+	end
+	return vt.VAPOR_OK
+end
+
+function accumulate_cap_faults(eng: *const VaporEngine): u64
+	local total: u64 = eng.faults_injected
+	local i: u32 = 0
+	while i < eng.cap_count do
+		if eng.caps[i].kind == vt.CAP_KIND_NET then
+			local net: *const vnet.VaporNet = eng.caps[i].user_ctx as *const vnet.VaporNet
+			total += net.faults_injected
+		elseif eng.caps[i].kind == vt.CAP_KIND_STORAGE then
+			local st: *const vsto.VaporStorage = eng.caps[i].user_ctx as *const vsto.VaporStorage
+			total += st.faults_injected
+		elseif eng.caps[i].kind == vt.CAP_KIND_CLOCK then
+			local clk: *const vclk.VaporClock = eng.caps[i].user_ctx as *const vclk.VaporClock
+			total += clk.faults_injected
+		end
+		i += 1
+	end
+	return total
+end
+
+export function engine_run_steps(
+	eng: *VaporEngine,
+	seed: u64,
+	steps: u32,
+	moves: *const vt.VaporMove,
+	move_count: u32,
+	out_result: *vt.VaporResult
+): i32
+	if eng.step_dt_ns == 0 then
+		eng.step_dt_ns = 1000000
+	end
+	local rrc: i32 = engine_reset_all(eng, seed)
+	if rrc ~= 0 then
+		return rrc
+	end
+
+	local steps_done: u32 = 0
+	local failed: bool = false
+	local step: u32 = 0
+	while step < steps do
+		eng.cur_step = step
+		steps_done = step + 1
+
+		// 1. Apply all moves scheduled for this step in strict (order_idx, idx) order
+		local mrc: i32 = apply_step_moves(eng, step, moves, move_count)
+		if mrc ~= 0 then
+			failed = true
+			break
+		end
+
+		// 2. Advance causal clock & drain due discrete events
+		eng.now_ns = vt.sat_add_u64(eng.now_ns, eng.step_dt_ns)
+		local erc: i32 = drain_due_events(eng)
+		if erc ~= 0 then
+			failed = true
+			break
+		end
+
+		// 3. Step all registered capabilities
+		local i: u32 = 0
+		while i < eng.cap_count do
+			local src: i32 = cap_dispatch_step(eng, &eng.caps[i], eng.now_ns)
+			if src ~= 0 then
+				eng.fail_kind = vt.FAIL_STEP_ERROR
+				eng.fail_cap_id = eng.caps[i].id
+				eng.fail_inv_code = src
+				eng.fail_step = step
+				eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, ((eng.caps[i].id as u64) << 32) | (src as u32 as u64))
+				failed = true
+				break
+			end
+			i += 1
+		end
+		if failed then
+			break
+		end
+
+		// 4. Check invariants across all capabilities
+		local j: u32 = 0
+		while j < eng.cap_count do
+			local irc: i32 = cap_dispatch_check_inv(eng, &eng.caps[j])
+			if irc ~= 0 then
+				eng.fail_kind = vt.FAIL_INVARIANT
+				eng.fail_cap_id = eng.caps[j].id
+				eng.fail_inv_code = irc
+				eng.fail_step = step
+				eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, ((eng.caps[j].id as u64) << 32) | (irc as u32 as u64))
+				failed = true
+				break
+			end
+			j += 1
+		end
+		if failed then
+			break
+		end
+
+		// 5. Record state coverage snapshot if coverage tracker attached
+		if (eng.cov as u64) ~= 0 then
+			local snap: u64 = compute_combined_snap(eng)
+			vcov.coverage_record_state(eng.cov, snap)
+		end
+
+		step += 1
+	end
+
+	// Final snapshot fold into trace_hash for strong end-state determinism verification
+	eng.trace_hash = vt.hash_mix_u64(eng.trace_hash, compute_combined_snap(eng))
+
+	if (out_result as u64) ~= 0 then
+		if failed then
+			out_result.passed = 0
+		else
+			out_result.passed = 1
+		end
+		out_result.fail_kind = eng.fail_kind
+		out_result.fail_cap_id = eng.fail_cap_id
+		out_result.fail_inv_code = eng.fail_inv_code
+		out_result.fail_step = eng.fail_step
+		out_result.steps_run = steps_done
+		out_result.moves_applied = eng.moves_applied as u32
+		out_result.events_processed = eng.events_processed as u32
+		out_result.trace_hash = eng.trace_hash
+		out_result.final_now_ns = eng.now_ns
+		out_result.seed = eng.seed
+		out_result.faults_injected = accumulate_cap_faults(eng)
+	end
+
+	return vt.VAPOR_OK
+end
+
+end
