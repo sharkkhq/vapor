@@ -1,0 +1,444 @@
+// c_api/c_api.hydro — Thin, Zero-Malloc, Dual-Arch C ABI Wrappers for VAPOR
+// Every exported symbol takes <= 6 scalar/pointer arguments and returns 0..1 value.
+// Compiled to reproducible portable Sapphire assembly (`c_api/c_api.asm`) and
+// exported via `c_api/c_abi.asm` into `libvapor.a` / `libvapor.so`.
+
+module_version 1, 0, 0
+
+import "std/mem.asm" as smem
+import "vapor/types.asm" as vt
+import "vapor/net.asm" as vnet
+import "vapor/storage.asm" as vsto
+import "vapor/clock.asm" as vclk
+import "vapor/coverage.asm" as vcov
+import "vapor/engine.asm" as veng
+import "vapor/scenario.asm" as vscn
+
+export struct VaporRunOpts
+	seed:       u64
+	step_dt_ns: u64
+	steps:      u32
+	_pad:       u32
+end
+
+const assert(sizeof(VaporRunOpts) == 24)
+const assert(offsetof(VaporRunOpts, seed) == 0)
+const assert(offsetof(VaporRunOpts, step_dt_ns) == 8)
+const assert(offsetof(VaporRunOpts, steps) == 16)
+
+export struct VaporShrinkResult
+	result:         vt.VaporResult
+	original_count: u32
+	shrunk_count:   u32
+end
+
+const assert(sizeof(VaporShrinkResult) == 72)
+const assert(offsetof(VaporShrinkResult, result) == 0)
+const assert(offsetof(VaporShrinkResult, original_count) == 64)
+const assert(offsetof(VaporShrinkResult, shrunk_count) == 68)
+
+region text
+
+// ============================================================================
+// Engine Orchestrator
+// ============================================================================
+
+export function vapor_engine_init(
+	eng: *veng.VaporEngine,
+	caps: *vt.VaporCapability,
+	cap_cap: u32,
+	events: *vt.VaporEvent,
+	event_cap: u32
+)
+	if (eng as u64) == 0 then
+		return
+	end
+	veng.engine_init(eng, caps, cap_cap, events, event_cap)
+end
+
+export function vapor_engine_set_coverage(eng: *veng.VaporEngine, cov: *vcov.VaporCoverage)
+	if (eng as u64) == 0 then
+		return
+	end
+	veng.engine_set_coverage(eng, cov)
+end
+
+export function vapor_engine_set_step_dt(eng: *veng.VaporEngine, step_dt_ns: u64)
+	if (eng as u64) == 0 then
+		return
+	end
+	veng.engine_set_step_dt(eng, step_dt_ns)
+end
+
+export function vapor_engine_register_cap(eng: *veng.VaporEngine, cap: *const vt.VaporCapability): i32
+	if (eng as u64) == 0 or (cap as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return veng.engine_register_cap(eng, cap)
+end
+
+export function vapor_engine_register_net(eng: *veng.VaporEngine, id: u32, net: *vnet.VaporNet): i32
+	if (eng as u64) == 0 or (net as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return veng.engine_register_net(eng, id, net)
+end
+
+export function vapor_engine_register_storage(eng: *veng.VaporEngine, id: u32, st: *vsto.VaporStorage): i32
+	if (eng as u64) == 0 or (st as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return veng.engine_register_storage(eng, id, st)
+end
+
+export function vapor_engine_register_clock(eng: *veng.VaporEngine, id: u32, clk: *vclk.VaporClock): i32
+	if (eng as u64) == 0 or (clk as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return veng.engine_register_clock(eng, id, clk)
+end
+
+export function vapor_engine_schedule_event(eng: *veng.VaporEngine, delay_ns: u64, ev: *const vt.VaporEvent): i32
+	if (eng as u64) == 0 or (ev as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return veng.engine_schedule_event(eng, delay_ns, ev)
+end
+
+export function vapor_engine_reset_all(eng: *veng.VaporEngine, seed: u64): i32
+	if (eng as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return veng.engine_reset_all(eng, seed)
+end
+
+export function vapor_engine_apply_move(eng: *veng.VaporEngine, mv: *const vt.VaporMove): i32
+	if (eng as u64) == 0 or (mv as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return veng.engine_apply_move(eng, mv)
+end
+
+export function vapor_engine_run_steps(
+	eng: *veng.VaporEngine,
+	opts: *const VaporRunOpts,
+	moves: *const vt.VaporMove,
+	move_count: u32,
+	out_result: *vt.VaporResult
+): i32
+	if (eng as u64) == 0 or (opts as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if opts.step_dt_ns ~= 0 then
+		veng.engine_set_step_dt(eng, opts.step_dt_ns)
+	end
+	return veng.engine_run_steps(eng, opts.seed, opts.steps, moves, move_count, out_result)
+end
+
+// ============================================================================
+// Built-in CAP_NET Virtual Packet Fabric
+// ============================================================================
+
+export function vapor_net_init(
+	net: *vnet.VaporNet,
+	nodes: *vnet.VaporNetNode,
+	node_cap: u32,
+	pkts: *vnet.VaporNetPacket,
+	pkt_cap: u32
+)
+	if (net as u64) == 0 then
+		return
+	end
+	vnet.net_init(net, nodes, node_cap, pkts, pkt_cap)
+end
+
+export function vapor_net_set_payload_buf(net: *vnet.VaporNet, payload_buf: *u8, payload_cap: u32)
+	if (net as u64) == 0 then
+		return
+	end
+	vnet.net_set_payload_buf(net, payload_buf, payload_cap)
+end
+
+export function vapor_net_set_deliver_cb(net: *vnet.VaporNet, fn_ptr: u64, ctx: u64)
+	if (net as u64) == 0 then
+		return
+	end
+	vnet.net_set_deliver_cb(net, fn_ptr, ctx)
+end
+
+export function vapor_net_set_base_latency(net: *vnet.VaporNet, base_latency_ns: u64)
+	if (net as u64) == 0 then
+		return
+	end
+	vnet.net_set_base_latency(net, base_latency_ns)
+end
+
+export function vapor_net_send(
+	net: *vnet.VaporNet,
+	now_ns: u64,
+	src: u32,
+	dst: u32,
+	data: *const u8,
+	len: u32
+): i32
+	if (net as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return vnet.net_send(net, now_ns, src, dst, data, len)
+end
+
+export function vapor_net_recv(
+	net: *vnet.VaporNet,
+	now_ns: u64,
+	out_meta: *vnet.VaporNetPacket,
+	out_buf: *u8,
+	out_cap: u32
+): i32
+	if (net as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return vnet.net_recv(net, now_ns, out_meta, out_buf, out_cap)
+end
+
+export function vapor_net_is_partitioned(net: *const vnet.VaporNet, src: u32, dst: u32): u32
+	if (net as u64) == 0 then
+		return 0
+	end
+	if vnet.net_is_partitioned(net, src, dst) then
+		return 1
+	end
+	return 0
+end
+
+export function vapor_net_node_is_crashed(net: *const vnet.VaporNet, node: u32): u32
+	if (net as u64) == 0 then
+		return 0
+	end
+	if vnet.net_node_is_crashed(net, node) then
+		return 1
+	end
+	return 0
+end
+
+export function vapor_net_node_is_stalled(net: *const vnet.VaporNet, node: u32): u32
+	if (net as u64) == 0 then
+		return 0
+	end
+	if vnet.net_node_is_stalled(net, node) then
+		return 1
+	end
+	return 0
+end
+
+// ============================================================================
+// Built-in CAP_STORAGE Crashable Durable Storage
+// ============================================================================
+
+export function vapor_storage_init(
+	st: *vsto.VaporStorage,
+	entries: *vsto.VaporStorageEntry,
+	entry_cap: u32,
+	data_buf: *u8,
+	data_cap: u32
+)
+	if (st as u64) == 0 then
+		return
+	end
+	vsto.storage_init(st, entries, entry_cap, data_buf, data_cap)
+end
+
+export function vapor_storage_put(
+	st: *vsto.VaporStorage,
+	node: u32,
+	key: u64,
+	data: *const u8,
+	len: u32
+): i32
+	if (st as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return vsto.storage_put(st, node, key, data, len)
+end
+
+export function vapor_storage_sync(st: *vsto.VaporStorage, node: u32): i32
+	if (st as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return vsto.storage_sync(st, node)
+end
+
+export function vapor_storage_get(
+	st: *const vsto.VaporStorage,
+	node: u32,
+	key: u64,
+	out_buf: *u8,
+	out_cap: u32
+): i32
+	if (st as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return vsto.storage_get(st, node, key, out_buf, out_cap)
+end
+
+export function vapor_storage_is_crashed(st: *const vsto.VaporStorage, node: u32): u32
+	if (st as u64) == 0 then
+		return 0
+	end
+	if vsto.storage_is_crashed(st, node) then
+		return 1
+	end
+	return 0
+end
+
+// ============================================================================
+// Built-in CAP_CLOCK Per-Node Skewed & Freezable Clock
+// ============================================================================
+
+export function vapor_clock_init(clk: *vclk.VaporClock, nodes: *vclk.VaporClockNode, node_cap: u32)
+	if (clk as u64) == 0 then
+		return
+	end
+	vclk.clock_init(clk, nodes, node_cap)
+end
+
+export function vapor_clock_now_ns(clk: *const vclk.VaporClock, causal_now_ns: u64, node: u32): u64
+	if (clk as u64) == 0 then
+		return causal_now_ns
+	end
+	return vclk.clock_now_ns(clk, causal_now_ns, node)
+end
+
+// ============================================================================
+// Coverage Telemetry
+// ============================================================================
+
+export function vapor_coverage_init(
+	cov: *vcov.VaporCoverage,
+	state_bits: *u64,
+	state_words: u32,
+	trans_bits: *u64,
+	trans_words: u32
+)
+	if (cov as u64) == 0 then
+		return
+	end
+	vcov.coverage_init(cov, state_bits, state_words, trans_bits, trans_words)
+end
+
+export function vapor_coverage_reset(cov: *vcov.VaporCoverage)
+	if (cov as u64) == 0 then
+		return
+	end
+	vcov.coverage_reset(cov)
+end
+
+// ============================================================================
+// Moves, Declarative Scenarios, Swarm Generator & ddmin Shrinker
+// ============================================================================
+
+export function vapor_move_init(mv: *vt.VaporMove)
+	if (mv as u64) == 0 then
+		return
+	end
+	vt.move_init(mv)
+end
+
+export function vapor_move_from_name(name: *const u8, len: usize): u32
+	return vscn.move_from_name(name, len)
+end
+
+export function vapor_move_name(kind: u32, out_len: *usize): *const u8
+	return vscn.move_name(kind, out_len)
+end
+
+export function vapor_move_is_cause(kind: u32): u32
+	if vt.move_is_cause(kind) then
+		return 1
+	end
+	return 0
+end
+
+export function vapor_move_is_cure(kind: u32): u32
+	if vt.move_is_cure(kind) then
+		return 1
+	end
+	return 0
+end
+
+export function vapor_scenario_config_init(cfg: *vscn.VaporScenarioConfig)
+	if (cfg as u64) == 0 then
+		return
+	end
+	vscn.scenario_config_init(cfg)
+end
+
+export function vapor_scenario_parse_toml(
+	src: *const u8,
+	slen: usize,
+	cfg: *vscn.VaporScenarioConfig,
+	moves: *vt.VaporMove,
+	move_cap: u32
+): i32
+	return vscn.scenario_parse_toml(src, slen, cfg, moves, move_cap)
+end
+
+export function vapor_scenario_generate_swarm(
+	seed: u64,
+	steps: u32,
+	node_count: u32,
+	out_moves: *vt.VaporMove,
+	move_cap: u32
+): u32
+	return vscn.scenario_generate_swarm(seed, steps, node_count, out_moves, move_cap)
+end
+
+export function vapor_scenario_shrink(
+	eng: *veng.VaporEngine,
+	seed: u64,
+	steps: u32,
+	plan: *vscn.VaporShrinkPlan,
+	out_shrink: *VaporShrinkResult
+): i32
+	if (eng as u64) == 0 or (plan as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local res: vt.VaporResult
+	smem.zero(&res as *u8, sizeof(vt.VaporResult))
+	local rc: i32 = vscn.scenario_shrink(eng, seed, steps, plan, &res)
+	if rc ~= vt.VAPOR_OK then
+		return rc
+	end
+	if (out_shrink as u64) ~= 0 then
+		smem.copy(&out_shrink.result as *u8, &res as *const u8, sizeof(vt.VaporResult))
+		out_shrink.original_count = plan.in_count
+		out_shrink.shrunk_count = plan.out_count
+	end
+	return vt.VAPOR_OK
+end
+
+export function vapor_scenario_format_toml(
+	cfg: *const vscn.VaporScenarioConfig,
+	moves: *const vt.VaporMove,
+	move_count: u32,
+	dst: *u8,
+	cap: usize
+): usize
+	return vscn.scenario_format_toml(cfg, moves, move_count, dst, cap)
+end
+
+// ============================================================================
+// Deterministic Pure-Integer Hash Helpers (ASLR-Free)
+// ============================================================================
+
+export function vapor_hash_mix_u64(acc: u64, val: u64): u64
+	return vt.hash_mix_u64(acc, val)
+end
+
+export function vapor_hash_bytes(data: *const u8, len: usize): u64
+	if (data as u64) == 0 and len > 0 then
+		return 0
+	end
+	return vt.hash_bytes(data, len)
+end
+
+end

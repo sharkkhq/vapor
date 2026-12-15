@@ -1,0 +1,54 @@
+# VAPOR Example Scenario: Compound Network Chaos & Recovery
+# Exercises Sandstorm, asymmetric Whirlpool partition, TrickRoom clock skew,
+# followed by HealBell + Haze recovery, Safeguard invariant proof, and Mist checkpoint.
+
+[vapor]
+name = "sandstorm_recovery"
+seed = 20260401
+seeds = 1
+steps = 80
+step_ms = 2
+shrink = true
+
+[[move]]
+at_step = 4
+name = "Sandstorm"
+target = "all"
+intensity = 50
+duration = 16
+latency_ms = 8
+
+[[move]]
+at_step = 10
+name = "Whirlpool"
+target = 0
+mask = 2
+duration = 12
+
+[[move]]
+at_step = 14
+name = "TrickRoom"
+target = 1
+skew_ms = -40
+duration = 18
+
+[[move]]
+at_step = 26
+name = "HealBell"
+target = "all"
+
+[[move]]
+at_step = 30
+name = "Haze"
+target = "all"
+
+[[move]]
+at_step = 55
+name = "Safeguard"
+target = "all"
+duration = 10
+
+[[move]]
+at_step = 75
+name = "Mist"
+target = "all"

@@ -1,0 +1,54 @@
+# VAPOR Example Scenario: Durable Storage Power-Loss Crash & Recovery
+# Arms WillOWisp crash-at-write on node 0, reboots via intra-episode Recover,
+# proves durable fsync'd state survives intact with Safeguard, and checkpoints via Mist.
+
+[vapor]
+name = "crash_recovery"
+seed = 9001
+seeds = 1
+steps = 50
+step_ms = 1
+shrink = true
+
+[[move]]
+at_step = 5
+name = "WillOWisp"
+cap = 2
+target = 0
+crash_write = 2
+
+[[move]]
+at_step = 15
+name = "Recover"
+cap = 2
+target = 0
+
+[[move]]
+at_step = 20
+name = "Safeguard"
+target = "all"
+duration = 5
+
+[[move]]
+at_step = 30
+name = "WillOWisp"
+cap = 2
+target = 1
+crash_write = 1
+
+[[move]]
+at_step = 36
+name = "Recover"
+cap = 2
+target = 1
+
+[[move]]
+at_step = 42
+name = "Safeguard"
+target = "all"
+duration = 4
+
+[[move]]
+at_step = 48
+name = "Mist"
+target = "all"

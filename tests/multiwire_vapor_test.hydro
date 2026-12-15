@@ -1,0 +1,1260 @@
+// tests/multiwire_vapor_test.hydro — Cross-Project Multiwire (MWR1) x VAPOR Adversarial Integration Suite
+// Imports BOTH vapor/* and multiwire/* to prove real encrypted multi-channel UDP transport
+// under VAPOR's CAP_NET virtual packet fabric, CAP_CLOCK skewed virtual clock, and Zeller ddmin shrinker.
+// Zero libc, zero heap, zero float/SIMD, 100% deterministic across x86_64 and aarch64.
+
+module_version 1, 0, 0
+
+import "std/mem.asm" as smem
+import "std/crypto/x25519.asm" as x25519
+import "std/crypto/noise.asm" as noise
+
+import "vapor/types.asm" as vt
+import "vapor/net.asm" as vnet
+import "vapor/clock.asm" as vclk
+import "vapor/coverage.asm" as vcov
+import "vapor/engine.asm" as veng
+import "vapor/scenario.asm" as vscn
+
+import "multiwire/transport.asm" as trp
+import "multiwire/channels.asm" as chn
+import "multiwire/pacer.asm" as pcr
+
+export const MWR_TEST_ARENA_BYTES: usize = 262144 // 256 KiB caller-owned BSS test arena
+export const MWR_CAP_ID:           u32   = 42
+export const MWR_SESSION_ID:       u32   = 0x56415052 // "VAPR"
+
+// Protocol & seeded application invariant codes
+export const INV_REPLAY_POISON:    i32 = 501
+export const INV_PAYLOAD_BAD:      i32 = 502
+export const INV_NONCE_REGRESS:    i32 = 503
+export const INV_CORRUPT_ACCEPT:   i32 = 504
+export const APP_BUG_INV_CODE:     i32 = 505
+
+// PC-relative callback table populated by multiwire_vapor_host.asm (zero relocations!)
+export struct MwrCbTable
+	apply_move_fn: u64
+	step_fn:       u64
+	check_inv_fn:  u64
+	snap_hash_fn:  u64
+	reset_fn:      u64
+end
+
+const assert(sizeof(MwrCbTable) == 40)
+
+// Full two-peer Multiwire (MWR1) cluster capability state (lives in caller-owned BSS arena!)
+export struct MwrVaporCluster
+	net:                 *vnet.VaporNet
+	clk:                 *vclk.VaporClock
+	cli_ns:              noise.NoiseState
+	srv_ns:              noise.NoiseState
+	cli_sess:            trp.MwrSession
+	srv_sess:            trp.MwrSession
+	cli_pacer:           pcr.MwrCongestionState
+	srv_pacer:           pcr.MwrCongestionState
+	srv_ch2_sack:        chn.MwrSackWindow
+	srv_ch3_sack:        chn.MwrSackWindow
+	c_spriv:             [32]u8
+	c_epriv:             [32]u8
+	s_spriv:             [32]u8
+	s_epriv:             [32]u8
+	s_spub:              [32]u8
+	init_pkt:            [320]u8
+	resp_pkt:            [256]u8
+	wire_tx:             [1200]u8
+	wire_rx:             [1200]u8
+	plain_tx:            [1200]u8
+	plain_rx:            [1200]u8
+	init_pkt_len:        u32
+	resp_pkt_len:        u32
+	// Preserved across inter-episode resets:
+	target_ch2:          u16
+	target_ch3:          u16
+	app_bug_mode:        u32
+	send_every_step:     u32
+	// Reset each episode:
+	cli_active:          u8
+	srv_active:          u8
+	ch0_rx_has:          u8
+	_pad0:               u8
+	ch0_rx_high:         u16
+	ch0_tx_seq:          u16
+	ch2_tx_acked:        u32
+	ch3_tx_acked:        u32
+	srv_ch2_rx_mask:     u32
+	srv_ch3_rx_mask:     u32
+	srv_ch2_unique:      u32
+	srv_ch3_unique:      u32
+	prev_cli_tx_nonce:   u64
+	prev_srv_tx_nonce:   u64
+	last_bad_nonce_srv:  u64
+	has_bad_nonce_srv:   u32
+	same_nonce_retry_ok: u32
+	replay_rejected:     u32
+	auth_rejected:       u32
+	corrupt_rejected:    u32
+	corrupt_accepted:    u32
+	replay_poison_count: u32
+	rekey_commits:       u32
+	srv_rekey_seen:      u32
+	srv_data_ok:         u32
+	cli_ack_ok:          u32
+	step_count:          u32
+	inv_error:           i32
+	partition_seen:      u32
+	double_team_seen:    u32
+	bug_triggered:       u32
+	state_accum:         u64
+end
+
+region text
+
+// ============================================================================
+// Deterministic Key & Payload Helpers
+// ============================================================================
+
+function derive_key32(dst: *u8, seed: u64, tag: u64)
+	local s: u64 = seed ^ tag
+	local i: usize = 0
+	while i < 32 do
+		local w: u64 = vt.splitmix64_next(&s)
+		dst[i + 0] = (w & 0xFF) as u8
+		dst[i + 1] = ((w >> 8) & 0xFF) as u8
+		dst[i + 2] = ((w >> 16) & 0xFF) as u8
+		dst[i + 3] = ((w >> 24) & 0xFF) as u8
+		dst[i + 4] = ((w >> 32) & 0xFF) as u8
+		dst[i + 5] = ((w >> 40) & 0xFF) as u8
+		dst[i + 6] = ((w >> 48) & 0xFF) as u8
+		dst[i + 7] = ((w >> 56) & 0xFF) as u8
+		i += 8
+	end
+end
+
+function fill_chan_payload(dst: *u8, ch: u8, seq: u16)
+	local i: usize = 0
+	while i < 16 do
+		dst[i] = ((((ch as usize) * 53) + ((seq as usize) * 31) + (i * 17) + 7) & 0xFF) as u8
+		i += 1
+	end
+end
+
+function read_u64_le(p: *const u8): u64
+	return (p[0] as u64)
+		| ((p[1] as u64) << 8)
+		| ((p[2] as u64) << 16)
+		| ((p[3] as u64) << 24)
+		| ((p[4] as u64) << 32)
+		| ((p[5] as u64) << 40)
+		| ((p[6] as u64) << 48)
+		| ((p[7] as u64) << 56)
+end
+
+function full_mask_for(n: u16): u32
+	if n == 0 then
+		return 0
+	end
+	if n >= 32 then
+		return 0xFFFFFFFF
+	end
+	return ((1 as u32) << (n as u32)) - 1
+end
+
+function apply_ack_block_to_mask(acked: *u32, target: u16, blk: *const chn.MwrChannelAckBlock)
+	local cum: u16 = blk.cum_ack_seq
+	local s: u16 = 1
+	while s <= target do
+		local bit: u32 = (1 as u32) << ((s - 1) as u32)
+		if s <= cum then
+			acked.* = acked.* | bit
+		else
+			local diff: u16 = s - cum
+			if diff >= 1 and diff <= 32 then
+				if (blk.sack_mask & ((1 as u32) << ((diff - 1) as u32))) ~= 0 then
+					acked.* = acked.* | bit
+				end
+			end
+		end
+		s += 1
+	end
+end
+
+// ============================================================================
+// Multiwire Encrypted Packet Handlers (100% through CAP_NET & CAP_CLOCK!)
+// ============================================================================
+
+function send_srv_rekey_commit(st: *MwrVaporCluster, now_ns: u64, srv_ms: u64)
+	local empty: [4]u8
+	empty[0] = 0; empty[1] = 0; empty[2] = 0; empty[3] = 0
+	local io: trp.MwrPacketIo
+	smem.zero(&io as *u8, sizeof(trp.MwrPacketIo))
+	io.src = &empty[0] as *const u8
+	io.src_len = 0
+	io.dst = &st.wire_tx[0]
+	io.dst_cap = 1200
+	io.now_ms = srv_ms
+	io.pkt_type = trp.MWR_PKT_REKEY_COMMIT
+	io.codec = trp.MWR_CODEC_RAW
+	if trp.mwr_seal_packet(&st.srv_sess, &io) == trp.MWR_OK then
+		if io.out_nonce <= st.prev_srv_tx_nonce then
+			st.inv_error = INV_NONCE_REGRESS
+			return
+		end
+		st.prev_srv_tx_nonce = io.out_nonce
+		vnet.net_send(st.net, now_ns, 1, 0, &st.wire_tx[0] as *const u8, io.out_len)
+	end
+end
+
+function send_srv_sack_ack(st: *MwrVaporCluster, now_ns: u64, srv_ms: u64)
+	local bh: chn.MwrBatchHdr
+	smem.zero(&bh as *u8, sizeof(chn.MwrBatchHdr))
+	bh.server_tick = st.step_count
+	bh.batch_flags = chn.MWR_BF_ACK_ONLY
+
+	local bw: chn.MwrBatchWriter
+	if chn.mwr_batch_begin(&bw, &st.plain_tx[0], 1024, &bh) ~= chn.MWR_CH_OK then
+		return
+	end
+	local b2: chn.MwrChannelAckBlock
+	local b3: chn.MwrChannelAckBlock
+	chn.mwr_sack_make_block(&st.srv_ch2_sack, 2, &b2)
+	chn.mwr_sack_make_block(&st.srv_ch3_sack, 3, &b3)
+	chn.mwr_batch_add_ack_block(&bw, &b2)
+	chn.mwr_batch_add_ack_block(&bw, &b3)
+	local blen: usize = chn.mwr_batch_finish(&bw)
+
+	local io: trp.MwrPacketIo
+	smem.zero(&io as *u8, sizeof(trp.MwrPacketIo))
+	io.src = &st.plain_tx[0] as *const u8
+	io.src_len = blen
+	io.dst = &st.wire_tx[0]
+	io.dst_cap = 1200
+	io.now_ms = srv_ms
+	io.pkt_type = trp.MWR_PKT_DATA
+	io.codec = trp.MWR_CODEC_RAW
+	if trp.mwr_seal_packet(&st.srv_sess, &io) == trp.MWR_OK then
+		if io.out_nonce <= st.prev_srv_tx_nonce then
+			st.inv_error = INV_NONCE_REGRESS
+			return
+		end
+		st.prev_srv_tx_nonce = io.out_nonce
+		vnet.net_send(st.net, now_ns, 1, 0, &st.wire_tx[0] as *const u8, io.out_len)
+	end
+end
+
+function hs_write(ns: *noise.NoiseState, payload: *const u8, payload_len: usize, out: *u8, out_cap: usize): (usize, i32)
+	local mp: noise.MessageParams
+	mp.src = (payload as usize) as u64
+	mp.src_len = payload_len as u64
+	mp.dst = (out as usize) as u64
+	mp.dst_cap = out_cap as u64
+	local written: usize, ok: bool = noise.write_message(ns, &mp)
+	if not ok then
+		return 0, trp.MWR_ERR_STATE
+	end
+	return written, trp.MWR_OK
+end
+
+function hs_read(ns: *noise.NoiseState, msg: *const u8, msg_len: usize, out: *u8, out_cap: usize): (usize, i32)
+	local mp: noise.MessageParams
+	mp.src = (msg as usize) as u64
+	mp.src_len = msg_len as u64
+	mp.dst = (out as usize) as u64
+	mp.dst_cap = out_cap as u64
+	local written: usize, ok: bool = noise.read_message(ns, &mp)
+	if not ok then
+		return 0, trp.MWR_ERR_AUTH
+	end
+	return written, trp.MWR_OK
+end
+
+function handle_srv_init(st: *MwrVaporCluster, now_ns: u64, srv_ms: u64, rlen: usize)
+	if rlen < trp.MWR_MIN_INIT_BYTES then
+		return
+	end
+	local chdr: trp.MwrCleartextHdr
+	smem.copy(&chdr as *u8, &st.wire_rx[0] as *const u8, trp.MWR_CLEARTEXT_HDR_SIZE)
+	if chdr.magic ~= trp.MWR_MAGIC or chdr.version ~= trp.MWR_VERSION or chdr.pkt_type ~= trp.MWR_PKT_INIT_IK then
+		return
+	end
+	local plen: usize = chdr.payload_len as usize
+	if plen < 96 or trp.MWR_CLEARTEXT_HDR_SIZE + plen > rlen then
+		return
+	end
+
+	// If server already established session, resend cached RESP_IK (in case RESP_IK was dropped!)
+	if st.srv_active ~= 0 then
+		if st.resp_pkt_len > 0 then
+			vnet.net_send(st.net, now_ns, 1, 0, &st.resp_pkt[0] as *const u8, st.resp_pkt_len)
+		end
+		return
+	end
+
+	// Fresh responder Noise_IK state so corrupted INIT_IK never poisons server state
+	local s_ns: noise.NoiseState
+	if trp.mwr_hs_init(&s_ns, noise.NOISE_PAT_IK, noise.NOISE_RESPONDER, &st.s_spriv[0] as *const u8, &st.s_epriv[0] as *const u8, 0 as *const u8) ~= trp.MWR_OK then
+		return
+	end
+	local pl_out: [32]u8
+	local _, r1_rc: i32 = hs_read(&s_ns, &st.wire_rx[trp.MWR_CLEARTEXT_HDR_SIZE] as *const u8, plen, &pl_out[0], 32)
+	if r1_rc ~= trp.MWR_OK then
+		st.auth_rejected += 1
+		return
+	end
+
+	// Write Noise msg2 carrying authenticated 4-byte session_id
+	local sid_pl: [4]u8
+	sid_pl[0] = (MWR_SESSION_ID & 0xFF) as u8
+	sid_pl[1] = ((MWR_SESSION_ID >> 8) & 0xFF) as u8
+	sid_pl[2] = ((MWR_SESSION_ID >> 16) & 0xFF) as u8
+	sid_pl[3] = ((MWR_SESSION_ID >> 24) & 0xFF) as u8
+
+	local m2_len: usize, m2_rc: i32 = hs_write(&s_ns, &sid_pl[0] as *const u8, 4, &st.resp_pkt[trp.MWR_CLEARTEXT_HDR_SIZE], 240)
+	if m2_rc ~= trp.MWR_OK then
+		return
+	end
+
+	local rhdr: trp.MwrCleartextHdr
+	rhdr.magic = trp.MWR_MAGIC
+	rhdr.version = trp.MWR_VERSION
+	rhdr.pkt_type = trp.MWR_PKT_RESP_IK
+	rhdr.flags = 0
+	rhdr.session_id = 0
+	rhdr.payload_len = m2_len as u16
+	rhdr.reserved0 = 0
+	smem.copy(&st.resp_pkt[0], &rhdr as *const u8, trp.MWR_CLEARTEXT_HDR_SIZE)
+	st.resp_pkt_len = (trp.MWR_CLEARTEXT_HDR_SIZE + m2_len) as u32
+
+	if trp.mwr_hs_finish(&s_ns, &st.srv_sess, MWR_SESSION_ID, srv_ms) ~= trp.MWR_OK then
+		return
+	end
+	pcr.mwr_pacer_init(&st.srv_pacer, srv_ms * 1000, 200000)
+	chn.mwr_sack_init(&st.srv_ch2_sack)
+	chn.mwr_sack_init(&st.srv_ch3_sack)
+	st.srv_active = 1
+	st.state_accum = vt.hash_mix_u64(st.state_accum, 0x5352564F4B000001)
+	vnet.net_send(st.net, now_ns, 1, 0, &st.resp_pkt[0] as *const u8, st.resp_pkt_len)
+end
+
+function handle_cli_resp(st: *MwrVaporCluster, cli_ms: u64, rlen: usize)
+	if st.cli_active ~= 0 or rlen < trp.MWR_CLEARTEXT_HDR_SIZE then
+		return
+	end
+	local chdr: trp.MwrCleartextHdr
+	smem.copy(&chdr as *u8, &st.wire_rx[0] as *const u8, trp.MWR_CLEARTEXT_HDR_SIZE)
+	if chdr.magic ~= trp.MWR_MAGIC or chdr.version ~= trp.MWR_VERSION or chdr.pkt_type ~= trp.MWR_PKT_RESP_IK then
+		return
+	end
+	local plen: usize = chdr.payload_len as usize
+	if plen == 0 or trp.MWR_CLEARTEXT_HDR_SIZE + plen > rlen then
+		return
+	end
+
+	// Copy cli_ns before read so a corrupted RESP_IK never mutates initiator handshake state!
+	local tmp_ns: noise.NoiseState
+	smem.copy(&tmp_ns as *u8, &st.cli_ns as *const u8, sizeof(noise.NoiseState))
+	local sid_pl: [16]u8
+	local slen: usize, r2_rc: i32 = hs_read(&tmp_ns, &st.wire_rx[trp.MWR_CLEARTEXT_HDR_SIZE] as *const u8, plen, &sid_pl[0], 16)
+	if r2_rc ~= trp.MWR_OK or slen ~= 4 then
+		st.auth_rejected += 1
+		return
+	end
+	local auth_sid: u32 = (sid_pl[0] as u32)
+		| ((sid_pl[1] as u32) << 8)
+		| ((sid_pl[2] as u32) << 16)
+		| ((sid_pl[3] as u32) << 24)
+	if auth_sid ~= MWR_SESSION_ID then
+		st.auth_rejected += 1
+		return
+	end
+
+	smem.copy(&st.cli_ns as *u8, &tmp_ns as *const u8, sizeof(noise.NoiseState))
+	if trp.mwr_hs_finish(&st.cli_ns, &st.cli_sess, auth_sid, cli_ms) ~= trp.MWR_OK then
+		return
+	end
+	pcr.mwr_pacer_init(&st.cli_pacer, cli_ms * 1000, 200000)
+	st.cli_active = 1
+	st.state_accum = vt.hash_mix_u64(st.state_accum, 0x434C494F4B000001)
+end
+
+function handle_srv_encrypted(st: *MwrVaporCluster, now_ns: u64, srv_ms: u64, meta: *const vnet.VaporNetPacket, rlen: usize)
+	local is_corrupt: bool = (meta.flags & vnet.PKT_FLAG_CORRUPTED) ~= 0
+	local wire_nonce: u64 = 0
+	if rlen >= trp.MWR_DATA_HDR_SIZE then
+		wire_nonce = read_u64_le(&st.wire_rx[16] as *const u8)
+	end
+
+	// Snapshot 256-bit replay window BEFORE AEAD open to prove tampered packets NEVER poison replay!
+	local saved_replay: trp.MwrReplayWindow
+	smem.copy(&saved_replay as *u8, &st.srv_sess.rx_replay as *const u8, sizeof(trp.MwrReplayWindow))
+	local old_phase: u8 = st.srv_sess.rx_key_phase
+
+	local io: trp.MwrPacketIo
+	smem.zero(&io as *u8, sizeof(trp.MwrPacketIo))
+	io.src = &st.wire_rx[0] as *const u8
+	io.src_len = rlen
+	io.dst = &st.plain_rx[0]
+	io.dst_cap = 1200
+	io.now_ms = srv_ms
+
+	local rc: i32 = trp.mwr_open_packet(&st.srv_sess, &io)
+	if rc ~= trp.MWR_OK then
+		if rc == trp.MWR_ERR_REPLAY then
+			st.replay_rejected += 1
+			// Scenario 5 seeded application bug: duplicate packet after Whirlpool + DoubleTeam!
+			if st.app_bug_mode ~= 0 and st.partition_seen ~= 0 and st.double_team_seen ~= 0 then
+				st.bug_triggered = 1
+			end
+		else
+			// AEAD / header error MUST NEVER mutate the 256-bit replay window!
+			if not smem.eq(&saved_replay as *const u8, &st.srv_sess.rx_replay as *const u8, sizeof(trp.MwrReplayWindow)) then
+				st.replay_poison_count += 1
+				st.inv_error = INV_REPLAY_POISON
+			end
+			if rc == trp.MWR_ERR_AUTH then
+				st.auth_rejected += 1
+			end
+			if is_corrupt then
+				st.corrupt_rejected += 1
+			end
+			if rlen >= trp.MWR_DATA_HDR_SIZE then
+				st.last_bad_nonce_srv = wire_nonce
+				st.has_bad_nonce_srv = 1
+			end
+		end
+		return
+	end
+
+	// A bit-flipped packet MUST NEVER pass ChaCha20-Poly1305 AEAD!
+	if is_corrupt then
+		st.corrupt_accepted += 1
+		st.inv_error = INV_CORRUPT_ACCEPT
+		return
+	end
+
+	// Verify whether an uncorrupted retry with the exact same nonce succeeded after a rejected corrupt packet
+	if st.has_bad_nonce_srv ~= 0 and io.out_nonce == st.last_bad_nonce_srv then
+		st.same_nonce_retry_ok += 1
+		st.has_bad_nonce_srv = 0
+	end
+
+	st.srv_data_ok += 1
+	st.state_accum = vt.hash_mix_u64(st.state_accum, io.out_nonce)
+
+	// If peer ratcheted key phase, acknowledge with MWR_PKT_REKEY_COMMIT
+	if st.srv_sess.rx_key_phase ~= old_phase then
+		st.srv_rekey_seen += 1
+		send_srv_rekey_commit(st, now_ns, srv_ms)
+	end
+
+	if io.pkt_type ~= trp.MWR_PKT_DATA then
+		return
+	end
+
+	local br: chn.MwrBatchReader
+	local bh: chn.MwrBatchHdr
+	if chn.mwr_batch_open(&br, &st.plain_rx[0] as *const u8, io.out_len as usize, &bh) ~= chn.MWR_CH_OK then
+		st.inv_error = INV_PAYLOAD_BAD
+		return
+	end
+
+	local expect_pl: [16]u8
+	while true do
+		local rfh: chn.MwrChannelFrameHdr
+		local bptr: u64 = 0
+		local nrc: i32 = chn.mwr_batch_next_frame(&br, &rfh, &bptr)
+		if nrc < 0 then
+			st.inv_error = INV_PAYLOAD_BAD
+			return
+		end
+		if nrc == 0 then
+			break
+		end
+		if rfh.channel_id == 0 then
+			chn.mwr_unrel_seq_accept(&st.ch0_rx_high, &st.ch0_rx_has, rfh.chan_seq)
+		elseif rfh.channel_id == 2 then
+			if rfh.body_len ~= 16 then
+				st.inv_error = INV_PAYLOAD_BAD
+				return
+			end
+			fill_chan_payload(&expect_pl[0], 2, rfh.chan_seq)
+			if not smem.eq(bptr as *const u8, &expect_pl[0] as *const u8, 16) then
+				st.inv_error = INV_PAYLOAD_BAD
+				return
+			end
+			local s_rc: i32 = chn.mwr_sack_on_rx(&st.srv_ch2_sack, rfh.chan_seq)
+			if s_rc == 1 and rfh.chan_seq >= 1 and rfh.chan_seq <= st.target_ch2 then
+				local bit: u32 = (1 as u32) << ((rfh.chan_seq - 1) as u32)
+				if (st.srv_ch2_rx_mask & bit) == 0 then
+					st.srv_ch2_rx_mask = st.srv_ch2_rx_mask | bit
+					st.srv_ch2_unique += 1
+				end
+			end
+		elseif rfh.channel_id == 3 then
+			if rfh.body_len ~= 16 then
+				st.inv_error = INV_PAYLOAD_BAD
+				return
+			end
+			fill_chan_payload(&expect_pl[0], 3, rfh.chan_seq)
+			if not smem.eq(bptr as *const u8, &expect_pl[0] as *const u8, 16) then
+				st.inv_error = INV_PAYLOAD_BAD
+				return
+			end
+			local s_rc: i32 = chn.mwr_sack_on_rx(&st.srv_ch3_sack, rfh.chan_seq)
+			if s_rc == 1 and rfh.chan_seq >= 1 and rfh.chan_seq <= st.target_ch3 then
+				local bit: u32 = (1 as u32) << ((rfh.chan_seq - 1) as u32)
+				if (st.srv_ch3_rx_mask & bit) == 0 then
+					st.srv_ch3_rx_mask = st.srv_ch3_rx_mask | bit
+					st.srv_ch3_unique += 1
+				end
+			end
+		end
+	end
+
+	// Send encrypted SACK ACK batch back to client
+	send_srv_sack_ack(st, now_ns, srv_ms)
+end
+
+function handle_cli_encrypted(st: *MwrVaporCluster, cli_ms: u64, meta: *const vnet.VaporNetPacket, rlen: usize)
+	local is_corrupt: bool = (meta.flags & vnet.PKT_FLAG_CORRUPTED) ~= 0
+	local saved_replay: trp.MwrReplayWindow
+	smem.copy(&saved_replay as *u8, &st.cli_sess.rx_replay as *const u8, sizeof(trp.MwrReplayWindow))
+
+	local io: trp.MwrPacketIo
+	smem.zero(&io as *u8, sizeof(trp.MwrPacketIo))
+	io.src = &st.wire_rx[0] as *const u8
+	io.src_len = rlen
+	io.dst = &st.plain_rx[0]
+	io.dst_cap = 1200
+	io.now_ms = cli_ms
+
+	local rc: i32 = trp.mwr_open_packet(&st.cli_sess, &io)
+	if rc ~= trp.MWR_OK then
+		if rc == trp.MWR_ERR_REPLAY then
+			st.replay_rejected += 1
+		else
+			if not smem.eq(&saved_replay as *const u8, &st.cli_sess.rx_replay as *const u8, sizeof(trp.MwrReplayWindow)) then
+				st.replay_poison_count += 1
+				st.inv_error = INV_REPLAY_POISON
+			end
+			if rc == trp.MWR_ERR_AUTH then
+				st.auth_rejected += 1
+			end
+			if is_corrupt then
+				st.corrupt_rejected += 1
+			end
+		end
+		return
+	end
+
+	if is_corrupt then
+		st.corrupt_accepted += 1
+		st.inv_error = INV_CORRUPT_ACCEPT
+		return
+	end
+
+	if io.pkt_type == trp.MWR_PKT_REKEY_COMMIT then
+		st.rekey_commits += 1
+		return
+	end
+
+	if io.pkt_type ~= trp.MWR_PKT_DATA then
+		return
+	end
+
+	local br: chn.MwrBatchReader
+	local bh: chn.MwrBatchHdr
+	if chn.mwr_batch_open(&br, &st.plain_rx[0] as *const u8, io.out_len as usize, &bh) ~= chn.MWR_CH_OK then
+		return
+	end
+
+	while true do
+		local ablk: chn.MwrChannelAckBlock
+		local arc: i32 = chn.mwr_batch_next_ack_block(&br, &ablk)
+		if arc <= 0 then
+			break
+		end
+		if ablk.channel_id == 2 then
+			apply_ack_block_to_mask(&st.ch2_tx_acked, st.target_ch2, &ablk)
+		elseif ablk.channel_id == 3 then
+			apply_ack_block_to_mask(&st.ch3_tx_acked, st.target_ch3, &ablk)
+		end
+	end
+
+	st.cli_ack_ok += 1
+	pcr.mwr_pacer_on_ack(&st.cli_pacer, 160, 2000, 1000, 0)
+end
+
+function client_send_data_batch(st: *MwrVaporCluster, now_ns: u64, cli_ns: u64, cli_ms: u64)
+	local full2: u32 = full_mask_for(st.target_ch2)
+	local full3: u32 = full_mask_for(st.target_ch3)
+	local need_reliable: bool = (st.ch2_tx_acked ~= full2) or (st.ch3_tx_acked ~= full3)
+	if not need_reliable and st.send_every_step == 0 then
+		return
+	end
+
+	local cli_us: u64 = cli_ns / 1000
+	// Keep pacer responsive if TrickRoom jumps virtual clock backward
+	if st.cli_pacer.next_send_us > cli_us and (st.cli_pacer.next_send_us - cli_us) > 200000 then
+		st.cli_pacer.next_send_us = cli_us
+	end
+	// If cwnd saturated during a partition (Whirlpool), trigger Westwood+ loss recovery & release stale inflight
+	if st.cli_pacer.inflight_bytes + 256 > st.cli_pacer.cwnd_bytes then
+		pcr.mwr_pacer_on_loss(&st.cli_pacer, st.step_count, st.step_count, 256)
+		st.cli_pacer.inflight_bytes = 0
+	end
+	if not pcr.mwr_pacer_can_send(&st.cli_pacer, cli_us, 180) then
+		return
+	end
+
+	local bh: chn.MwrBatchHdr
+	smem.zero(&bh as *u8, sizeof(chn.MwrBatchHdr))
+	bh.server_tick = st.step_count
+	local bw: chn.MwrBatchWriter
+	if chn.mwr_batch_begin(&bw, &st.plain_tx[0], 1024, &bh) ~= chn.MWR_CH_OK then
+		return
+	end
+
+	// Always include a Ch 0 unreliable-sequenced telemetry frame
+	st.ch0_tx_seq += 1
+	local ch0_pl: [8]u8
+	ch0_pl[0] = (st.ch0_tx_seq & 0xFF) as u8
+	ch0_pl[1] = (st.ch0_tx_seq >> 8) as u8
+	ch0_pl[2] = (st.step_count & 0xFF) as u8
+	ch0_pl[3] = 0x55
+	ch0_pl[4] = 0xAA
+	ch0_pl[5] = 0x11
+	ch0_pl[6] = 0x22
+	ch0_pl[7] = 0x33
+	local fh0: chn.MwrChannelFrameHdr
+	fh0.channel_id = 0
+	fh0.frame_flags = 0
+	fh0.opcode = 0x0001
+	fh0.chan_seq = st.ch0_tx_seq
+	fh0.body_len = 8
+	chn.mwr_batch_add_frame(&bw, &fh0, &ch0_pl[0] as *const u8)
+
+	// Pack up to 2 unacked Ch 2 reliable frames
+	local pl: [16]u8
+	local added2: u32 = 0
+	local s2: u16 = 1
+	while s2 <= st.target_ch2 and added2 < 2 do
+		local bit: u32 = (1 as u32) << ((s2 - 1) as u32)
+		if (st.ch2_tx_acked & bit) == 0 then
+			fill_chan_payload(&pl[0], 2, s2)
+			local fh2: chn.MwrChannelFrameHdr
+			fh2.channel_id = 2
+			fh2.frame_flags = 0
+			fh2.opcode = 0x0201
+			fh2.chan_seq = s2
+			fh2.body_len = 16
+			chn.mwr_batch_add_frame(&bw, &fh2, &pl[0] as *const u8)
+			added2 += 1
+		end
+		s2 += 1
+	end
+
+	// Pack up to 2 unacked Ch 3 reliable frames
+	local added3: u32 = 0
+	local s3: u16 = 1
+	while s3 <= st.target_ch3 and added3 < 2 do
+		local bit: u32 = (1 as u32) << ((s3 - 1) as u32)
+		if (st.ch3_tx_acked & bit) == 0 then
+			fill_chan_payload(&pl[0], 3, s3)
+			local fh3: chn.MwrChannelFrameHdr
+			fh3.channel_id = 3
+			fh3.frame_flags = 0
+			fh3.opcode = 0x0301
+			fh3.chan_seq = s3
+			fh3.body_len = 16
+			chn.mwr_batch_add_frame(&bw, &fh3, &pl[0] as *const u8)
+			added3 += 1
+		end
+		s3 += 1
+	end
+
+	local blen: usize = chn.mwr_batch_finish(&bw)
+	local io: trp.MwrPacketIo
+	smem.zero(&io as *u8, sizeof(trp.MwrPacketIo))
+	io.src = &st.plain_tx[0] as *const u8
+	io.src_len = blen
+	io.dst = &st.wire_tx[0]
+	io.dst_cap = 1200
+	io.now_ms = cli_ms
+	io.pkt_type = trp.MWR_PKT_DATA
+	io.codec = trp.MWR_CODEC_RAW
+
+	if trp.mwr_seal_packet(&st.cli_sess, &io) == trp.MWR_OK then
+		if io.out_nonce <= st.prev_cli_tx_nonce then
+			st.inv_error = INV_NONCE_REGRESS
+			return
+		end
+		st.prev_cli_tx_nonce = io.out_nonce
+		pcr.mwr_pacer_on_send(&st.cli_pacer, cli_us, io.out_len)
+		vnet.net_send(st.net, now_ns, 0, 1, &st.wire_tx[0] as *const u8, io.out_len)
+	end
+end
+
+// ============================================================================
+// Custom CAP_KIND_CUSTOM Callbacks (Dispatched via vapor/dispatch.asm!)
+// ============================================================================
+
+export function mwr_cap_reset(eng_raw: *u8, cap_raw: *u8): i32
+	local eng: *veng.VaporEngine = eng_raw as *veng.VaporEngine
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *MwrVaporCluster = cap.user_ctx as *MwrVaporCluster
+
+	local saved_net: *vnet.VaporNet = st.net
+	local saved_clk: *vclk.VaporClock = st.clk
+	local saved_t2: u16 = st.target_ch2
+	local saved_t3: u16 = st.target_ch3
+	local saved_bug: u32 = st.app_bug_mode
+	local saved_ev: u32 = st.send_every_step
+
+	smem.zero(st as *u8, sizeof(MwrVaporCluster))
+	st.net = saved_net
+	st.clk = saved_clk
+	st.target_ch2 = saved_t2
+	st.target_ch3 = saved_t3
+	st.app_bug_mode = saved_bug
+	st.send_every_step = saved_ev
+
+	// Derive deterministic X25519 Noise_IK keypairs from eng.seed
+	derive_key32(&st.c_spriv[0], eng.seed, 0x1111111111111111)
+	derive_key32(&st.c_epriv[0], eng.seed, 0x2222222222222222)
+	derive_key32(&st.s_spriv[0], eng.seed, 0x3333333333333333)
+	derive_key32(&st.s_epriv[0], eng.seed, 0x4444444444444444)
+	if not x25519.pubkey(&st.s_spub[0], &st.s_spriv[0] as *const u8) then
+		return vt.VAPOR_ERR_INVAL
+	end
+
+	// Pre-build padded Noise_IK INIT_IK datagram (>= 256 B) for transmission through CAP_NET
+	if trp.mwr_hs_init(&st.cli_ns, noise.NOISE_PAT_IK, noise.NOISE_INITIATOR, &st.c_spriv[0] as *const u8, &st.c_epriv[0] as *const u8, &st.s_spub[0] as *const u8) ~= trp.MWR_OK then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local m1_len: usize, m1_rc: i32 = hs_write(&st.cli_ns, 0 as *const u8, 0, &st.plain_tx[0], 256)
+	if m1_rc ~= trp.MWR_OK then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local ip_len: usize, ip_rc: i32 = trp.mwr_build_init_pkt(trp.MWR_PKT_INIT_IK, 0 as *const trp.MwrRetryCookie, &st.plain_tx[0] as *const u8, m1_len, &st.init_pkt[0], 320)
+	if ip_rc ~= trp.MWR_OK or ip_len < trp.MWR_MIN_INIT_BYTES then
+		return vt.VAPOR_ERR_INVAL
+	end
+	st.init_pkt_len = ip_len as u32
+	st.state_accum = vt.splitmix64_mix(eng.seed ^ 0x4D57523156415052)
+	return vt.VAPOR_OK
+end
+
+export function mwr_cap_apply_move(eng_raw: *u8, cap_raw: *u8, mv_raw: *const u8): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *MwrVaporCluster = cap.user_ctx as *MwrVaporCluster
+	local mv: *const vt.VaporMove = mv_raw as *const vt.VaporMove
+	local is_exp: bool = (mv.flags & vt.MOVE_FLAG_EXPIRE) ~= 0
+
+	if not is_exp and st.app_bug_mode ~= 0 then
+		if mv.kind == vt.MOVE_WHIRLPOOL then
+			st.partition_seen = 1
+		elseif mv.kind == vt.MOVE_DOUBLE_TEAM and st.partition_seen ~= 0 then
+			st.double_team_seen = 1
+		end
+	end
+	return vt.VAPOR_OK
+end
+
+export function mwr_cap_step(eng_raw: *u8, cap_raw: *u8, now_ns: u64): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *MwrVaporCluster = cap.user_ctx as *MwrVaporCluster
+
+	st.step_count += 1
+	local cli_ns: u64 = vclk.clock_now_ns(st.clk, now_ns, 0)
+	local srv_ns: u64 = vclk.clock_now_ns(st.clk, now_ns, 1)
+	local cli_ms: u64 = cli_ns / 1000000
+	local srv_ms: u64 = srv_ns / 1000000
+
+	// 1. Drain ALL ready packets from VAPOR CAP_NET fabric in strict deterministic order
+	local meta: vnet.VaporNetPacket
+	while true do
+		local rlen: i32 = vnet.net_recv(st.net, now_ns, &meta, &st.wire_rx[0], 1200)
+		if rlen < 0 then
+			break
+		end
+		if meta.dst_node == 1 then
+			if rlen >= 16 and st.wire_rx[5] == trp.MWR_PKT_INIT_IK then
+				handle_srv_init(st, now_ns, srv_ms, rlen as usize)
+			elseif st.srv_active ~= 0 then
+				handle_srv_encrypted(st, now_ns, srv_ms, &meta, rlen as usize)
+			end
+		elseif meta.dst_node == 0 then
+			if st.cli_active == 0 and rlen >= 16 and st.wire_rx[5] == trp.MWR_PKT_RESP_IK then
+				handle_cli_resp(st, cli_ms, rlen as usize)
+			elseif st.cli_active ~= 0 then
+				handle_cli_encrypted(st, cli_ms, &meta, rlen as usize)
+			end
+		end
+	end
+
+	// 2. Scrub expired rx_key_prev past 5000 ms grace window using virtual CAP_CLOCK
+	if st.srv_active ~= 0 then
+		trp.mwr_scrub_expired_prev_key(&st.srv_sess, srv_ms)
+	end
+	if st.cli_active ~= 0 then
+		trp.mwr_scrub_expired_prev_key(&st.cli_sess, cli_ms)
+	end
+
+	// 3. Transmit handshake INIT_IK or encrypted MWR_PKT_DATA batch over CAP_NET
+	if st.cli_active == 0 then
+		vnet.net_send(st.net, now_ns, 0, 1, &st.init_pkt[0] as *const u8, st.init_pkt_len)
+	else
+		client_send_data_batch(st, now_ns, cli_ns, cli_ms)
+	end
+
+	return vt.VAPOR_OK
+end
+
+export function mwr_cap_check_inv(eng_raw: *u8, cap_raw: *u8): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *MwrVaporCluster = cap.user_ctx as *MwrVaporCluster
+
+	if st.inv_error ~= 0 then
+		return st.inv_error
+	end
+	if st.corrupt_accepted ~= 0 then
+		return INV_CORRUPT_ACCEPT
+	end
+	if st.replay_poison_count ~= 0 then
+		return INV_REPLAY_POISON
+	end
+	if st.app_bug_mode ~= 0 and st.bug_triggered ~= 0 then
+		return APP_BUG_INV_CODE
+	end
+	return vt.VAPOR_OK
+end
+
+export function mwr_cap_snap_hash(eng_raw: *u8, cap_raw: *u8): u64
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *MwrVaporCluster = cap.user_ctx as *MwrVaporCluster
+
+	// Strict zero-pointer hashing: only deterministic protocol integers & state digests!
+	local h: u64 = 0x4D5752534E415031 // "MWRSNAP1"
+	h = vt.hash_mix_u64(h, st.state_accum)
+	h = vt.hash_mix_u64(h, ((st.cli_active as u64) << 8) | (st.srv_active as u64))
+	h = vt.hash_mix_u64(h, ((st.srv_ch2_unique as u64) << 32) | (st.srv_ch3_unique as u64))
+	h = vt.hash_mix_u64(h, ((st.srv_ch2_rx_mask as u64) << 32) | (st.srv_ch3_rx_mask as u64))
+	h = vt.hash_mix_u64(h, ((st.ch2_tx_acked as u64) << 32) | (st.ch3_tx_acked as u64))
+	h = vt.hash_mix_u64(h, ((st.replay_rejected as u64) << 32) | (st.auth_rejected as u64))
+	h = vt.hash_mix_u64(h, ((st.corrupt_rejected as u64) << 32) | (st.rekey_commits as u64))
+	h = vt.hash_mix_u64(h, st.cli_sess.tx_nonce)
+	h = vt.hash_mix_u64(h, st.srv_sess.tx_nonce)
+	h = vt.hash_mix_u64(h, ((st.cli_sess.tx_key_phase as u64) << 8) | (st.srv_sess.rx_key_phase as u64))
+	h = vt.hash_mix_u64(h, ((st.partition_seen as u64) << 16) | ((st.double_team_seen as u64) << 8) | (st.bug_triggered as u64))
+	return h
+end
+
+// ============================================================================
+// Harness Builder (places all structures cleanly inside caller BSS arena)
+// ============================================================================
+
+struct HarnessPtrs
+	eng:     *veng.VaporEngine
+	net:     *vnet.VaporNet
+	clk:     *vclk.VaporClock
+	cov:     *vcov.VaporCoverage
+	cluster: *MwrVaporCluster
+	moves:   *vt.VaporMove
+end
+
+function setup_harness(arena: *u8, cbs: *const MwrCbTable, hp: *HarnessPtrs)
+	smem.zero(arena, 131072)
+
+	// Arena map (all 16-byte aligned, non-overlapping):
+	// [0      .. 1024)   : VaporEngine + VaporNet + VaporClock + VaporCoverage
+	// [1024   .. 2048)   : VaporCapability[8]
+	// [2048   .. 18432)  : VaporEvent[256] (16384 B)
+	// [18432  .. 19456)  : VaporNetNode[4] + VaporClockNode[4]
+	// [19456  .. 35840)  : VaporNetPacket[256] (10240 B)
+	// [35840  .. 101376) : CAP_NET payload_buf (65536 B)
+	// [101376 .. 117760) : MwrVaporCluster (~8 KiB)
+	// [117760 .. 125952) : Coverage state_bits[64] + trans_bits[64]
+	// [131072 .. 262144) : Scenario moves / shrink scratch / repro.toml buffer
+	local eng: *veng.VaporEngine = arena as *veng.VaporEngine
+	local net: *vnet.VaporNet = &arena[256] as *vnet.VaporNet
+	local clk: *vclk.VaporClock = &arena[512] as *vclk.VaporClock
+	local cov: *vcov.VaporCoverage = &arena[640] as *vcov.VaporCoverage
+	local caps: *vt.VaporCapability = &arena[1024] as *vt.VaporCapability
+	local evs: *vt.VaporEvent = &arena[2048] as *vt.VaporEvent
+	local nnodes: *vnet.VaporNetNode = &arena[18432] as *vnet.VaporNetNode
+	local cnodes: *vclk.VaporClockNode = &arena[18944] as *vclk.VaporClockNode
+	local npkts: *vnet.VaporNetPacket = &arena[19456] as *vnet.VaporNetPacket
+	local npbuf: *u8 = &arena[35840]
+	local clu: *MwrVaporCluster = &arena[101376] as *MwrVaporCluster
+	local sbits: *u64 = &arena[117760] as *u64
+	local tbits: *u64 = &arena[118784] as *u64
+
+	vnet.net_init(net, nnodes, 2, npkts, 256)
+	vnet.net_set_payload_buf(net, npbuf, 65536)
+	vnet.net_set_base_latency(net, 1000000) // 1 ms clean baseline RTT
+
+	vclk.clock_init(clk, cnodes, 2)
+	vcov.coverage_init(cov, sbits, 64, tbits, 64)
+
+	veng.engine_init(eng, caps, 8, evs, 256)
+	veng.engine_set_step_dt(eng, 1000000) // 1 ms step
+	veng.engine_set_coverage(eng, cov)
+	veng.engine_register_net(eng, 1, net)
+	veng.engine_register_clock(eng, 2, clk)
+
+	clu.net = net
+	clu.clk = clk
+	clu.target_ch2 = 12
+	clu.target_ch3 = 8
+	clu.app_bug_mode = 0
+	clu.send_every_step = 0
+
+	local cap: vt.VaporCapability
+	smem.zero(&cap as *u8, sizeof(vt.VaporCapability))
+	cap.id = MWR_CAP_ID
+	cap.kind = vt.CAP_KIND_CUSTOM
+	cap.name_hash = 0x4D57523143415030 // "MWR1CAP0"
+	cap.user_ctx = clu as u64
+	cap.apply_move_fn = cbs.apply_move_fn
+	cap.step_fn = cbs.step_fn
+	cap.check_inv_fn = cbs.check_inv_fn
+	cap.snap_hash_fn = cbs.snap_hash_fn
+	cap.reset_fn = cbs.reset_fn
+	veng.engine_register_cap(eng, &cap)
+
+	hp.eng = eng
+	hp.net = net
+	hp.clk = clk
+	hp.cov = cov
+	hp.cluster = clu
+	hp.moves = &arena[131072] as *vt.VaporMove
+end
+
+// ============================================================================
+// Scenario 1: Sandstorm + Smokescreen (20%) + ConfuseRay (30%) + DoubleTeam (25%)
+//             + HealBell + Haze + Safeguard -> Replay Reject & Full Convergence
+// ============================================================================
+
+export function test_1_sandstorm_chaos(arena: *u8, cbs: *const MwrCbTable, hash_acc: *u64): i32
+	local hp: HarnessPtrs
+	setup_harness(arena, cbs, &hp)
+	hp.cluster.target_ch2 = 12
+	hp.cluster.target_ch3 = 8
+
+	local mv: *vt.VaporMove = hp.moves
+	local k: u32 = 0
+
+	// Step 0: Sandstorm compound chaos during Noise_IK handshake & early stream
+	vt.move_init(&mv[k]); mv[k].at_step = 0; mv[k].order_idx = k; mv[k].kind = vt.MOVE_SANDSTORM; mv[k].intensity_pct = 40; mv[k].param_i64 = 3000000; k += 1
+	// Step 2: Explicit Smokescreen 20% drop + ConfuseRay 30% reorder + DoubleTeam 25% dup
+	vt.move_init(&mv[k]); mv[k].at_step = 2; mv[k].order_idx = k; mv[k].kind = vt.MOVE_SMOKESCREEN; mv[k].intensity_pct = 20; k += 1
+	vt.move_init(&mv[k]); mv[k].at_step = 2; mv[k].order_idx = k; mv[k].kind = vt.MOVE_CONFUSE_RAY; mv[k].intensity_pct = 30; mv[k].param_i64 = 4000000; k += 1
+	vt.move_init(&mv[k]); mv[k].at_step = 2; mv[k].order_idx = k; mv[k].kind = vt.MOVE_DOUBLE_TEAM; mv[k].intensity_pct = 25; mv[k].param_u32 = 2; k += 1
+	// Step 45: HealBell + Haze to clear storm and flush delayed queues
+	vt.move_init(&mv[k]); mv[k].at_step = 45; mv[k].order_idx = k; mv[k].kind = vt.MOVE_HEAL_BELL; k += 1
+	vt.move_init(&mv[k]); mv[k].at_step = 45; mv[k].order_idx = k; mv[k].kind = vt.MOVE_HAZE; k += 1
+	// Step 85: Safeguard + Mist checkpoint
+	vt.move_init(&mv[k]); mv[k].at_step = 85; mv[k].order_idx = k; mv[k].kind = vt.MOVE_SAFEGUARD; mv[k].duration_steps = 5; k += 1
+	vt.move_init(&mv[k]); mv[k].at_step = 88; mv[k].order_idx = k; mv[k].kind = vt.MOVE_MIST; k += 1
+
+	local res: vt.VaporResult
+	if veng.engine_run_steps(hp.eng, 0x5A4D535430303031, 90, mv as *const vt.VaporMove, k, &res) ~= vt.VAPOR_OK then
+		return 1
+	end
+	if res.passed ~= 1 then return 2 end
+	if hp.cluster.cli_active ~= 1 or hp.cluster.srv_active ~= 1 then return 3 end
+	if hp.net.dropped_count == 0 or hp.net.duplicated_count == 0 then return 4 end
+	if hp.cluster.replay_rejected == 0 then return 5 end
+	if hp.cluster.srv_ch2_unique ~= 12 or hp.cluster.srv_ch3_unique ~= 8 then return 6 end
+	if hp.cluster.ch2_tx_acked ~= full_mask_for(12) or hp.cluster.ch3_tx_acked ~= full_mask_for(8) then return 7 end
+
+	hash_acc.* = vt.hash_mix_u64(hash_acc.*, res.trace_hash)
+	return 0
+end
+
+// ============================================================================
+// Scenario 2: WillOWisp (1-bit AEAD Corruption) + Anti-Poisoning Proof
+// ============================================================================
+
+export function test_2_will_o_wisp_aead(arena: *u8, cbs: *const MwrCbTable, hash_acc: *u64): i32
+	local hp: HarnessPtrs
+	setup_harness(arena, cbs, &hp)
+	hp.cluster.target_ch2 = 10
+	hp.cluster.target_ch3 = 6
+
+	local mv: *vt.VaporMove = hp.moves
+	local k: u32 = 0
+
+	// Wait until step 6 (Noise_IK handshake done!), then inject 100% WillOWisp 1-bit flip
+	// alongside DoubleTeam (1 uncorrupted retry copy 1 ns later with the EXACT same pkt_nonce!)
+	vt.move_init(&mv[k]); mv[k].at_step = 6; mv[k].order_idx = k; mv[k].kind = vt.MOVE_WILL_O_WISP; mv[k].cap_id = 1; mv[k].intensity_pct = 100; k += 1
+	vt.move_init(&mv[k]); mv[k].at_step = 6; mv[k].order_idx = k; mv[k].kind = vt.MOVE_DOUBLE_TEAM; mv[k].cap_id = 1; mv[k].intensity_pct = 100; mv[k].param_u32 = 1; k += 1
+	// Step 22: Clear corruption & dup storm
+	vt.move_init(&mv[k]); mv[k].at_step = 22; mv[k].order_idx = k; mv[k].kind = vt.MOVE_HAZE; k += 1
+	vt.move_init(&mv[k]); mv[k].at_step = 22; mv[k].order_idx = k; mv[k].kind = vt.MOVE_HEAL_BELL; k += 1
+	// Step 45: Safeguard + Mist
+	vt.move_init(&mv[k]); mv[k].at_step = 45; mv[k].order_idx = k; mv[k].kind = vt.MOVE_SAFEGUARD; mv[k].duration_steps = 5; k += 1
+	vt.move_init(&mv[k]); mv[k].at_step = 48; mv[k].order_idx = k; mv[k].kind = vt.MOVE_MIST; k += 1
+
+	local res: vt.VaporResult
+	if veng.engine_run_steps(hp.eng, 0x57494C4C57495350, 50, mv as *const vt.VaporMove, k, &res) ~= vt.VAPOR_OK then
+		return 1
+	end
+	if res.passed ~= 1 then return 2 end
+	if hp.net.corrupted_count == 0 then return 3 end
+	if hp.cluster.corrupt_accepted ~= 0 then return 4 end
+	if hp.cluster.auth_rejected == 0 or hp.cluster.corrupt_rejected == 0 then return 5 end
+	if hp.cluster.replay_poison_count ~= 0 then return 6 end
+	// Valid uncorrupted retry with the exact same nonce succeeded immediately!
+	if hp.cluster.same_nonce_retry_ok == 0 then return 7 end
+	if hp.cluster.srv_ch2_unique ~= 10 or hp.cluster.srv_ch3_unique ~= 6 then return 8 end
+
+	hash_acc.* = vt.hash_mix_u64(hash_acc.*, res.trace_hash)
+	return 0
+end
+
+// ============================================================================
+// Scenario 3: Whirlpool (Asymmetric Partition) + HealBell + Safeguard
+// ============================================================================
+
+export function test_3_whirlpool_partition(arena: *u8, cbs: *const MwrCbTable, hash_acc: *u64): i32
+	local hp: HarnessPtrs
+	setup_harness(arena, cbs, &hp)
+	hp.cluster.target_ch2 = 14
+	hp.cluster.target_ch3 = 10
+
+	local mv: *vt.VaporMove = hp.moves
+	local k: u32 = 0
+
+	// Step 7: Asymmetric partition blocking 0 -> 1 (client -> server) while 1 -> 0 stays open
+	vt.move_init(&mv[k]); mv[k].at_step = 7; mv[k].order_idx = k; mv[k].kind = vt.MOVE_WHIRLPOOL; mv[k].target_node = 0; mv[k].param_i64 = 2; k += 1
+	// Step 18: HealBell restores 0 -> 1
+	vt.move_init(&mv[k]); mv[k].at_step = 18; mv[k].order_idx = k; mv[k].kind = vt.MOVE_HEAL_BELL; k += 1
+	// Step 22: Reverse asymmetric partition blocking 1 -> 0 (server ACKs -> client)
+	vt.move_init(&mv[k]); mv[k].at_step = 22; mv[k].order_idx = k; mv[k].kind = vt.MOVE_WHIRLPOOL; mv[k].target_node = 1; mv[k].param_i64 = 1; k += 1
+	// Step 32: HealBell restores full connectivity
+	vt.move_init(&mv[k]); mv[k].at_step = 32; mv[k].order_idx = k; mv[k].kind = vt.MOVE_HEAL_BELL; k += 1
+	// Step 60: Safeguard + Mist
+	vt.move_init(&mv[k]); mv[k].at_step = 60; mv[k].order_idx = k; mv[k].kind = vt.MOVE_SAFEGUARD; mv[k].duration_steps = 5; k += 1
+	vt.move_init(&mv[k]); mv[k].at_step = 63; mv[k].order_idx = k; mv[k].kind = vt.MOVE_MIST; k += 1
+
+	local res: vt.VaporResult
+	if veng.engine_run_steps(hp.eng, 0x574849524C504F4C, 65, mv as *const vt.VaporMove, k, &res) ~= vt.VAPOR_OK then
+		return 1
+	end
+	if res.passed ~= 1 then return 2 end
+	if hp.net.partition_dropped == 0 then return 3 end
+	if hp.cluster.srv_ch2_unique ~= 14 or hp.cluster.srv_ch3_unique ~= 10 then return 4 end
+	if hp.cluster.ch2_tx_acked ~= full_mask_for(14) or hp.cluster.ch3_tx_acked ~= full_mask_for(10) then return 5 end
+
+	hash_acc.* = vt.hash_mix_u64(hash_acc.*, res.trace_hash)
+	return 0
+end
+
+// ============================================================================
+// Scenario 4: TrickRoom (Clock Skew) + Key Ratchet + Grace Scrub + Haze
+// ============================================================================
+
+export function test_4_trick_room_rekey(arena: *u8, cbs: *const MwrCbTable, hash_acc: *u64): i32
+	local hp: HarnessPtrs
+	setup_harness(arena, cbs, &hp)
+	hp.cluster.target_ch2 = 12
+	hp.cluster.target_ch3 = 8
+	hp.cluster.send_every_step = 1
+
+	local mv: *vt.VaporMove = hp.moves
+	local k: u32 = 0
+
+	// Step 8: Skew client (node 0) forward by +1000 s (> MWR_REKEY_MAX_MS = 900 s!) -> triggers live BLAKE3 key ratchet!
+	//         Simultaneously skew server (node 1) backward by -500 s (clamps at 0 without rewinding eng.now_ns!)
+	vt.move_init(&mv[k]); mv[k].at_step = 8; mv[k].order_idx = k; mv[k].kind = vt.MOVE_TRICK_ROOM; mv[k].target_node = 0; mv[k].param_i64 = 1000000000000; k += 1
+	vt.move_init(&mv[k]); mv[k].at_step = 8; mv[k].order_idx = k; mv[k].kind = vt.MOVE_TRICK_ROOM; mv[k].target_node = 1; mv[k].param_i64 = -500000000000; k += 1
+	// Step 18: Skew server (node 1) forward by +20 s (> 5000 ms rx_key_prev grace window) -> triggers secure_zero scrub!
+	vt.move_init(&mv[k]); mv[k].at_step = 18; mv[k].order_idx = k; mv[k].kind = vt.MOVE_TRICK_ROOM; mv[k].target_node = 1; mv[k].param_i64 = 20000000000; k += 1
+	// Step 26: Haze resets all clock skews cleanly back to causal clock
+	vt.move_init(&mv[k]); mv[k].at_step = 26; mv[k].order_idx = k; mv[k].kind = vt.MOVE_HAZE; k += 1
+	// Step 45: Safeguard + Mist
+	vt.move_init(&mv[k]); mv[k].at_step = 45; mv[k].order_idx = k; mv[k].kind = vt.MOVE_SAFEGUARD; mv[k].duration_steps = 5; k += 1
+	vt.move_init(&mv[k]); mv[k].at_step = 48; mv[k].order_idx = k; mv[k].kind = vt.MOVE_MIST; k += 1
+
+	local res: vt.VaporResult
+	if veng.engine_run_steps(hp.eng, 0x545249434B524F4D, 50, mv as *const vt.VaporMove, k, &res) ~= vt.VAPOR_OK then
+		return 1
+	end
+	if res.passed ~= 1 then return 2 end
+	// Verify key ratchet promoted on both client & server and acknowledged via REKEY_COMMIT
+	if hp.cluster.cli_sess.tx_key_phase ~= 1 or hp.cluster.srv_sess.rx_key_phase ~= 1 then return 3 end
+	if hp.cluster.srv_rekey_seen == 0 or hp.cluster.rekey_commits == 0 then return 4 end
+	if hp.cluster.cli_sess.tx_rekey_pending ~= 0 then return 5 end
+	// Verify rx_key_prev was scrubbed after grace expiry
+	if hp.cluster.srv_sess.has_rx_prev ~= 0 then return 6 end
+	local z: usize = 0
+	while z < 32 do
+		if hp.cluster.srv_sess.rx_key_prev[z] ~= 0 then return 7 end
+		z += 1
+	end
+	// Verify monotonic tx_nonce never reset on rekey and all reliable channels converged
+	if hp.cluster.cli_sess.tx_nonce < 10 then return 8 end
+	if hp.cluster.srv_ch2_unique ~= 12 or hp.cluster.srv_ch3_unique ~= 8 then return 9 end
+
+	hash_acc.* = vt.hash_mix_u64(hash_acc.*, res.trace_hash)
+	return 0
+end
+
+// ============================================================================
+// Scenario 5: Automatic ddmin Shrinking of Seeded App Bug on Top of MWR1
+//             (24-move adversarial swarm -> <= 3 moves + identical trace_hash + repro.toml)
+// ============================================================================
+
+export function test_5_ddmin_shrink_mwr(arena: *u8, cbs: *const MwrCbTable, hash_acc: *u64): i32
+	local hp: HarnessPtrs
+	setup_harness(arena, cbs, &hp)
+	hp.cluster.target_ch2 = 12
+	hp.cluster.target_ch3 = 8
+	hp.cluster.app_bug_mode = 1
+	hp.cluster.send_every_step = 1
+
+	local in_moves: *vt.VaporMove = &arena[131072] as *vt.VaporMove
+	local out_moves: *vt.VaporMove = &arena[139264] as *vt.VaporMove
+	local scr_moves: *vt.VaporMove = &arena[147456] as *vt.VaporMove
+	local repro_buf: *u8 = &arena[155648]
+	local repro_moves: *vt.VaporMove = &arena[172032] as *vt.VaporMove
+
+	// Construct a 24-move adversarial swarm with Whirlpool at idx 6 and DoubleTeam at idx 13
+	local i: u32 = 0
+	while i < 24 do
+		local mv: *vt.VaporMove = &in_moves[i]
+		vt.move_init(mv)
+		mv.at_step = i + 4
+		mv.order_idx = i
+		mv.move_seed = vt.splitmix64_mix(0x4D57524255470000 + (i as u64))
+		if i == 6 then
+			// Step 10: Whirlpool partition (auto-expires after duration=3 so MWR1 resumes before DoubleTeam!)
+			mv.kind = vt.MOVE_WHIRLPOOL
+			mv.target_node = 0
+			mv.param_i64 = 2
+			mv.duration_steps = 3
+		elseif i == 13 then
+			// Step 17: DoubleTeam duplicates real encrypted MWR1 frames -> triggers seeded bug!
+			mv.kind = vt.MOVE_DOUBLE_TEAM
+			mv.intensity_pct = 100
+			mv.param_u32 = 2
+			mv.duration_steps = 5
+		else
+			local dec: u32 = i % 5
+			if dec == 0 then
+				mv.kind = vt.MOVE_SMOKESCREEN
+				mv.intensity_pct = 15
+				mv.duration_steps = 2
+			elseif dec == 1 then
+				mv.kind = vt.MOVE_CONFUSE_RAY
+				mv.intensity_pct = 25
+				mv.param_i64 = 2000000
+				mv.duration_steps = 2
+			elseif dec == 2 then
+				mv.kind = vt.MOVE_SPIKES
+				mv.intensity_pct = 20
+				mv.param_i64 = 3000000
+				mv.duration_steps = 2
+			elseif dec == 3 then
+				mv.kind = vt.MOVE_TRICK_ROOM
+				mv.target_node = 1
+				mv.param_i64 = 5000000
+				mv.duration_steps = 2
+			else
+				mv.kind = vt.MOVE_MIST
+			end
+		end
+		i += 1
+	end
+
+	local plan: vscn.VaporShrinkPlan
+	plan.in_moves = in_moves as *const vt.VaporMove
+	plan.out_moves = out_moves
+	plan.scratch_moves = scr_moves
+	plan.in_count = 24
+	plan.out_count = 0
+	plan.max_iters = 0
+	plan._pad = 0
+
+	local shrunk_res: vt.VaporResult
+	if vscn.scenario_shrink(hp.eng, 0xD00D5EED12345678, 35, &plan, &shrunk_res) ~= vt.VAPOR_OK then
+		return 1
+	end
+	if shrunk_res.passed ~= 0 then return 2 end
+	if shrunk_res.fail_kind ~= vt.FAIL_INVARIANT then return 3 end
+	if shrunk_res.fail_cap_id ~= MWR_CAP_ID then return 4 end
+	if shrunk_res.fail_inv_code ~= APP_BUG_INV_CODE then return 5 end
+	if plan.out_count == 0 or plan.out_count > 3 then return 6 end
+
+	// Emit repro.toml, re-parse via scenario_parse_toml, replay, and assert BIT-IDENTICAL trace_hash!
+	local rcfg: vscn.VaporScenarioConfig
+	vscn.scenario_config_init(&rcfg)
+	rcfg.seed = 0xD00D5EED12345678
+	rcfg.steps = 35
+	rcfg.step_ms = 1
+	local rlen: usize = vscn.scenario_format_toml(&rcfg, out_moves as *const vt.VaporMove, plan.out_count, repro_buf, 16384)
+	if rlen == 0 then return 7 end
+
+	local pcfg: vscn.VaporScenarioConfig
+	if vscn.scenario_parse_toml(repro_buf as *const u8, rlen, &pcfg, repro_moves, 32) ~= vt.VAPOR_OK then
+		return 8
+	end
+	if pcfg.move_count ~= plan.out_count then return 9 end
+
+	local replay_res: vt.VaporResult
+	if veng.engine_run_steps(hp.eng, pcfg.seed, pcfg.steps, repro_moves as *const vt.VaporMove, pcfg.move_count, &replay_res) ~= vt.VAPOR_OK then
+		return 10
+	end
+	if replay_res.passed ~= 0 then return 11 end
+	if replay_res.fail_kind ~= shrunk_res.fail_kind then return 12 end
+	if replay_res.fail_cap_id ~= shrunk_res.fail_cap_id then return 13 end
+	if replay_res.fail_inv_code ~= shrunk_res.fail_inv_code then return 14 end
+	if replay_res.trace_hash ~= shrunk_res.trace_hash then return 15 end
+
+	hash_acc.* = vt.hash_mix_u64(hash_acc.*, shrunk_res.trace_hash)
+	return 0
+end
+
+// ============================================================================
+// Scenario 6: Verify All 3 Example Declarative TOML Files Parse Cleanly
+// ============================================================================
+
+export function test_6_parse_example_one(
+	arena: *u8,
+	doc: *const u8,
+	doc_len: usize,
+	which: u32,
+	hash_acc: *u64
+): i32
+	local moves: *vt.VaporMove = arena as *vt.VaporMove
+	local cfg: vscn.VaporScenarioConfig
+
+	if vscn.scenario_parse_toml(doc, doc_len, &cfg, moves, 32) ~= vt.VAPOR_OK then
+		return 1
+	end
+	if cfg.move_count ~= 7 then
+		return 2
+	end
+	if which == 1 then
+		// examples/sandstorm_recovery.toml
+		if moves[0].kind ~= vt.MOVE_SANDSTORM or moves[1].kind ~= vt.MOVE_WHIRLPOOL or moves[2].kind ~= vt.MOVE_TRICK_ROOM then return 3 end
+		if moves[3].kind ~= vt.MOVE_HEAL_BELL or moves[4].kind ~= vt.MOVE_HAZE or moves[5].kind ~= vt.MOVE_SAFEGUARD or moves[6].kind ~= vt.MOVE_MIST then return 4 end
+	elseif which == 2 then
+		// examples/crash_recovery.toml
+		if moves[0].kind ~= vt.MOVE_WILL_O_WISP or moves[0].param_u32 ~= 2 or moves[1].kind ~= vt.MOVE_RECOVER then return 5 end
+		if moves[2].kind ~= vt.MOVE_SAFEGUARD or moves[6].kind ~= vt.MOVE_MIST then return 6 end
+	else
+		// examples/toxic_escalation.toml
+		if moves[0].kind ~= vt.MOVE_TOXIC or moves[1].kind ~= vt.MOVE_SPIKES or moves[2].kind ~= vt.MOVE_THUNDER_WAVE then return 7 end
+		if moves[3].kind ~= vt.MOVE_REFRESH or moves[4].kind ~= vt.MOVE_HEAL_BELL or moves[5].kind ~= vt.MOVE_HAZE or moves[6].kind ~= vt.MOVE_SAFEGUARD then return 8 end
+	end
+	hash_acc.* = vt.hash_mix_u64(hash_acc.*, cfg.seed ^ (cfg.move_count as u64) ^ (which as u64))
+	return 0
+end
+
+end

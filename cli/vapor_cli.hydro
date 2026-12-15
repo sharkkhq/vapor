@@ -1,0 +1,1614 @@
+// cli/vapor_cli.hydro — VAPOR Standalone Freestanding CLI
+// Subcommands: help, moves, self-test, run, shrink.
+// Zero libc, zero heap, zero float/SIMD, 100% deterministic across x86_64 and aarch64.
+
+module_version 1, 0, 0
+
+import "std/mem.asm" as smem
+import "vapor/types.asm" as vt
+import "vapor/net.asm" as vnet
+import "vapor/storage.asm" as vsto
+import "vapor/clock.asm" as vclk
+import "vapor/coverage.asm" as vcov
+import "vapor/engine.asm" as veng
+import "vapor/scenario.asm" as vscn
+import "cli/host_io.asm" as hio
+
+export const TOML_BUF_CAP: usize = 65536
+export const MAX_MOVES:    u32   = 512
+export const MAX_CAPS:     u32   = 16
+export const MAX_EVENTS:   u32   = 512
+export const NET_NODES:    u32   = 8
+export const NET_PKTS:     u32   = 256
+export const NET_PBUF_CAP: u32   = 16384
+export const STO_ENTRIES:  u32   = 128
+export const STO_DBUF_CAP: u32   = 16384
+export const CLK_NODES:    u32   = 8
+export const COV_WORDS:    u32   = 64
+export const CMD_BUF_CAP:  usize = 4096
+export const OUT_BUF_CAP:  usize = 4096
+
+export const CAP_ID_NET:   u32 = 1
+export const CAP_ID_STO:   u32 = 2
+export const CAP_ID_CLK:   u32 = 3
+export const CAP_ID_PROTO: u32 = 4
+
+export const TARGET_HEALTHY:     u32 = 0
+export const TARGET_SPLIT_BRAIN: u32 = 1
+
+export const INV_CAUSAL_REWIND: i32 = 501
+export const INV_DURABLE_LOSS:  i32 = 502
+export const INV_SPLIT_BRAIN:   i32 = 777
+
+// PC-relative callback pointer table populated by vapor_host.asm (zero relocations!)
+export struct CliCbTable
+	apply_move_fn: u64
+	step_fn:       u64
+	check_inv_fn:  u64
+	snap_hash_fn:  u64
+	reset_fn:      u64
+end
+
+const assert(sizeof(CliCbTable) == 40)
+
+// Multi-capability reference protocol state machine stepped by VaporEngine
+export struct RefProtoState
+	net:                 *vnet.VaporNet
+	sto:                 *vsto.VaporStorage
+	clk:                 *vclk.VaporClock
+	msg_sent:            u64
+	msg_delivered:       u64
+	msg_corrupt_dropped: u64
+	msg_dup_ignored:     u64
+	durable_synced:      u64
+	recovered_verified:  u64
+	last_causal_ns:      u64
+	accum:               u64
+	durable_val:         [8]u64
+	durable_committed:   [8]u32
+	needs_recover_check: [8]u32
+	last_acked_seq:      [8]u32
+	node_count:          u32
+	target_mode:         u32
+	step_count:          u32
+	next_seq:            u32
+	saw_partition:       u32
+	saw_heal_after_part: u32
+	inv_broken_code:     i32
+	_pad:                u32
+end
+
+// Caller-owned BSS workspace (zero heap!)
+export struct CliWorkspace
+	toml_in:     [65536]u8
+	toml_out:    [65536]u8
+	moves_in:    [512]vt.VaporMove
+	moves_out:   [512]vt.VaporMove
+	moves_scr:   [512]vt.VaporMove
+	caps:        [16]vt.VaporCapability
+	events:      [512]vt.VaporEvent
+	net_nodes:   [8]vnet.VaporNetNode
+	net_pkts:    [256]vnet.VaporNetPacket
+	net_pbuf:    [16384]u8
+	sto_entries: [128]vsto.VaporStorageEntry
+	sto_dbuf:    [16384]u8
+	clk_nodes:   [8]vclk.VaporClockNode
+	cov_sbits:   [64]u64
+	cov_tbits:   [64]u64
+	cmd_buf:     [4096]u8
+	out_buf:     [4096]u8
+	eng:         veng.VaporEngine
+	net:         vnet.VaporNet
+	sto:         vsto.VaporStorage
+	clk:         vclk.VaporClock
+	cov:         vcov.VaporCoverage
+	proto:       RefProtoState
+end
+
+struct OutBuf
+	buf: *u8
+	len: usize
+	cap: usize
+end
+
+region text
+
+// ============================================================================
+// Bounded String, Integer Parsing & Output Formatting Helpers
+// ============================================================================
+
+function cstr_len(s: *const u8): usize
+	if (s as u64) == 0 then
+		return 0
+	end
+	local n: usize = 0
+	while s[n] ~= 0 do
+		n += 1
+	end
+	return n
+end
+
+function cstr_eq(a: *const u8, b: *const u8): bool
+	if (a as u64) == 0 or (b as u64) == 0 then
+		return false
+	end
+	local i: usize = 0
+	while true do
+		local ca: u8 = a[i]
+		local cb: u8 = b[i]
+		if ca ~= cb then
+			return false
+		end
+		if ca == 0 then
+			return true
+		end
+		i += 1
+	end
+	return false
+end
+
+function parse_u64_cstr(s: *const u8): (u64, bool)
+	if (s as u64) == 0 or s[0] == 0 then
+		return 0, false
+	end
+	local i: usize = 0
+	local val: u64 = 0
+	// Support 0x / 0X hex prefix
+	if s[0] == ('0' as u8) and (s[1] == ('x' as u8) or s[1] == ('X' as u8)) then
+		i = 2
+		if s[i] == 0 then
+			return 0, false
+		end
+		while s[i] ~= 0 do
+			local c: u8 = s[i]
+			local d: u64 = 0
+			if c >= ('0' as u8) and c <= ('9' as u8) then
+				d = (c - ('0' as u8)) as u64
+			elseif c >= ('a' as u8) and c <= ('f' as u8) then
+				d = ((c - ('a' as u8)) + 10) as u64
+			elseif c >= ('A' as u8) and c <= ('F' as u8) then
+				d = ((c - ('A' as u8)) + 10) as u64
+			else
+				return 0, false
+			end
+			val = (val << 4) | d
+			i += 1
+		end
+		return val, true
+	end
+	while s[i] ~= 0 do
+		local c: u8 = s[i]
+		if c < ('0' as u8) or c > ('9' as u8) then
+			return 0, false
+		end
+		val = val * 10 + ((c - ('0' as u8)) as u64)
+		i += 1
+	end
+	return val, true
+end
+
+function ob_init(ob: *OutBuf, buf: *u8, cap: usize)
+	ob.buf = buf
+	ob.len = 0
+	ob.cap = cap
+end
+
+function ob_bytes(ob: *OutBuf, src: *const u8, len: usize)
+	local i: usize = 0
+	while i < len and ob.len < ob.cap do
+		ob.buf[ob.len] = src[i]
+		ob.len += 1
+		i += 1
+	end
+end
+
+function ob_cstr(ob: *OutBuf, s: *const u8)
+	ob_bytes(ob, s, cstr_len(s))
+end
+
+function ob_u64(ob: *OutBuf, val: u64)
+	local tmp: [24]u8
+	local n: usize = 0
+	local v: u64 = val
+	if v == 0 then
+		tmp[0] = '0' as u8
+		n = 1
+	else
+		while v > 0 do
+			local d: u64 = v % 10
+			tmp[n] = (('0' as u64) + d) as u8
+			n += 1
+			v = v / 10
+		end
+	end
+	while n > 0 and ob.len < ob.cap do
+		n -= 1
+		ob.buf[ob.len] = tmp[n]
+		ob.len += 1
+	end
+end
+
+function ob_i64(ob: *OutBuf, val: i64)
+	if val < 0 then
+		ob_bytes(ob, "-", 1)
+		local mag: u64 = (0 as u64) - (val as u64)
+		ob_u64(ob, mag)
+	else
+		ob_u64(ob, val as u64)
+	end
+end
+
+function ob_hex64(ob: *OutBuf, val: u64)
+	ob_bytes(ob, "0x", 2)
+	local i: u32 = 0
+	local v: u64 = val
+	while i < 16 do
+		local nib: u64 = (v >> 60) & 15
+		local ch: u8 = 0
+		if nib < 10 then
+			ch = (('0' as u64) + nib) as u8
+		else
+			ch = (('A' as u64) + (nib - 10)) as u8
+		end
+		if ob.len < ob.cap then
+			ob.buf[ob.len] = ch
+			ob.len += 1
+		end
+		v = v << 4
+		i += 1
+	end
+end
+
+function ob_flush_out(ob: *OutBuf)
+	if ob.len > 0 then
+		hio.write_stdout(ob.buf as *const u8, ob.len)
+		ob.len = 0
+	end
+end
+
+function ob_flush_err(ob: *OutBuf)
+	if ob.len > 0 then
+		hio.write_stderr(ob.buf as *const u8, ob.len)
+		ob.len = 0
+	end
+end
+
+function write_out_cstr(s: *const u8)
+	hio.write_stdout(s, cstr_len(s))
+end
+
+function write_err_cstr(s: *const u8)
+	hio.write_stderr(s, cstr_len(s))
+end
+
+// ============================================================================
+// Little-Endian Encoding Helpers for Reference Protocol Payloads
+// ============================================================================
+
+function put_u32_le(dst: *u8, v: u32)
+	dst[0] = (v & 0xFF) as u8
+	dst[1] = ((v >> 8) & 0xFF) as u8
+	dst[2] = ((v >> 16) & 0xFF) as u8
+	dst[3] = ((v >> 24) & 0xFF) as u8
+end
+
+function get_u32_le(src: *const u8): u32
+	return (src[0] as u32)
+		| ((src[1] as u32) << 8)
+		| ((src[2] as u32) << 16)
+		| ((src[3] as u32) << 24)
+end
+
+function put_u64_le(dst: *u8, v: u64)
+	put_u32_le(dst, (v & 0xFFFFFFFF) as u32)
+	put_u32_le(&dst[4], (v >> 32) as u32)
+end
+
+function get_u64_le(src: *const u8): u64
+	local lo: u64 = get_u32_le(src) as u64
+	local hi: u64 = get_u32_le(&src[4]) as u64
+	return lo | (hi << 32)
+end
+
+// ============================================================================
+// Reference Multi-Capability Protocol Callbacks (CAP_KIND_CUSTOM)
+// Drives CAP_NET + CAP_STORAGE + CAP_CLOCK together and checks invariants.
+// ============================================================================
+
+export function ref_proto_reset(eng_raw: *u8, cap_raw: *u8): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *RefProtoState = cap.user_ctx as *RefProtoState
+
+	local saved_net: *vnet.VaporNet = st.net
+	local saved_sto: *vsto.VaporStorage = st.sto
+	local saved_clk: *vclk.VaporClock = st.clk
+	local saved_nc: u32 = st.node_count
+	local saved_tm: u32 = st.target_mode
+
+	smem.zero(st as *u8, sizeof(RefProtoState))
+	st.net = saved_net
+	st.sto = saved_sto
+	st.clk = saved_clk
+	st.node_count = saved_nc
+	if st.node_count == 0 or st.node_count > NET_NODES then
+		st.node_count = 4
+	end
+	st.target_mode = saved_tm
+	return vt.VAPOR_OK
+end
+
+export function ref_proto_apply_move(eng_raw: *u8, cap_raw: *u8, mv_raw: *const u8): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *RefProtoState = cap.user_ctx as *RefProtoState
+	local mv: *const vt.VaporMove = mv_raw as *const vt.VaporMove
+
+	st.accum = vt.hash_mix_u64(st.accum, ((mv.kind as u64) << 32) | (mv.target_node as u64))
+
+	if mv.kind == vt.MOVE_RECOVER then
+		if mv.target_node == vt.NODE_ALL then
+			local i: u32 = 0
+			while i < st.node_count do
+				st.needs_recover_check[i] = 1
+				i += 1
+			end
+		elseif mv.target_node < st.node_count then
+			st.needs_recover_check[mv.target_node] = 1
+		end
+	end
+
+	// Optional planted split-brain target for `vapor shrink --target split-brain` and self-test ddmin proof
+	if st.target_mode == TARGET_SPLIT_BRAIN then
+		if mv.kind == vt.MOVE_WHIRLPOOL then
+			st.saw_partition = 1
+		elseif mv.kind == vt.MOVE_HEAL_BELL and st.saw_partition ~= 0 then
+			st.saw_heal_after_part = 1
+		end
+	end
+
+	return vt.VAPOR_OK
+end
+
+export function ref_proto_step(eng_raw: *u8, cap_raw: *u8, now_ns: u64): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *RefProtoState = cap.user_ctx as *RefProtoState
+
+	// 1. Verify causal clock monotonicity
+	if now_ns < st.last_causal_ns then
+		st.inv_broken_code = INV_CAUSAL_REWIND
+		return vt.VAPOR_OK
+	end
+	st.last_causal_ns = now_ns
+	st.step_count += 1
+
+	local nc: u32 = st.node_count
+	local src: u32 = (st.step_count - 1) % nc
+	local dst: u32 = (src + 1) % nc
+
+	// 2. Sample per-node skewed clock (CAP_CLOCK)
+	if (st.clk as u64) ~= 0 then
+		local node_t: u64 = vclk.clock_now_ns(st.clk, now_ns, src)
+		st.accum = vt.hash_mix_u64(st.accum, node_t ^ (src as u64))
+	end
+
+	// 3. Verify durable survival after Recover (CAP_STORAGE)
+	if (st.sto as u64) ~= 0 then
+		local n: u32 = 0
+		while n < nc do
+			if st.needs_recover_check[n] ~= 0 and not vsto.storage_is_crashed(st.sto, n) then
+				if st.durable_committed[n] ~= 0 then
+					local kbuf: [8]u8
+					local rlen: i32 = vsto.storage_get(st.sto, n, 1000 + (n as u64), &kbuf[0], 8)
+					if rlen ~= 8 then
+						st.inv_broken_code = INV_DURABLE_LOSS
+						return vt.VAPOR_OK
+					end
+					local got_val: u64 = get_u64_le(&kbuf[0] as *const u8)
+					if got_val ~= st.durable_val[n] then
+						st.inv_broken_code = INV_DURABLE_LOSS
+						return vt.VAPOR_OK
+					end
+					st.recovered_verified += 1
+				end
+				st.needs_recover_check[n] = 0
+			end
+			n += 1
+		end
+
+		// Write sequenced durable key-value entry on active non-crashed node
+		if not vsto.storage_is_crashed(st.sto, src) then
+			local wval: u64 = ((st.step_count as u64) << 32) | ((src as u64) << 16) | 0x5641
+			local wbuf: [8]u8
+			put_u64_le(&wbuf[0], wval)
+			local prc: i32 = vsto.storage_put(st.sto, src, 1000 + (src as u64), &wbuf[0] as *const u8, 8)
+			if prc == vt.VAPOR_OK and (st.step_count & 1) == 0 then
+				local src2: i32 = vsto.storage_sync(st.sto, src)
+				if src2 == vt.VAPOR_OK then
+					st.durable_val[src] = wval
+					st.durable_committed[src] = 1
+					st.durable_synced += 1
+				end
+			end
+		end
+	end
+
+	// 4. Send & receive checksummed sequenced packets (CAP_NET)
+	if (st.net as u64) ~= 0 then
+		if not vnet.net_node_is_crashed(st.net, src) and not vnet.net_node_is_stalled(st.net, src) then
+			st.next_seq += 1
+			local seq: u32 = st.next_seq
+			local magic: u32 = 0x56415052 // "VAPR"
+			local csum: u32 = (magic ^ seq ^ (src * 0x9E3779B1)) + 0xA5A55A5A
+			local pkt: [16]u8
+			put_u32_le(&pkt[0], magic)
+			put_u32_le(&pkt[4], seq)
+			put_u32_le(&pkt[8], src)
+			put_u32_le(&pkt[12], csum)
+			local s_rc: i32 = vnet.net_send(st.net, now_ns, src, dst, &pkt[0] as *const u8, 16)
+			if s_rc == vt.VAPOR_OK then
+				st.msg_sent += 1
+			end
+		end
+
+		// Drain ready packets via pull API
+		local meta: vnet.VaporNetPacket
+		local rx: [16]u8
+		while true do
+			local rlen: i32 = vnet.net_recv(st.net, now_ns, &meta, &rx[0], 16)
+			if rlen < 0 then
+				break
+			end
+			if rlen == 16 then
+				local r_magic: u32 = get_u32_le(&rx[0] as *const u8)
+				local r_seq: u32 = get_u32_le(&rx[4] as *const u8)
+				local r_src: u32 = get_u32_le(&rx[8] as *const u8)
+				local r_csum: u32 = get_u32_le(&rx[12] as *const u8)
+				local exp_csum: u32 = (r_magic ^ r_seq ^ (r_src * 0x9E3779B1)) + 0xA5A55A5A
+				if r_magic ~= 0x56415052 or r_csum ~= exp_csum then
+					st.msg_corrupt_dropped += 1
+				elseif (meta.flags & vnet.PKT_FLAG_DUP) ~= 0 then
+					st.msg_dup_ignored += 1
+				else
+					st.msg_delivered += 1
+					if meta.dst_node < NET_NODES then
+						st.last_acked_seq[meta.dst_node] = r_seq
+					end
+					st.accum = vt.hash_mix_u64(st.accum, ((meta.dst_node as u64) << 32) | (r_seq as u64))
+				end
+			end
+		end
+	end
+
+	return vt.VAPOR_OK
+end
+
+export function ref_proto_check_inv(eng_raw: *u8, cap_raw: *u8): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *RefProtoState = cap.user_ctx as *RefProtoState
+	if st.inv_broken_code ~= 0 then
+		return st.inv_broken_code
+	end
+	if st.target_mode == TARGET_SPLIT_BRAIN and st.saw_partition ~= 0 and st.saw_heal_after_part ~= 0 then
+		return INV_SPLIT_BRAIN
+	end
+	return vt.VAPOR_OK
+end
+
+export function ref_proto_snap_hash(eng_raw: *u8, cap_raw: *u8): u64
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *RefProtoState = cap.user_ctx as *RefProtoState
+	local h: u64 = 0x50524F54534E4150 // "PROTSNAP"
+	h = vt.hash_mix_u64(h, st.accum)
+	h = vt.hash_mix_u64(h, st.msg_sent)
+	h = vt.hash_mix_u64(h, st.msg_delivered)
+	h = vt.hash_mix_u64(h, st.msg_corrupt_dropped)
+	h = vt.hash_mix_u64(h, st.msg_dup_ignored)
+	h = vt.hash_mix_u64(h, st.durable_synced)
+	h = vt.hash_mix_u64(h, st.recovered_verified)
+	return h
+end
+
+// Wire up full multi-capability VAPOR engine in CliWorkspace
+function setup_ref_engine(ws: *CliWorkspace, cbs: *const CliCbTable, target_mode: u32, step_ms: u32)
+	vnet.net_init(&ws.net, &ws.net_nodes[0], 4, &ws.net_pkts[0], NET_PKTS)
+	vnet.net_set_payload_buf(&ws.net, &ws.net_pbuf[0], NET_PBUF_CAP as u32)
+	vnet.net_set_base_latency(&ws.net, 1000000)
+
+	vsto.storage_init(&ws.sto, &ws.sto_entries[0], STO_ENTRIES, &ws.sto_dbuf[0], STO_DBUF_CAP as u32)
+	vclk.clock_init(&ws.clk, &ws.clk_nodes[0], 4)
+	vcov.coverage_init(&ws.cov, &ws.cov_sbits[0], COV_WORDS, &ws.cov_tbits[0], COV_WORDS)
+
+	smem.zero(&ws.proto as *u8, sizeof(RefProtoState))
+	ws.proto.net = &ws.net
+	ws.proto.sto = &ws.sto
+	ws.proto.clk = &ws.clk
+	ws.proto.node_count = 4
+	ws.proto.target_mode = target_mode
+
+	veng.engine_init(&ws.eng, &ws.caps[0], MAX_CAPS, &ws.events[0], MAX_EVENTS)
+	local sms: u64 = step_ms as u64
+	if sms == 0 then sms = 1 end
+	veng.engine_set_step_dt(&ws.eng, sms * 1000000)
+	veng.engine_set_coverage(&ws.eng, &ws.cov)
+
+	veng.engine_register_net(&ws.eng, CAP_ID_NET, &ws.net)
+	veng.engine_register_storage(&ws.eng, CAP_ID_STO, &ws.sto)
+	veng.engine_register_clock(&ws.eng, CAP_ID_CLK, &ws.clk)
+
+	local cap: vt.VaporCapability
+	smem.zero(&cap as *u8, sizeof(vt.VaporCapability))
+	cap.id = CAP_ID_PROTO
+	cap.kind = vt.CAP_KIND_CUSTOM
+	cap.name_hash = 0x52454650524F544F
+	cap.user_ctx = &ws.proto as u64
+	cap.apply_move_fn = cbs.apply_move_fn
+	cap.step_fn = cbs.step_fn
+	cap.check_inv_fn = cbs.check_inv_fn
+	cap.snap_hash_fn = cbs.snap_hash_fn
+	cap.reset_fn = cbs.reset_fn
+	veng.engine_register_cap(&ws.eng, &cap)
+end
+
+// ============================================================================
+// Shell Command Wrapper for `--exec` Oracles
+// Exports VAPOR_SCENARIO="$1" and passes "$1" automatically for simple commands.
+// ============================================================================
+
+function has_shell_syntax_or_env(cmd: *const u8): bool
+	local len: usize = cstr_len(cmd)
+	local i: usize = 0
+	while i < len do
+		local c: u8 = cmd[i]
+		if c == ('$' as u8) or c == (';' as u8) or c == ('|' as u8) or c == ('&' as u8)
+			or c == ('>' as u8) or c == ('<' as u8) or c == ('(' as u8) or c == (')' as u8)
+			or c == ('`' as u8) then
+			return true
+		end
+		// Check for literal "VAPOR_SCENARIO"
+		if c == ('V' as u8) and i + 14 <= len then
+			if smem.eq(&cmd[i], "VAPOR_SCENARIO", 14) then
+				return true
+			end
+		end
+		i += 1
+	end
+	return false
+end
+
+function build_exec_wrapper(dst: *u8, cap: usize, raw_cmd: *const u8): bool
+	local ob: OutBuf
+	ob_init(&ob, dst, cap - 1)
+	ob_cstr(&ob, "VAPOR_SCENARIO=\"$1\"; export VAPOR_SCENARIO; ")
+	ob_cstr(&ob, raw_cmd)
+	if not has_shell_syntax_or_env(raw_cmd) then
+		ob_cstr(&ob, " \"$1\"")
+	end
+	if ob.len >= cap - 1 then
+		return false
+	end
+	dst[ob.len] = 0
+	return true
+end
+
+function exec_scenario_oracle(
+	ws: *CliWorkspace,
+	cfg: *const vscn.VaporScenarioConfig,
+	moves: *const vt.VaporMove,
+	move_count: u32,
+	tmp_path: *const u8,
+	raw_cmd: *const u8
+): i32
+	local flen: usize = vscn.scenario_format_toml(cfg, moves, move_count, &ws.toml_out[0], TOML_BUF_CAP)
+	if flen == 0 then
+		return -1
+	end
+	local wrc: i64 = hio.write_file(tmp_path, &ws.toml_out[0] as *const u8, flen)
+	if wrc < 0 then
+		return -1
+	end
+	if not build_exec_wrapper(&ws.cmd_buf[0], CMD_BUF_CAP, raw_cmd) then
+		return -1
+	end
+	return hio.exec_oracle(&ws.cmd_buf[0] as *const u8, tmp_path, 0 as *const u8)
+end
+
+// ============================================================================
+// Subcommand: `vapor help`
+// ============================================================================
+
+function cmd_help(): i32
+	write_out_cstr(
+		"VAPOR — Verification through Adversarial Perturbation and Operational Replay\n\n"
+	)
+	write_out_cstr("Usage:\n")
+	write_out_cstr("  vapor help\n")
+	write_out_cstr("  vapor moves\n")
+	write_out_cstr("  vapor self-test\n")
+	write_out_cstr("  vapor run <scenario.toml> [--seed N] [--seeds M] [--steps K] [--exec <cmd>] [--target split-brain] [--verbose]\n")
+	write_out_cstr("  vapor shrink <scenario.toml> [--out <repro.toml|->] [--seed N] [--steps K] [--exec <cmd>] [--target split-brain] [--verbose]\n\n")
+	write_out_cstr("Subcommands:\n")
+	write_out_cstr("  help       Show this usage summary\n")
+	write_out_cstr("  moves      List all 18 canonical Pokemon Moves plus Aromatherapy alias\n")
+	write_out_cstr("  self-test  Run built-in verification across CAP_NET, CAP_STORAGE, CAP_CLOCK, CAP_CUSTOM + ddmin shrinker\n")
+	write_out_cstr("  run        Execute a declarative scenario TOML (built-in reference harness or external --exec oracle)\n")
+	write_out_cstr("  shrink     Delta-debug (Zeller ddmin) a failing scenario TOML into a minimal counterexample\n")
+	return 0
+end
+
+// ============================================================================
+// Subcommand: `vapor moves`
+// ============================================================================
+
+function cmd_moves(): i32
+	write_out_cstr("VAPOR Canonical Pokemon Moves (18 Moves + 1 Alias)\n\n")
+	write_out_cstr("ID   Name          Kind    Description\n")
+	write_out_cstr("---  ------------  ------  ---------------------------------------------------------------\n")
+	write_out_cstr("  1  Smokescreen   cause   Packet drop / visibility loss (intensity 0..100%)\n")
+	write_out_cstr("  2  ConfuseRay    cause   Packet reorder & latency jitter (intensity, latency_ms)\n")
+	write_out_cstr("  3  DoubleTeam    cause   Packet duplication storm (intensity, copies)\n")
+	write_out_cstr("  4  TrickRoom     cause   Clock skew / time warp without rewinding causal clock (skew_ms)\n")
+	write_out_cstr("  5  Sandstorm     cause   Compound chaos: drop + reorder + dup + latency burst\n")
+	write_out_cstr("  6  Spikes        cause   Tail latency spikes (intensity, latency_ms)\n")
+	write_out_cstr("  7  ThunderWave   cause   Node stall / freeze / backpressure (target, duration)\n")
+	write_out_cstr("  8  Toxic         cause   Escalating fault intensity compounding every step (intensity)\n")
+	write_out_cstr("  9  WillOWisp     cause   Bit-flip packet corruption or power-loss crash (crash_write)\n")
+	write_out_cstr(" 10  Whirlpool     cause   Asymmetric or symmetric network partition (target, mask)\n")
+	write_out_cstr(" 11  Disable       cause   Targeted capability/syscall error injection (target, err_code)\n")
+	write_out_cstr(" 12  PerishSong    cause   Bounded countdown to forced node kill/crash (target, duration)\n")
+	write_out_cstr("101  Refresh       cure    Cure all faults on a single target node\n")
+	write_out_cstr("102  HealBell      cure    Cure all node/partition faults globally & flush delayed queues\n")
+	write_out_cstr("103  Haze          cure    Reset all global environmental fault modifiers & clock skews\n")
+	write_out_cstr("104  Safeguard     verify  Enforce all capability invariants now & arm immunity shield\n")
+	write_out_cstr("105  Recover       cure    Reboot crashed node from durable storage snapshot\n")
+	write_out_cstr("106  Mist          verify  Commit all capability snapshot_hash digests into trace_hash\n")
+	write_out_cstr("\nAliases:\n")
+	write_out_cstr("  Aromatherapy  ->  HealBell (ID 102)\n")
+	return 0
+end
+
+// ============================================================================
+// Subcommand: `vapor self-test`
+// ============================================================================
+
+function selftest_net_storage_clock(ws: *CliWorkspace): (u64, i32)
+	local acc: u64 = 0x5641505354303031 // "VAPST001"
+
+	// 1. CAP_NET: Whirlpool + HealBell + Smokescreen + Haze + DoubleTeam + WillOWisp + Spikes + Safeguard
+	vnet.net_init(&ws.net, &ws.net_nodes[0], 4, &ws.net_pkts[0], NET_PKTS)
+	vnet.net_set_payload_buf(&ws.net, &ws.net_pbuf[0], NET_PBUF_CAP as u32)
+	vnet.net_set_seed(&ws.net, 0x5641504F520001)
+	vnet.net_set_base_latency(&ws.net, 1000000)
+
+	local msg: [8]u8
+	msg[0] = 'V' as u8; msg[1] = 'A' as u8; msg[2] = 'P' as u8; msg[3] = 'O' as u8
+	msg[4] = 'R' as u8; msg[5] = 'C' as u8; msg[6] = 'L' as u8; msg[7] = 'I' as u8
+	local rx: [16]u8
+	local meta: vnet.VaporNetPacket
+	local mv: vt.VaporMove
+
+	// Asymmetric Whirlpool 0 -> 1 blocked, 1 -> 0 allowed
+	vt.move_init(&mv); mv.kind = vt.MOVE_WHIRLPOOL; mv.target_node = 0; mv.param_i64 = 2
+	vnet.net_apply_move(&ws.net, &mv)
+	if not vnet.net_is_partitioned(&ws.net, 0, 1) or vnet.net_is_partitioned(&ws.net, 1, 0) then
+		return 0, 1
+	end
+	vnet.net_send(&ws.net, 0, 0, 1, &msg[0] as *const u8, 8)
+	if ws.net.partition_dropped ~= 1 then return 0, 2 end
+
+	// HealBell cures partition
+	vt.move_init(&mv); mv.kind = vt.MOVE_HEAL_BELL
+	vnet.net_apply_move(&ws.net, &mv)
+	if vnet.net_is_partitioned(&ws.net, 0, 1) then return 0, 3 end
+
+	// WillOWisp 100% 1-bit flip
+	vt.move_init(&mv); mv.kind = vt.MOVE_WILL_O_WISP; mv.intensity_pct = 100
+	vnet.net_apply_move(&ws.net, &mv)
+	vnet.net_send(&ws.net, 1000000, 0, 1, &msg[0] as *const u8, 8)
+	local rlen: i32 = vnet.net_recv(&ws.net, 3000000, &meta, &rx[0], 16)
+	if rlen ~= 8 or (meta.flags & vnet.PKT_FLAG_CORRUPTED) == 0 then return 0, 4 end
+
+	// Haze clears WillOWisp; DoubleTeam 100% +2 copies delivers 3 packets
+	vt.move_init(&mv); mv.kind = vt.MOVE_HAZE
+	vnet.net_apply_move(&ws.net, &mv)
+	vt.move_init(&mv); mv.kind = vt.MOVE_DOUBLE_TEAM; mv.intensity_pct = 100; mv.param_u32 = 2
+	vnet.net_apply_move(&ws.net, &mv)
+	vnet.net_send(&ws.net, 4000000, 0, 1, &msg[0] as *const u8, 8)
+	local dcnt: u32 = 0
+	while vnet.net_recv(&ws.net, 8000000, &meta, &rx[0], 16) == 8 do
+		dcnt += 1
+	end
+	if dcnt ~= 3 then return 0, 5 end
+	if vnet.net_check_inv(&ws.net) ~= 0 then return 0, 6 end
+	acc = vt.hash_mix_u64(acc, vnet.net_snap_hash(&ws.net))
+
+	// 2. CAP_STORAGE: durable survival across WillOWisp crash-at-write + Recover
+	vsto.storage_init(&ws.sto, &ws.sto_entries[0], STO_ENTRIES, &ws.sto_dbuf[0], STO_DBUF_CAP as u32)
+	local dur_v: [4]u8
+	dur_v[0] = 'D' as u8; dur_v[1] = 'U' as u8; dur_v[2] = 'R' as u8; dur_v[3] = '!' as u8
+	local vol_v: [4]u8
+	vol_v[0] = 'V' as u8; vol_v[1] = 'O' as u8; vol_v[2] = 'L' as u8; vol_v[3] = '?' as u8
+	local gout: [8]u8
+
+	if vsto.storage_put(&ws.sto, 0, 1, &dur_v[0] as *const u8, 4) ~= 0 then return 0, 10 end
+	if vsto.storage_sync(&ws.sto, 0) ~= 0 then return 0, 11 end
+	if vsto.storage_put(&ws.sto, 0, 1, &vol_v[0] as *const u8, 4) ~= 0 then return 0, 12 end
+	if vsto.storage_put(&ws.sto, 0, 2, &vol_v[0] as *const u8, 4) ~= 0 then return 0, 13 end
+
+	vt.move_init(&mv); mv.kind = vt.MOVE_WILL_O_WISP; mv.target_node = 0; mv.param_u32 = 1
+	vsto.storage_apply_move(&ws.sto, &mv)
+	if vsto.storage_put(&ws.sto, 0, 3, &vol_v[0] as *const u8, 4) ~= vt.VAPOR_ERR_CRASHED then return 0, 14 end
+
+	vt.move_init(&mv); mv.kind = vt.MOVE_RECOVER; mv.target_node = 0
+	if vsto.storage_apply_move(&ws.sto, &mv) ~= 0 then return 0, 15 end
+	if vsto.storage_get(&ws.sto, 0, 1, &gout[0], 8) ~= 4 or not smem.eq(&gout[0] as *const u8, &dur_v[0] as *const u8, 4) then
+		return 0, 16
+	end
+	if vsto.storage_get(&ws.sto, 0, 2, &gout[0], 8) ~= vt.VAPOR_ERR_NOT_FOUND then return 0, 17 end
+	if vsto.storage_check_inv(&ws.sto) ~= 0 then return 0, 18 end
+	acc = vt.hash_mix_u64(acc, vsto.storage_snap_hash(&ws.sto))
+
+	// 3. CAP_CLOCK: TrickRoom skew + ThunderWave freeze + Haze reset
+	vclk.clock_init(&ws.clk, &ws.clk_nodes[0], 4)
+	vt.move_init(&mv); mv.kind = vt.MOVE_TRICK_ROOM; mv.target_node = 0; mv.param_i64 = 25000000
+	vclk.clock_apply_move(&ws.clk, &mv, 100000000)
+	vt.move_init(&mv); mv.kind = vt.MOVE_TRICK_ROOM; mv.target_node = 1; mv.param_i64 = -500000000
+	vclk.clock_apply_move(&ws.clk, &mv, 100000000)
+	if vclk.clock_now_ns(&ws.clk, 100000000, 0) ~= 125000000 then return 0, 20 end
+	if vclk.clock_now_ns(&ws.clk, 100000000, 1) ~= 0 then return 0, 21 end
+	vt.move_init(&mv); mv.kind = vt.MOVE_THUNDER_WAVE; mv.target_node = 0
+	vclk.clock_apply_move(&ws.clk, &mv, 100000000)
+	if vclk.clock_now_ns(&ws.clk, 200000000, 0) ~= 125000000 then return 0, 22 end
+	vt.move_init(&mv); mv.kind = vt.MOVE_HAZE
+	vclk.clock_apply_move(&ws.clk, &mv, 200000000)
+	if vclk.clock_now_ns(&ws.clk, 200000000, 0) ~= 200000000 then return 0, 23 end
+	acc = vt.hash_mix_u64(acc, vclk.clock_snap_hash(&ws.clk))
+
+	return acc, 0
+end
+
+function cmd_self_test(ws: *CliWorkspace, cbs: *const CliCbTable): i32
+	local ob: OutBuf
+	ob_init(&ob, &ws.out_buf[0], OUT_BUF_CAP)
+
+	// Phase 1: Built-in capabilities (CAP_NET, CAP_STORAGE, CAP_CLOCK)
+	local h1, rc1 = selftest_net_storage_clock(ws)
+	if rc1 ~= 0 then
+		ob_cstr(&ob, "[VAPOR SELF-TEST FAIL] check=builtin_caps rc=")
+		ob_i64(&ob, rc1 as i64)
+		ob_cstr(&ob, "\n")
+		ob_flush_err(&ob)
+		return 1
+	end
+
+	// Phase 2: CAP_CUSTOM + Zeller ddmin shrinker proof (32 moves -> exact 2 trigger moves + TOML round-trip)
+	setup_ref_engine(ws, cbs, TARGET_SPLIT_BRAIN, 1)
+	local i: u32 = 0
+	while i < 32 do
+		local mv: *vt.VaporMove = &ws.moves_in[i]
+		vt.move_init(mv)
+		mv.at_step = i + 1
+		mv.order_idx = i
+		mv.move_seed = vt.splitmix64_mix(0xDEADBEEF00000000 + (i as u64))
+		if i == 7 then
+			mv.kind = vt.MOVE_WHIRLPOOL
+			mv.target_node = 1
+			mv.param_i64 = 2
+		elseif i == 21 then
+			mv.kind = vt.MOVE_HEAL_BELL
+		else
+			local dec: u32 = i % 5
+			if dec == 0 then
+				mv.kind = vt.MOVE_SMOKESCREEN
+				mv.intensity_pct = 35
+			elseif dec == 1 then
+				mv.kind = vt.MOVE_CONFUSE_RAY
+				mv.intensity_pct = 40
+				mv.param_i64 = 3000000
+			elseif dec == 2 then
+				mv.kind = vt.MOVE_SPIKES
+				mv.intensity_pct = 25
+				mv.param_i64 = 5000000
+			elseif dec == 3 then
+				mv.kind = vt.MOVE_TRICK_ROOM
+				mv.target_node = 0
+				mv.param_i64 = 10000000
+			else
+				mv.kind = vt.MOVE_MIST
+			end
+		end
+		i += 1
+	end
+
+	local plan: vscn.VaporShrinkPlan
+	plan.in_moves = &ws.moves_in[0] as *const vt.VaporMove
+	plan.out_moves = &ws.moves_out[0]
+	plan.scratch_moves = &ws.moves_scr[0]
+	plan.in_count = 32
+	plan.out_count = 0
+	plan.max_iters = 0
+	plan._pad = 0
+
+	local sres: vt.VaporResult
+	local src: i32 = vscn.scenario_shrink(&ws.eng, 424242, 40, &plan, &sres)
+	if src ~= vt.VAPOR_OK or sres.passed ~= 0 or sres.fail_inv_code ~= INV_SPLIT_BRAIN or plan.out_count ~= 2 then
+		ob_cstr(&ob, "[VAPOR SELF-TEST FAIL] check=ddmin_shrink out_count=")
+		ob_u64(&ob, plan.out_count as u64)
+		ob_cstr(&ob, " fail_code=")
+		ob_i64(&ob, sres.fail_inv_code as i64)
+		ob_cstr(&ob, "\n")
+		ob_flush_err(&ob)
+		return 1
+	end
+
+	// Round-trip shrunk counterexample through TOML format + parse + deterministic replay
+	local rcfg: vscn.VaporScenarioConfig
+	vscn.scenario_config_init(&rcfg)
+	rcfg.seed = 424242
+	rcfg.steps = 40
+	rcfg.step_ms = 1
+	local flen: usize = vscn.scenario_format_toml(&rcfg, &ws.moves_out[0] as *const vt.VaporMove, plan.out_count, &ws.toml_out[0], TOML_BUF_CAP)
+	if flen == 0 then
+		write_err_cstr("[VAPOR SELF-TEST FAIL] check=toml_format\n")
+		return 1
+	end
+	local pcfg: vscn.VaporScenarioConfig
+	if vscn.scenario_parse_toml(&ws.toml_out[0] as *const u8, flen, &pcfg, &ws.moves_scr[0], MAX_MOVES) ~= vt.VAPOR_OK then
+		write_err_cstr("[VAPOR SELF-TEST FAIL] check=toml_reparse\n")
+		return 1
+	end
+	local replay_res: vt.VaporResult
+	veng.engine_run_steps(&ws.eng, pcfg.seed, pcfg.steps, &ws.moves_scr[0] as *const vt.VaporMove, pcfg.move_count, &replay_res)
+	if replay_res.passed ~= 0 or replay_res.trace_hash ~= sres.trace_hash then
+		write_err_cstr("[VAPOR SELF-TEST FAIL] check=repro_replay\n")
+		return 1
+	end
+
+	// Phase 3: Healthy multi-capability swarm run + bit-identical double-replay determinism check
+	setup_ref_engine(ws, cbs, TARGET_HEALTHY, 1)
+	local mcnt: u32 = vscn.scenario_generate_swarm(0x2026040156415052, 80, 4, &ws.moves_in[0], 32)
+	local r1: vt.VaporResult
+	local r2: vt.VaporResult
+	veng.engine_run_steps(&ws.eng, 0x2026040156415052, 80, &ws.moves_in[0] as *const vt.VaporMove, mcnt, &r1)
+	veng.engine_run_steps(&ws.eng, 0x2026040156415052, 80, &ws.moves_in[0] as *const vt.VaporMove, mcnt, &r2)
+	if r1.passed ~= 1 or r2.passed ~= 1 or r1.trace_hash ~= r2.trace_hash then
+		write_err_cstr("[VAPOR SELF-TEST FAIL] check=swarm_determinism\n")
+		return 1
+	end
+
+	local final_hash: u64 = vt.hash_mix_u64(h1, sres.trace_hash)
+	final_hash = vt.hash_mix_u64(final_hash, r1.trace_hash)
+
+	ob_cstr(&ob, "[VAPOR SELF-TEST PASS] trace_hash=")
+	ob_hex64(&ob, final_hash)
+	ob_cstr(&ob, "\n")
+	ob_flush_out(&ob)
+	return 0
+end
+
+// ============================================================================
+// Subcommand: `vapor run`
+// ============================================================================
+
+function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **const u8): i32
+	local ob: OutBuf
+	ob_init(&ob, &ws.out_buf[0], OUT_BUF_CAP)
+
+	local scenario_path: *const u8 = 0 as *const u8
+	local exec_cmd: *const u8 = 0 as *const u8
+	local has_seed: bool = false
+	local ov_seed: u64 = 0
+	local has_seeds: bool = false
+	local ov_seeds: u32 = 1
+	local has_steps: bool = false
+	local ov_steps: u32 = 100
+	local target_mode: u32 = TARGET_HEALTHY
+	local verbose: bool = false
+
+	local i: u64 = 2
+	while i < argc do
+		local arg: *const u8 = argv[i]
+		if cstr_eq(arg, "--seed") then
+			if i + 1 >= argc then
+				write_err_cstr("vapor run: --seed requires a numeric argument\n")
+				return 1
+			end
+			i += 1
+			local v, ok = parse_u64_cstr(argv[i])
+			if not ok then
+				write_err_cstr("vapor run: invalid --seed value\n")
+				return 1
+			end
+			has_seed = true
+			ov_seed = v
+		elseif cstr_eq(arg, "--seeds") then
+			if i + 1 >= argc then
+				write_err_cstr("vapor run: --seeds requires a numeric argument\n")
+				return 1
+			end
+			i += 1
+			local v, ok = parse_u64_cstr(argv[i])
+			if not ok or v == 0 then
+				write_err_cstr("vapor run: invalid --seeds value\n")
+				return 1
+			end
+			has_seeds = true
+			ov_seeds = v as u32
+		elseif cstr_eq(arg, "--steps") then
+			if i + 1 >= argc then
+				write_err_cstr("vapor run: --steps requires a numeric argument\n")
+				return 1
+			end
+			i += 1
+			local v, ok = parse_u64_cstr(argv[i])
+			if not ok then
+				write_err_cstr("vapor run: invalid --steps value\n")
+				return 1
+			end
+			has_steps = true
+			ov_steps = v as u32
+		elseif cstr_eq(arg, "--exec") then
+			if i + 1 >= argc then
+				write_err_cstr("vapor run: --exec requires a command argument\n")
+				return 1
+			end
+			i += 1
+			exec_cmd = argv[i]
+		elseif cstr_eq(arg, "--target") then
+			if i + 1 >= argc then
+				write_err_cstr("vapor run: --target requires a target name\n")
+				return 1
+			end
+			i += 1
+			if cstr_eq(argv[i], "split-brain") then
+				target_mode = TARGET_SPLIT_BRAIN
+			elseif cstr_eq(argv[i], "healthy") then
+				target_mode = TARGET_HEALTHY
+			else
+				write_err_cstr("vapor run: unknown --target (expected healthy or split-brain)\n")
+				return 1
+			end
+		elseif cstr_eq(arg, "--verbose") or cstr_eq(arg, "-v") then
+			verbose = true
+		elseif cstr_eq(arg, "--help") or cstr_eq(arg, "-h") then
+			return cmd_help()
+		elseif arg[0] == ('-' as u8) then
+			ob_cstr(&ob, "vapor run: unknown flag ")
+			ob_cstr(&ob, arg)
+			ob_cstr(&ob, "\n")
+			ob_flush_err(&ob)
+			return 1
+		else
+			scenario_path = arg
+		end
+		i += 1
+	end
+
+	if (scenario_path as u64) == 0 then
+		write_err_cstr("vapor run: missing <scenario.toml> path\n")
+		return 1
+	end
+
+	// Read scenario TOML file
+	local nread: i64 = hio.read_file(scenario_path, &ws.toml_in[0], TOML_BUF_CAP)
+	if nread < 0 then
+		ob_cstr(&ob, "vapor run: failed to read ")
+		ob_cstr(&ob, scenario_path)
+		ob_cstr(&ob, " (err=")
+		ob_i64(&ob, nread)
+		ob_cstr(&ob, ")\n")
+		ob_flush_err(&ob)
+		return 1
+	end
+
+	local cfg: vscn.VaporScenarioConfig
+	local prc: i32 = vscn.scenario_parse_toml(&ws.toml_in[0] as *const u8, nread as usize, &cfg, &ws.moves_in[0], MAX_MOVES)
+	if prc ~= vt.VAPOR_OK then
+		if prc == vt.VAPOR_ERR_FLOAT_REJECTED then
+			write_err_cstr("vapor run: TOML error: floating-point values are rejected for strict integer determinism\n")
+		else
+			ob_cstr(&ob, "vapor run: failed to parse TOML (rc=")
+			ob_i64(&ob, prc as i64)
+			ob_cstr(&ob, ")\n")
+			ob_flush_err(&ob)
+		end
+		return 1
+	end
+
+	if has_seed then cfg.seed = ov_seed end
+	if has_seeds then cfg.seeds = ov_seeds end
+	if cfg.seeds == 0 then cfg.seeds = 1 end
+	if has_steps then cfg.steps = ov_steps end
+
+	// External --exec oracle mode
+	if (exec_cmd as u64) ~= 0 then
+		local run_cfg: vscn.VaporScenarioConfig
+		smem.copy(&run_cfg as *u8, &cfg as *const u8, sizeof(vscn.VaporScenarioConfig))
+		local si: u32 = 0
+		while si < cfg.seeds do
+			run_cfg.seed = cfg.seed + (si as u64)
+			local rc: i32 = exec_scenario_oracle(ws, &run_cfg, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, "/tmp/vapor_run.toml", exec_cmd)
+			if rc ~= 0 then
+				ob_cstr(&ob, "[VAPOR FAIL] name=")
+				if cfg.name_len > 0 then
+					ob_bytes(&ob, &cfg.name[0] as *const u8, cfg.name_len as usize)
+				else
+					ob_cstr(&ob, "scenario")
+				end
+				ob_cstr(&ob, " seed=")
+				ob_u64(&ob, run_cfg.seed)
+				ob_cstr(&ob, " moves=")
+				ob_u64(&ob, cfg.move_count as u64)
+				ob_cstr(&ob, " exit_code=")
+				ob_i64(&ob, rc as i64)
+				ob_cstr(&ob, "\n")
+				ob_flush_out(&ob)
+				if rc > 0 and rc <= 255 then
+					return rc
+				end
+				return 1
+			end
+			si += 1
+		end
+
+		ob_cstr(&ob, "[VAPOR PASS] name=")
+		if cfg.name_len > 0 then
+			ob_bytes(&ob, &cfg.name[0] as *const u8, cfg.name_len as usize)
+		else
+			ob_cstr(&ob, "scenario")
+		end
+		ob_cstr(&ob, " seeds=")
+		ob_u64(&ob, cfg.seeds as u64)
+		ob_cstr(&ob, "/")
+		ob_u64(&ob, cfg.seeds as u64)
+		ob_cstr(&ob, " moves=")
+		ob_u64(&ob, cfg.move_count as u64)
+		ob_cstr(&ob, " steps=")
+		ob_u64(&ob, cfg.steps as u64)
+		ob_cstr(&ob, " exec=ok\n")
+		ob_flush_out(&ob)
+		return 0
+	end
+
+	// Built-in multi-capability reference protocol harness
+	setup_ref_engine(ws, cbs, target_mode, cfg.step_ms)
+
+	local combined_hash: u64 = 0
+	local passed_seeds: u32 = 0
+	local si: u32 = 0
+	while si < cfg.seeds do
+		local cur_seed: u64 = cfg.seed + (si as u64)
+		local res: vt.VaporResult
+		local erc: i32 = veng.engine_run_steps(&ws.eng, cur_seed, cfg.steps, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, &res)
+		if erc ~= vt.VAPOR_OK then
+			ob_cstr(&ob, "[VAPOR FAIL] engine error rc=")
+			ob_i64(&ob, erc as i64)
+			ob_cstr(&ob, "\n")
+			ob_flush_err(&ob)
+			return 1
+		end
+
+		if si == 0 then
+			combined_hash = res.trace_hash
+		else
+			combined_hash = vt.hash_mix_u64(combined_hash, res.trace_hash)
+		end
+
+		if verbose then
+			ob_cstr(&ob, "  seed=")
+			ob_u64(&ob, cur_seed)
+			ob_cstr(&ob, " steps=")
+			ob_u64(&ob, res.steps_run as u64)
+			ob_cstr(&ob, " moves=")
+			ob_u64(&ob, res.moves_applied as u64)
+			ob_cstr(&ob, " faults=")
+			ob_u64(&ob, res.faults_injected)
+			ob_cstr(&ob, " delivered=")
+			ob_u64(&ob, ws.proto.msg_delivered)
+			ob_cstr(&ob, " synced=")
+			ob_u64(&ob, ws.proto.durable_synced)
+			ob_cstr(&ob, " trace_hash=")
+			ob_hex64(&ob, res.trace_hash)
+			ob_cstr(&ob, "\n")
+			ob_flush_out(&ob)
+		end
+
+		if res.passed == 0 then
+			ob_cstr(&ob, "[VAPOR FAIL] name=")
+			if cfg.name_len > 0 then
+				ob_bytes(&ob, &cfg.name[0] as *const u8, cfg.name_len as usize)
+			else
+				ob_cstr(&ob, "scenario")
+			end
+			ob_cstr(&ob, " seed=")
+			ob_u64(&ob, cur_seed)
+			ob_cstr(&ob, " fail_kind=")
+			ob_u64(&ob, res.fail_kind as u64)
+			ob_cstr(&ob, " fail_cap=")
+			ob_u64(&ob, res.fail_cap_id as u64)
+			ob_cstr(&ob, " fail_code=")
+			ob_i64(&ob, res.fail_inv_code as i64)
+			ob_cstr(&ob, " fail_step=")
+			ob_u64(&ob, res.fail_step as u64)
+			ob_cstr(&ob, " trace_hash=")
+			ob_hex64(&ob, res.trace_hash)
+			ob_cstr(&ob, "\n")
+			ob_flush_out(&ob)
+			return 1
+		end
+		passed_seeds += 1
+		si += 1
+	end
+
+	ob_cstr(&ob, "[VAPOR PASS] name=")
+	if cfg.name_len > 0 then
+		ob_bytes(&ob, &cfg.name[0] as *const u8, cfg.name_len as usize)
+	else
+		ob_cstr(&ob, "scenario")
+	end
+	ob_cstr(&ob, " seeds=")
+	ob_u64(&ob, passed_seeds as u64)
+	ob_cstr(&ob, "/")
+	ob_u64(&ob, cfg.seeds as u64)
+	ob_cstr(&ob, " moves=")
+	ob_u64(&ob, cfg.move_count as u64)
+	ob_cstr(&ob, " steps=")
+	ob_u64(&ob, cfg.steps as u64)
+	ob_cstr(&ob, " trace_hash=")
+	ob_hex64(&ob, combined_hash)
+	ob_cstr(&ob, "\n")
+	ob_flush_out(&ob)
+	return 0
+end
+
+// ============================================================================
+// Subcommand: `vapor shrink` (External `--exec` ddmin + In-Process `scenario_shrink`)
+// ============================================================================
+
+function copy_moves_buf(dst: *vt.VaporMove, src: *const vt.VaporMove, count: u32)
+	if count > 0 then
+		smem.copy(dst as *u8, src as *const u8, (count as usize) * sizeof(vt.VaporMove))
+	end
+end
+
+function shrink_exec_ddmin(
+	ws: *CliWorkspace,
+	cfg: *const vscn.VaporScenarioConfig,
+	in_count: u32,
+	exec_cmd: *const u8,
+	verbose: bool
+): (u32, i32)
+	local tmp_cand: *const u8 = "/tmp/vapor_shrink_cand.toml"
+	local cur: *vt.VaporMove = &ws.moves_out[0]
+	local scr: *vt.VaporMove = &ws.moves_scr[0]
+
+	copy_moves_buf(cur, &ws.moves_in[0] as *const vt.VaporMove, in_count)
+	local cur_n: u32 = in_count
+
+	// Initial oracle run to establish target non-zero exit code
+	local orig_rc: i32 = exec_scenario_oracle(ws, cfg, cur as *const vt.VaporMove, cur_n, tmp_cand, exec_cmd)
+	if orig_rc <= 0 then
+		return cur_n, orig_rc
+	end
+
+	// Quick check: empty move schedule already reproduces exact failure?
+	if cur_n > 0 then
+		local rc_empty: i32 = exec_scenario_oracle(ws, cfg, scr as *const vt.VaporMove, 0, tmp_cand, exec_cmd)
+		if rc_empty == orig_rc then
+			return 0, orig_rc
+		end
+	end
+
+	// Pass 1: Classic Zeller ddmin (chunks + complements)
+	local gran: u32 = 2
+	while cur_n > 1 do
+		if gran > cur_n then
+			gran = cur_n
+		end
+		local reduced: bool = false
+
+		// 1a. Try single chunks (subsets)
+		local ci: u32 = 0
+		while ci < gran do
+			local lo: u32 = (ci * cur_n) / gran
+			local hi: u32 = ((ci + 1) * cur_n) / gran
+			local clen: u32 = hi - lo
+			if clen > 0 and clen < cur_n then
+				copy_moves_buf(scr, &cur[lo] as *const vt.VaporMove, clen)
+				local rc: i32 = exec_scenario_oracle(ws, cfg, scr as *const vt.VaporMove, clen, tmp_cand, exec_cmd)
+				if rc == orig_rc then
+					copy_moves_buf(cur, scr as *const vt.VaporMove, clen)
+					cur_n = clen
+					gran = 2
+					reduced = true
+					if verbose then
+						local ob: OutBuf
+						ob_init(&ob, &ws.out_buf[0], OUT_BUF_CAP)
+						ob_cstr(&ob, "  ddmin subset -> ")
+						ob_u64(&ob, cur_n as u64)
+						ob_cstr(&ob, " moves\n")
+						ob_flush_err(&ob)
+					end
+					break
+				end
+			end
+			ci += 1
+		end
+		if reduced then
+			continue
+		end
+
+		// 1b. Try complements (removing chunk ci)
+		ci = 0
+		while ci < gran do
+			local lo: u32 = (ci * cur_n) / gran
+			local hi: u32 = ((ci + 1) * cur_n) / gran
+			local comp_n: u32 = cur_n - (hi - lo)
+			if comp_n > 0 and comp_n < cur_n then
+				if lo > 0 then
+					copy_moves_buf(scr, cur as *const vt.VaporMove, lo)
+				end
+				if hi < cur_n then
+					copy_moves_buf(&scr[lo], &cur[hi] as *const vt.VaporMove, cur_n - hi)
+				end
+				local rc: i32 = exec_scenario_oracle(ws, cfg, scr as *const vt.VaporMove, comp_n, tmp_cand, exec_cmd)
+				if rc == orig_rc then
+					copy_moves_buf(cur, scr as *const vt.VaporMove, comp_n)
+					cur_n = comp_n
+					if gran > 2 then
+						gran -= 1
+					else
+						gran = 2
+					end
+					reduced = true
+					if verbose then
+						local ob: OutBuf
+						ob_init(&ob, &ws.out_buf[0], OUT_BUF_CAP)
+						ob_cstr(&ob, "  ddmin complement -> ")
+						ob_u64(&ob, cur_n as u64)
+						ob_cstr(&ob, " moves\n")
+						ob_flush_err(&ob)
+					end
+					break
+				end
+			end
+			ci += 1
+		end
+		if reduced then
+			continue
+		end
+
+		if gran < cur_n then
+			gran = gran * 2
+			if gran > cur_n then
+				gran = cur_n
+			end
+		else
+			break
+		end
+	end
+
+	// Pass 2: Pair-aware deletion for coupled (cause, cure) decoys
+	local pair_progress: bool = true
+	while pair_progress and cur_n > 2 do
+		pair_progress = false
+		local i: u32 = 0
+		while i < cur_n and not pair_progress do
+			local j: u32 = i + 1
+			while j < cur_n do
+				local out_k: u32 = 0
+				local m: u32 = 0
+				while m < cur_n do
+					if m ~= i and m ~= j then
+						smem.copy(&scr[out_k] as *u8, &cur[m] as *const u8, sizeof(vt.VaporMove))
+						out_k += 1
+					end
+					m += 1
+				end
+				local rc: i32 = exec_scenario_oracle(ws, cfg, scr as *const vt.VaporMove, out_k, tmp_cand, exec_cmd)
+				if rc == orig_rc then
+					copy_moves_buf(cur, scr as *const vt.VaporMove, out_k)
+					cur_n = out_k
+					pair_progress = true
+					break
+				end
+				j += 1
+			end
+			i += 1
+		end
+	end
+
+	// Final verification run on minimized schedule
+	local verify_rc: i32 = exec_scenario_oracle(ws, cfg, cur as *const vt.VaporMove, cur_n, tmp_cand, exec_cmd)
+	if verify_rc ~= orig_rc then
+		return cur_n, -1
+	end
+	return cur_n, orig_rc
+end
+
+function cmd_shrink(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **const u8): i32
+	local ob: OutBuf
+	ob_init(&ob, &ws.out_buf[0], OUT_BUF_CAP)
+
+	local scenario_path: *const u8 = 0 as *const u8
+	local out_path: *const u8 = "repro.toml"
+	local exec_cmd: *const u8 = 0 as *const u8
+	local has_seed: bool = false
+	local ov_seed: u64 = 0
+	local has_steps: bool = false
+	local ov_steps: u32 = 100
+	local target_mode: u32 = TARGET_HEALTHY
+	local verbose: bool = false
+
+	local i: u64 = 2
+	while i < argc do
+		local arg: *const u8 = argv[i]
+		if cstr_eq(arg, "--out") or cstr_eq(arg, "-o") then
+			if i + 1 >= argc then
+				write_err_cstr("vapor shrink: --out requires a file path (or - for stdout)\n")
+				return 1
+			end
+			i += 1
+			out_path = argv[i]
+		elseif cstr_eq(arg, "--seed") then
+			if i + 1 >= argc then
+				write_err_cstr("vapor shrink: --seed requires a numeric argument\n")
+				return 1
+			end
+			i += 1
+			local v, ok = parse_u64_cstr(argv[i])
+			if not ok then
+				write_err_cstr("vapor shrink: invalid --seed value\n")
+				return 1
+			end
+			has_seed = true
+			ov_seed = v
+		elseif cstr_eq(arg, "--steps") then
+			if i + 1 >= argc then
+				write_err_cstr("vapor shrink: --steps requires a numeric argument\n")
+				return 1
+			end
+			i += 1
+			local v, ok = parse_u64_cstr(argv[i])
+			if not ok then
+				write_err_cstr("vapor shrink: invalid --steps value\n")
+				return 1
+			end
+			has_steps = true
+			ov_steps = v as u32
+		elseif cstr_eq(arg, "--exec") then
+			if i + 1 >= argc then
+				write_err_cstr("vapor shrink: --exec requires a command argument\n")
+				return 1
+			end
+			i += 1
+			exec_cmd = argv[i]
+		elseif cstr_eq(arg, "--target") then
+			if i + 1 >= argc then
+				write_err_cstr("vapor shrink: --target requires a target name\n")
+				return 1
+			end
+			i += 1
+			if cstr_eq(argv[i], "split-brain") then
+				target_mode = TARGET_SPLIT_BRAIN
+			elseif cstr_eq(argv[i], "healthy") then
+				target_mode = TARGET_HEALTHY
+			else
+				write_err_cstr("vapor shrink: unknown --target (expected healthy or split-brain)\n")
+				return 1
+			end
+		elseif cstr_eq(arg, "--verbose") or cstr_eq(arg, "-v") then
+			verbose = true
+		elseif cstr_eq(arg, "--help") or cstr_eq(arg, "-h") then
+			return cmd_help()
+		elseif arg[0] == ('-' as u8) then
+			ob_cstr(&ob, "vapor shrink: unknown flag ")
+			ob_cstr(&ob, arg)
+			ob_cstr(&ob, "\n")
+			ob_flush_err(&ob)
+			return 1
+		else
+			scenario_path = arg
+		end
+		i += 1
+	end
+
+	if (scenario_path as u64) == 0 then
+		write_err_cstr("vapor shrink: missing <scenario.toml> path\n")
+		return 1
+	end
+
+	local nread: i64 = hio.read_file(scenario_path, &ws.toml_in[0], TOML_BUF_CAP)
+	if nread < 0 then
+		ob_cstr(&ob, "vapor shrink: failed to read ")
+		ob_cstr(&ob, scenario_path)
+		ob_cstr(&ob, " (err=")
+		ob_i64(&ob, nread)
+		ob_cstr(&ob, ")\n")
+		ob_flush_err(&ob)
+		return 1
+	end
+
+	local cfg: vscn.VaporScenarioConfig
+	local prc: i32 = vscn.scenario_parse_toml(&ws.toml_in[0] as *const u8, nread as usize, &cfg, &ws.moves_in[0], MAX_MOVES)
+	if prc ~= vt.VAPOR_OK then
+		if prc == vt.VAPOR_ERR_FLOAT_REJECTED then
+			write_err_cstr("vapor shrink: TOML error: floating-point values are rejected\n")
+		else
+			ob_cstr(&ob, "vapor shrink: failed to parse TOML (rc=")
+			ob_i64(&ob, prc as i64)
+			ob_cstr(&ob, ")\n")
+			ob_flush_err(&ob)
+		end
+		return 1
+	end
+
+	if has_seed then cfg.seed = ov_seed end
+	if has_steps then cfg.steps = ov_steps end
+
+	local to_stdout: bool = cstr_eq(out_path, "-")
+
+	// Mode A: External --exec ddmin shrinker
+	if (exec_cmd as u64) ~= 0 then
+		local min_n, exit_rc = shrink_exec_ddmin(ws, &cfg, cfg.move_count, exec_cmd, verbose)
+		if exit_rc < 0 then
+			write_err_cstr("[VAPOR SHRINK FAIL] external oracle execution failed or non-deterministic\n")
+			return 1
+		end
+		if exit_rc == 0 then
+			write_out_cstr("[VAPOR SHRINK] scenario already passes (exit_code=0); nothing to shrink\n")
+			return 0
+		end
+
+		local flen: usize = vscn.scenario_format_toml(&cfg, &ws.moves_out[0] as *const vt.VaporMove, min_n, &ws.toml_out[0], TOML_BUF_CAP)
+		if flen == 0 then
+			write_err_cstr("[VAPOR SHRINK FAIL] failed to format minimal TOML\n")
+			return 1
+		end
+
+		if to_stdout then
+			hio.write_stdout(&ws.toml_out[0] as *const u8, flen)
+			ob_cstr(&ob, "[VAPOR SHRINK PASS] original=")
+			ob_u64(&ob, cfg.move_count as u64)
+			ob_cstr(&ob, " minimal=")
+			ob_u64(&ob, min_n as u64)
+			ob_cstr(&ob, " exit_code=")
+			ob_i64(&ob, exit_rc as i64)
+			ob_cstr(&ob, " out=stdout\n")
+			ob_flush_err(&ob)
+		else
+			local wrc: i64 = hio.write_file(out_path, &ws.toml_out[0] as *const u8, flen)
+			if wrc < 0 then
+				ob_cstr(&ob, "[VAPOR SHRINK FAIL] failed to write ")
+				ob_cstr(&ob, out_path)
+				ob_cstr(&ob, "\n")
+				ob_flush_err(&ob)
+				return 1
+			end
+			ob_cstr(&ob, "[VAPOR SHRINK PASS] original=")
+			ob_u64(&ob, cfg.move_count as u64)
+			ob_cstr(&ob, " minimal=")
+			ob_u64(&ob, min_n as u64)
+			ob_cstr(&ob, " exit_code=")
+			ob_i64(&ob, exit_rc as i64)
+			ob_cstr(&ob, " out=")
+			ob_cstr(&ob, out_path)
+			ob_cstr(&ob, "\n")
+			ob_flush_out(&ob)
+		end
+		return 0
+	end
+
+	// Mode B: In-process scenario_shrink over built-in reference harness
+	setup_ref_engine(ws, cbs, target_mode, cfg.step_ms)
+
+	local plan: vscn.VaporShrinkPlan
+	plan.in_moves = &ws.moves_in[0] as *const vt.VaporMove
+	plan.out_moves = &ws.moves_out[0]
+	plan.scratch_moves = &ws.moves_scr[0]
+	plan.in_count = cfg.move_count
+	plan.out_count = 0
+	plan.max_iters = 0
+	plan._pad = 0
+
+	local sres: vt.VaporResult
+	local src: i32 = vscn.scenario_shrink(&ws.eng, cfg.seed, cfg.steps, &plan, &sres)
+	if src ~= vt.VAPOR_OK then
+		ob_cstr(&ob, "[VAPOR SHRINK FAIL] scenario_shrink error rc=")
+		ob_i64(&ob, src as i64)
+		ob_cstr(&ob, "\n")
+		ob_flush_err(&ob)
+		return 1
+	end
+
+	if sres.passed ~= 0 then
+		write_out_cstr("[VAPOR SHRINK] scenario passes under selected target; nothing to shrink\n")
+		return 0
+	end
+
+	local flen: usize = vscn.scenario_format_toml(&cfg, &ws.moves_out[0] as *const vt.VaporMove, plan.out_count, &ws.toml_out[0], TOML_BUF_CAP)
+	if flen == 0 then
+		write_err_cstr("[VAPOR SHRINK FAIL] failed to format repro TOML\n")
+		return 1
+	end
+
+	if to_stdout then
+		hio.write_stdout(&ws.toml_out[0] as *const u8, flen)
+		ob_cstr(&ob, "[VAPOR SHRINK PASS] original=")
+		ob_u64(&ob, cfg.move_count as u64)
+		ob_cstr(&ob, " minimal=")
+		ob_u64(&ob, plan.out_count as u64)
+		ob_cstr(&ob, " fail_code=")
+		ob_i64(&ob, sres.fail_inv_code as i64)
+		ob_cstr(&ob, " trace_hash=")
+		ob_hex64(&ob, sres.trace_hash)
+		ob_cstr(&ob, " out=stdout\n")
+		ob_flush_err(&ob)
+	else
+		local wrc: i64 = hio.write_file(out_path, &ws.toml_out[0] as *const u8, flen)
+		if wrc < 0 then
+			ob_cstr(&ob, "[VAPOR SHRINK FAIL] failed to write ")
+			ob_cstr(&ob, out_path)
+			ob_cstr(&ob, "\n")
+			ob_flush_err(&ob)
+			return 1
+		end
+		ob_cstr(&ob, "[VAPOR SHRINK PASS] original=")
+		ob_u64(&ob, cfg.move_count as u64)
+		ob_cstr(&ob, " minimal=")
+		ob_u64(&ob, plan.out_count as u64)
+		ob_cstr(&ob, " fail_code=")
+		ob_i64(&ob, sres.fail_inv_code as i64)
+		ob_cstr(&ob, " trace_hash=")
+		ob_hex64(&ob, sres.trace_hash)
+		ob_cstr(&ob, " out=")
+		ob_cstr(&ob, out_path)
+		ob_cstr(&ob, "\n")
+		ob_flush_out(&ob)
+	end
+	return 0
+end
+
+// ============================================================================
+// Top-Level CLI Dispatcher Entry Point
+// ============================================================================
+
+export function cli_main(
+	argc: u64,
+	argv: **const u8,
+	envp: **const u8,
+	ws: *CliWorkspace,
+	cbs: *const CliCbTable
+): i32
+	hio.set_envp(envp)
+
+	if argc < 2 then
+		return cmd_help()
+	end
+
+	local cmd: *const u8 = argv[1]
+	if cstr_eq(cmd, "help") or cstr_eq(cmd, "--help") or cstr_eq(cmd, "-h") then
+		return cmd_help()
+	elseif cstr_eq(cmd, "moves") then
+		return cmd_moves()
+	elseif cstr_eq(cmd, "self-test") then
+		return cmd_self_test(ws, cbs)
+	elseif cstr_eq(cmd, "run") then
+		return cmd_run(ws, cbs, argc, argv)
+	elseif cstr_eq(cmd, "shrink") then
+		return cmd_shrink(ws, cbs, argc, argv)
+	end
+
+	local ob: OutBuf
+	ob_init(&ob, &ws.out_buf[0], OUT_BUF_CAP)
+	ob_cstr(&ob, "vapor: unknown command '")
+	ob_cstr(&ob, cmd)
+	ob_cstr(&ob, "' (run 'vapor help' for usage)\n")
+	ob_flush_err(&ob)
+	return 1
+end
+
+end

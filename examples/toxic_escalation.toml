@@ -1,0 +1,53 @@
+# VAPOR Example Scenario: Escalating Fault Degradation & Targeted Healing
+# Combines compounding Toxic packet loss, ThunderWave node stalls, and Spikes tail latency,
+# cured first per-node with Refresh, then globally via Aromatherapy (HealBell alias) + Safeguard.
+
+[vapor]
+name = "toxic_escalation"
+seed = 424242
+seeds = 1
+steps = 70
+step_ms = 2
+shrink = true
+
+[[move]]
+at_step = 3
+name = "Toxic"
+target = "all"
+intensity = 8
+duration = 25
+
+[[move]]
+at_step = 8
+name = "Spikes"
+target = "all"
+intensity = 40
+latency_ms = 15
+duration = 20
+
+[[move]]
+at_step = 12
+name = "ThunderWave"
+target = 0
+duration = 6
+
+[[move]]
+at_step = 20
+name = "Refresh"
+target = 0
+
+[[move]]
+at_step = 32
+name = "Aromatherapy"
+target = "all"
+
+[[move]]
+at_step = 36
+name = "Haze"
+target = "all"
+
+[[move]]
+at_step = 55
+name = "Safeguard"
+target = "all"
+duration = 10
