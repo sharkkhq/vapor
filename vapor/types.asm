@@ -177,21 +177,6 @@ assert VaporResult.final_now_ns == 40
 assert VaporResult.seed == 48
 assert VaporResult.faults_injected == 56
 
-if_abi win64_x64
-    contract rotl64
-        inputs    abi.arg0, abi.arg1
-        outputs   abi.ret0
-        clobbers  abi.volatile_gp, flags
-        stack_net 0
-    end
-else
-contract rotl64
-    inputs    abi.arg0, abi.arg1
-    outputs   abi.ret0
-    clobbers  abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5, abi.ret0, abi.ret1, abi.t0, abi.t1, flags
-    stack_net 0
-end
-end
 // hydro: function splitmix64_mix(x: u64): u64
 if_abi win64_x64
     contract splitmix64_mix
@@ -465,82 +450,9 @@ contract move_is_cure
 end
 end
 region text
-align 4
-rotl64:
-    do
-        let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
-        let r0 @ abi.ret0, r1 @ abi.ret1
-        let t0 @ abi.t0, t1 @ abi.t1
-        let r_s0 @ abi.s0, r_s1 @ abi.s1
-        frame save abi.s0, abi.s1, locals(e0: u64, e1: u64), align 16
-            r_s0 := a0
-            r_s1 := a1
-            t0 := r_s0
-            t1 := r_s1
-            t1 &= 63
-            if t1 >=u 32 then
-                t0 <<= 32
-                t1 -= 32
-            end
-            if t1 >=u 16 then
-                t0 <<= 16
-                t1 -= 16
-            end
-            if t1 >=u 8 then
-                t0 <<= 8
-                t1 -= 8
-            end
-            if t1 >=u 4 then
-                t0 <<= 4
-                t1 -= 4
-            end
-            if t1 >=u 2 then
-                t0 <<= 2
-                t1 -= 2
-            end
-            if t1 >=u 1 then
-                t0 <<= 1
-            end
-            mem64[stack + frame.e0] = t0
-            t0 := r_s0
-            mem64[stack + frame.e1] = t0
-            t0 = 64
-            t0 -= r_s1
-            t1 := t0
-            t0 = mem64[stack + frame.e1]
-            t1 &= 63
-            if t1 >=u 32 then
-                t0 >>= 32
-                t1 -= 32
-            end
-            if t1 >=u 16 then
-                t0 >>= 16
-                t1 -= 16
-            end
-            if t1 >=u 8 then
-                t0 >>= 8
-                t1 -= 8
-            end
-            if t1 >=u 4 then
-                t0 >>= 4
-                t1 -= 4
-            end
-            if t1 >=u 2 then
-                t0 >>= 2
-                t1 -= 2
-            end
-            if t1 >=u 1 then
-                t0 >>= 1
-            end
-            t1 := t0
-            t0 = mem64[stack + frame.e0]
-            t0 |= t1
-            r0 := t0
-        .ret:
-        end
-        ret
-    end
-
+// @hydro-local splitmix64_mix x u64 types.hydro 200 1 1 0 8 7
+// @hydro-local splitmix64_mix z u64 types.hydro 201 1 0 0 8 6
+// @loc types.hydro:200
 align 4
 splitmix64_mix:
     do
@@ -550,10 +462,12 @@ splitmix64_mix:
         let r_s0 @ abi.s0, r_s1 @ abi.s1
         frame save abi.s0, abi.s1, locals(e0: u64), align 16
             r_s1 := a0
+        // @loc types.hydro:201
             t0 := r_s1
             movi @t1, 11400714819323198485
             t0 += t1
             r_s0 := t0
+        // @loc types.hydro:202
             t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 := r_s0
@@ -564,6 +478,7 @@ splitmix64_mix:
             movi @t1, 13787848793156543929
             t0 *= t1
             r_s0 := t0
+        // @loc types.hydro:203
             t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 := r_s0
@@ -574,6 +489,7 @@ splitmix64_mix:
             movi @t1, 10723151780598845931
             t0 *= t1
             r_s0 := t0
+        // @loc types.hydro:204
             t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 := r_s0
@@ -587,6 +503,10 @@ splitmix64_mix:
         ret
     end
 
+// @hydro-local splitmix64_next state *u64 types.hydro 207 1 1 0 8 7
+// @hydro-local splitmix64_next s u64 types.hydro 208 1 2 0 8 6
+// @hydro-local splitmix64_next z u64 types.hydro 210 1 0 0 8 6
+// @loc types.hydro:207
 align 4
 splitmix64_next:
     do
@@ -596,13 +516,17 @@ splitmix64_next:
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
         frame save abi.s0, abi.s1, abi.s2, locals(e0: u64), align 16
             r_s1 := a0
+        // @loc types.hydro:208
             t0 = mem64[r_s1]
             movi @t1, 11400714819323198485
             t0 += t1
             r_s2 := t0
+        // @loc types.hydro:209
             t0 := r_s2
             mem64[r_s1] = t0
+        // @loc types.hydro:210
             r_s0 := r_s2
+        // @loc types.hydro:211
             t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 := r_s0
@@ -613,6 +537,7 @@ splitmix64_next:
             movi @t1, 13787848793156543929
             t0 *= t1
             r_s0 := t0
+        // @loc types.hydro:212
             t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 := r_s0
@@ -623,6 +548,7 @@ splitmix64_next:
             movi @t1, 10723151780598845931
             t0 *= t1
             r_s0 := t0
+        // @loc types.hydro:213
             t0 := r_s0
             mem64[stack + frame.e0] = t0
             t0 := r_s0
@@ -636,6 +562,10 @@ splitmix64_next:
         ret
     end
 
+// @hydro-local rng_seed rng *VaporRng types.hydro 216 1 0 0 8 7
+// @hydro-local rng_seed seed u64 types.hydro 216 1 1 0 8 7
+// @hydro-local rng_seed sm u64 types.hydro 217 0 0 0 8 2
+// @loc types.hydro:216
 align 4
 rng_seed:
     do
@@ -646,28 +576,34 @@ rng_seed:
         frame save abi.lr, abi.s0, abi.s1, locals(l2: u64, e0: u64), align 16
             r_s0 := a0
             r_s1 := a1
+        // @loc types.hydro:217
             t0 := r_s1
             mem64[stack + frame.l2] = t0
+        // @loc types.hydro:218
             addr_stack @t0, frame.l2
             a0 := t0
             invoke splitmix64_next
             t0 := r0
             mem64[r_s0] = t0
+        // @loc types.hydro:219
             addr_stack @t0, frame.l2
             a0 := t0
             invoke splitmix64_next
             t0 := r0
             mem64[r_s0 + 8] = t0
+        // @loc types.hydro:220
             addr_stack @t0, frame.l2
             a0 := t0
             invoke splitmix64_next
             t0 := r0
             mem64[r_s0 + 16] = t0
+        // @loc types.hydro:221
             addr_stack @t0, frame.l2
             a0 := t0
             invoke splitmix64_next
             t0 := r0
             mem64[r_s0 + 24] = t0
+        // @loc types.hydro:223
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
             t0 = mem64[r_s0 + 8]
@@ -685,6 +621,7 @@ rng_seed:
             t0 = mem64[stack + frame.e0]
             t0 |= t1
             if t0 == 0 then
+        // @loc types.hydro:224
             movi @t0, 11400714819323198485
             mem64[r_s0] = t0
             end
@@ -693,6 +630,12 @@ rng_seed:
         ret
     end
 
+// @hydro-local rng_derive rng *VaporRng types.hydro 228 1 1 0 8 7
+// @hydro-local rng_derive master_seed u64 types.hydro 228 1 2 0 8 7
+// @hydro-local rng_derive domain u64 types.hydro 228 1 3 0 8 7
+// @hydro-local rng_derive id u64 types.hydro 228 1 4 0 8 7
+// @hydro-local rng_derive h u64 types.hydro 229 1 0 0 8 6
+// @loc types.hydro:228
 align 4
 rng_derive:
     do
@@ -705,18 +648,21 @@ rng_derive:
             r_s2 := a1
             r_s3 := a2
             r_s4 := a3
+        // @loc types.hydro:229
             t0 := r_s2
             t0 ~= r_s3
             a0 := t0
             invoke splitmix64_mix
             t0 := r0
             r_s0 := t0
+        // @loc types.hydro:230
             t0 := r_s0
             t0 ~= r_s4
             a0 := t0
             invoke splitmix64_mix
             t0 := r0
             r_s0 := t0
+        // @loc types.hydro:231
             a0 := r_s1
             a1 := r_s0
             invoke rng_seed
@@ -725,6 +671,10 @@ rng_derive:
         ret
     end
 
+// @hydro-local rng_next_u64 rng *VaporRng types.hydro 234 1 0 0 8 7
+// @hydro-local rng_next_u64 result u64 types.hydro 235 1 1 0 8 6
+// @hydro-local rng_next_u64 t u64 types.hydro 236 1 2 0 8 6
+// @loc types.hydro:234
 align 4
 rng_next_u64:
     do
@@ -732,21 +682,21 @@ rng_next_u64:
         let r0 @ abi.ret0, r1 @ abi.ret1
         let t0 @ abi.t0, t1 @ abi.t1
         let r_s0 @ abi.s0, r_s1 @ abi.s1, r_s2 @ abi.s2
-        frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(e0: u64, e1: u64), align 16
+        frame save abi.s0, abi.s1, abi.s2, locals(e0: u64, e1: u64), align 16
             r_s0 := a0
+        // @loc types.hydro:235
             t0 = mem64[r_s0 + 8]
             t1 = 5
             t0 *= t1
-            a0 := t0
-            a1 = 7
-            invoke rotl64
-            t0 := r0
+            t0 = rol64(t0, 7)
             t1 = 9
             t0 *= t1
             r_s1 := t0
+        // @loc types.hydro:236
             t0 = mem64[r_s0 + 8]
             t0 <<= 17
             r_s2 := t0
+        // @loc types.hydro:237
             t0 = mem64[r_s0 + 16]
             mem64[stack + frame.e0] = t0
             t0 = mem64[r_s0]
@@ -754,6 +704,7 @@ rng_next_u64:
             t0 = mem64[stack + frame.e0]
             t0 ~= t1
             mem64[r_s0 + 16] = t0
+        // @loc types.hydro:238
             t0 = mem64[r_s0 + 24]
             mem64[stack + frame.e0] = t0
             t0 = mem64[r_s0 + 8]
@@ -761,6 +712,7 @@ rng_next_u64:
             t0 = mem64[stack + frame.e0]
             t0 ~= t1
             mem64[r_s0 + 24] = t0
+        // @loc types.hydro:239
             t0 = mem64[r_s0 + 8]
             mem64[stack + frame.e0] = t0
             t0 = mem64[r_s0 + 16]
@@ -768,6 +720,7 @@ rng_next_u64:
             t0 = mem64[stack + frame.e0]
             t0 ~= t1
             mem64[r_s0 + 8] = t0
+        // @loc types.hydro:240
             t0 = mem64[r_s0]
             mem64[stack + frame.e0] = t0
             t0 = mem64[r_s0 + 24]
@@ -775,15 +728,15 @@ rng_next_u64:
             t0 = mem64[stack + frame.e0]
             t0 ~= t1
             mem64[r_s0] = t0
+        // @loc types.hydro:241
             t0 = mem64[r_s0 + 16]
             t0 ~= r_s2
             mem64[r_s0 + 16] = t0
+        // @loc types.hydro:242
             t0 = mem64[r_s0 + 24]
-            a0 := t0
-            a1 = 45
-            invoke rotl64
-            t0 := r0
+            t0 = rol64(t0, 45)
             mem64[r_s0 + 24] = t0
+        // @loc types.hydro:243
             t0 := r_s1
             r0 := t0
         .ret:
@@ -791,6 +744,9 @@ rng_next_u64:
         ret
     end
 
+// @hydro-local rng_range rng *VaporRng types.hydro 246 1 1 0 8 7
+// @hydro-local rng_range bound u64 types.hydro 246 1 0 0 8 7
+// @loc types.hydro:246
 align 4
 rng_range:
     do
@@ -801,11 +757,14 @@ rng_range:
         frame save abi.lr, abi.s0, abi.s1, align 16
             r_s1 := a0
             r_s0 := a1
+        // @loc types.hydro:247
             if r_s0 <=u 1 then
+        // @loc types.hydro:248
             t0 = 0
             r0 := t0
             goto .ret
             end
+        // @loc types.hydro:250
             a0 := r_s1
             invoke rng_next_u64
             t0 := r0
@@ -829,6 +788,9 @@ rng_range:
         ret
     end
 
+// @hydro-local rng_chance_pct rng *VaporRng types.hydro 253 1 1 0 8 7
+// @hydro-local rng_chance_pct pct u32 types.hydro 253 1 0 0 4 7
+// @loc types.hydro:253
 align 4
 rng_chance_pct:
     do
@@ -840,16 +802,21 @@ rng_chance_pct:
             r_s1 := a0
             r_s0 := a1
             r_s0:32 := r_s0:32
+        // @loc types.hydro:254
             if r_s0 == 0 then
+        // @loc types.hydro:255
             t0 = 0
             r0 := t0
             goto .ret
             end
+        // @loc types.hydro:257
             if r_s0 >=u 100 then
+        // @loc types.hydro:258
             t0 = 1
             r0 := t0
             goto .ret
             end
+        // @loc types.hydro:260
             a0 := r_s1
             invoke rng_next_u64
             t0 := r0
@@ -882,6 +849,10 @@ rng_chance_pct:
         ret
     end
 
+// @hydro-local hash_mix_u64 acc u64 types.hydro 263 1 0 0 8 7
+// @hydro-local hash_mix_u64 val u64 types.hydro 263 1 1 0 8 7
+// @hydro-local hash_mix_u64 m u64 types.hydro 264 1 2 0 8 6
+// @loc types.hydro:263
 align 4
 hash_mix_u64:
     do
@@ -892,6 +863,7 @@ hash_mix_u64:
         frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
             r_s0 := a0
             r_s1 := a1
+        // @loc types.hydro:264
             t0 := r_s1
             movi @t1, 11400714819323198485
             t0 ~= t1
@@ -899,6 +871,7 @@ hash_mix_u64:
             invoke splitmix64_mix
             t0 := r0
             r_s2 := t0
+        // @loc types.hydro:265
             t0 := r_s0
             t0 ~= r_s2
             a0 := t0
@@ -908,6 +881,11 @@ hash_mix_u64:
         ret
     end
 
+// @hydro-local hash_bytes data const*u8 types.hydro 268 1 3 0 8 7
+// @hydro-local hash_bytes len usize types.hydro 268 1 2 0 8 7
+// @hydro-local hash_bytes h u64 types.hydro 269 1 1 0 8 6
+// @hydro-local hash_bytes i usize types.hydro 270 1 0 0 8 6
+// @loc types.hydro:268
 align 4
 hash_bytes:
     do
@@ -918,12 +896,16 @@ hash_bytes:
         frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(e0: u64), align 16
             r_s3 := a0
             r_s2 := a1
+        // @loc types.hydro:269
             movi @r_s1, 14695981039346656037
+        // @loc types.hydro:270
             r_s0 = 0
+        // @loc types.hydro:271
             .L0:
             if r_s0 >=u r_s2 then
                 goto .L1
             end
+        // @loc types.hydro:272
             t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 = mem8[r_s3 + r_s0]
@@ -933,9 +915,11 @@ hash_bytes:
             movi @t1, 1099511628211
             t0 *= t1
             r_s1 := t0
+        // @loc types.hydro:273
             r_s0 += 1
             goto .L0
             .L1:
+        // @loc types.hydro:275
             t0 := r_s1
             mem64[stack + frame.e0] = t0
             t0 := r_s2
@@ -949,6 +933,10 @@ hash_bytes:
         ret
     end
 
+// @hydro-local sat_add_u32 a u32 types.hydro 278 1 0 0 4 7
+// @hydro-local sat_add_u32 b u32 types.hydro 278 1 1 0 4 7
+// @hydro-local sat_add_u32 max_u32 u32 types.hydro 279 1 2 0 4 6
+// @loc types.hydro:278
 align 4
 sat_add_u32:
     do
@@ -961,15 +949,19 @@ sat_add_u32:
             r_s0:32 := r_s0:32
             r_s1 := a1
             r_s1:32 := r_s1:32
+        // @loc types.hydro:279
             movi @r_s2, 4294967295
+        // @loc types.hydro:280
             t0 := r_s2
             t0 -= r_s1
             t0:32 := t0:32
             if r_s0 >u t0 then
+        // @loc types.hydro:281
             t0 := r_s2
             r0 := t0
             goto .ret
             end
+        // @loc types.hydro:283
             t0 := r_s0
             t0 += r_s1
             t0:32 := t0:32
@@ -979,6 +971,10 @@ sat_add_u32:
         ret
     end
 
+// @hydro-local sat_add_u64 a u64 types.hydro 286 1 0 0 8 7
+// @hydro-local sat_add_u64 b u64 types.hydro 286 1 1 0 8 7
+// @hydro-local sat_add_u64 max_u64 u64 types.hydro 287 1 2 0 8 6
+// @loc types.hydro:286
 align 4
 sat_add_u64:
     do
@@ -989,14 +985,18 @@ sat_add_u64:
         frame save abi.s0, abi.s1, abi.s2, locals(e0: u64), align 16
             r_s0 := a0
             r_s1 := a1
+        // @loc types.hydro:287
             movi @r_s2, 18446744073709551615
+        // @loc types.hydro:288
             t0 := r_s2
             t0 -= r_s1
             if r_s0 >u t0 then
+        // @loc types.hydro:289
             t0 := r_s2
             r0 := t0
             goto .ret
             end
+        // @loc types.hydro:291
             t0 := r_s0
             t0 += r_s1
             r0 := t0
@@ -1005,6 +1005,10 @@ sat_add_u64:
         ret
     end
 
+// @hydro-local sat_mul_u64 a u64 types.hydro 294 1 0 0 8 7
+// @hydro-local sat_mul_u64 b u64 types.hydro 294 1 1 0 8 7
+// @hydro-local sat_mul_u64 max_u64 u64 types.hydro 298 1 2 0 8 6
+// @loc types.hydro:294
 align 4
 sat_mul_u64:
     do
@@ -1015,6 +1019,7 @@ sat_mul_u64:
         frame save abi.s0, abi.s1, abi.s2, locals(e0: u64), align 16
             r_s0 := a0
             r_s1 := a1
+        // @loc types.hydro:295
             if r_s0 == 0 then
                 goto .L3
             end
@@ -1022,11 +1027,14 @@ sat_mul_u64:
                 goto .L2
             end
             .L3:
+        // @loc types.hydro:296
             t0 = 0
             r0 := t0
             goto .ret
             .L2:
+        // @loc types.hydro:298
             movi @r_s2, 18446744073709551615
+        // @loc types.hydro:299
             t0 := r_s2
             t1 := r_s1
             if t1 == 0 then
@@ -1042,10 +1050,12 @@ sat_mul_u64:
                 end
             end
             if r_s0 >u t0 then
+        // @loc types.hydro:300
             t0 := r_s2
             r0 := t0
             goto .ret
             end
+        // @loc types.hydro:302
             t0 := r_s0
             t0 *= r_s1
             r0 := t0
@@ -1054,6 +1064,11 @@ sat_mul_u64:
         ret
     end
 
+// @hydro-local sat_add_i64 a i64 types.hydro 305 1 1 0 8 7
+// @hydro-local sat_add_i64 b i64 types.hydro 305 1 0 0 8 7
+// @hydro-local sat_add_i64 max_i64 i64 types.hydro 306 1 2 0 8 6
+// @hydro-local sat_add_i64 min_i64 i64 types.hydro 307 1 3 0 8 6
+// @loc types.hydro:305
 align 4
 sat_add_i64:
     do
@@ -1064,9 +1079,12 @@ sat_add_i64:
         frame save abi.s0, abi.s1, abi.s2, abi.s3, locals(e0: u64), align 16
             r_s1 := a0
             r_s0 := a1
+        // @loc types.hydro:306
             movi @r_s2, 9223372036854775807
+        // @loc types.hydro:307
             movi @t0, 9223372036854775808
             r_s3 := t0
+        // @loc types.hydro:308
             if r_s0 <=s 0 then
                 goto .L4
             end
@@ -1075,10 +1093,12 @@ sat_add_i64:
             if r_s1 <=s t0 then
                 goto .L4
             end
+        // @loc types.hydro:309
             t0 := r_s2
             r0 := t0
             goto .ret
             .L4:
+        // @loc types.hydro:311
             if r_s0 >=s 0 then
                 goto .L5
             end
@@ -1087,10 +1107,12 @@ sat_add_i64:
             if r_s1 >=s t0 then
                 goto .L5
             end
+        // @loc types.hydro:312
             t0 := r_s3
             r0 := t0
             goto .ret
             .L5:
+        // @loc types.hydro:314
             t0 := r_s1
             t0 += r_s0
             r0 := t0
@@ -1099,6 +1121,10 @@ sat_add_i64:
         ret
     end
 
+// @hydro-local sat_add_u64_i64 base u64 types.hydro 317 1 0 0 8 7
+// @hydro-local sat_add_u64_i64 delta i64 types.hydro 317 1 1 0 8 7
+// @hydro-local sat_add_u64_i64 mag u64 types.hydro 322 1 2 0 8 6
+// @loc types.hydro:317
 align 4
 sat_add_u64_i64:
     do
@@ -1109,13 +1135,16 @@ sat_add_u64_i64:
         frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(e0: u64), align 16
             r_s0 := a0
             r_s1 := a1
+        // @loc types.hydro:318
             if r_s1 >=s 0 then
+        // @loc types.hydro:319
             a0 := r_s0
             t0 := r_s1
             a1 := t0
             invoke sat_add_u64
             goto .ret
             end
+        // @loc types.hydro:322
             t0 = 0
             mem64[stack + frame.e0] = t0
             t0 := r_s1
@@ -1123,11 +1152,14 @@ sat_add_u64_i64:
             t0 = mem64[stack + frame.e0]
             t0 -= t1
             r_s2 := t0
+        // @loc types.hydro:323
             if r_s2 >=u r_s0 then
+        // @loc types.hydro:324
             t0 = 0
             r0 := t0
             goto .ret
             end
+        // @loc types.hydro:326
             t0 := r_s0
             t0 -= r_s2
             r0 := t0
@@ -1136,6 +1168,8 @@ sat_add_u64_i64:
         ret
     end
 
+// @hydro-local move_init mv *VaporMove types.hydro 329 1 0 0 8 7
+// @loc types.hydro:329
 align 4
 move_init:
     do
@@ -1145,30 +1179,43 @@ move_init:
         let r_s0 @ abi.s0
         frame save abi.s0, locals(e0: u64), align 16
             r_s0 := a0
+        // @loc types.hydro:330
             t0 = 0
             mem32[r_s0] = t0
+        // @loc types.hydro:331
             t0 = 0
             mem32[r_s0 + 4] = t0
+        // @loc types.hydro:332
             t0 = 0
             mem32[r_s0 + 8] = t0
+        // @loc types.hydro:333
             t0 = 0
             mem32[r_s0 + 12] = t0
+        // @loc types.hydro:334
             movi @t0, 4294967295
             mem32[r_s0 + 16] = t0
+        // @loc types.hydro:335
             t0 = 0
             mem32[r_s0 + 20] = t0
+        // @loc types.hydro:336
             t0 = 0
             mem32[r_s0 + 24] = t0
+        // @loc types.hydro:337
             t0 = 0
             mem32[r_s0 + 28] = t0
+        // @loc types.hydro:338
             t0 = 0
             mem64[r_s0 + 32] = t0
+        // @loc types.hydro:339
             t0 = 0
             mem64[r_s0 + 40] = t0
+        // @loc types.hydro:340
             t0 = 0
             mem32[r_s0 + 48] = t0
+        // @loc types.hydro:341
             t0 = 0
             mem32[r_s0 + 52] = t0
+        // @loc types.hydro:342
             t0 = 0
             mem64[r_s0 + 56] = t0
         .ret:
@@ -1176,6 +1223,8 @@ move_init:
         ret
     end
 
+// @hydro-local move_is_cause kind u32 types.hydro 345 1 0 0 4 7
+// @loc types.hydro:345
 align 4
 move_is_cause:
     do
@@ -1186,6 +1235,7 @@ move_is_cause:
         frame save abi.s0, align 16
             r_s0 := a0
             r_s0:32 := r_s0:32
+        // @loc types.hydro:346
             t0 := r_s0
             t1 = 1
             if t0 >=u t1 then
@@ -1210,6 +1260,8 @@ move_is_cause:
         ret
     end
 
+// @hydro-local move_is_cure kind u32 types.hydro 349 1 0 0 4 7
+// @loc types.hydro:349
 align 4
 move_is_cure:
     do
@@ -1220,6 +1272,7 @@ move_is_cure:
         frame save abi.s0, align 16
             r_s0 := a0
             r_s0:32 := r_s0:32
+        // @loc types.hydro:350
             t0 := r_s0
             t1 = 101
             if t0 >=u t1 then
@@ -1247,6 +1300,6 @@ move_is_cure:
 end
 
 // @hydro-provenance v1
-// @hydro-tool ver=0.1.0 commit=dev blake3=5abb370a78a4aa33746612c852d2134ac341ed4f0044608e4f542262660ee4b0 target=portable
-// @hydro-input kind=hydro path=types.hydro ver=1.0.0 blake3=f2d682215c0be8207a2454ddca86eba0f7a604c832db1be67b0fbe8566771b28
+// @hydro-tool ver=0.1.0 commit=dev blake3=d9e24c3fe22b5a2cd8949d4e905677b3c94edb9b5f4b4eb693619ac75e0aa362 target=portable
+// @hydro-input kind=hydro path=types.hydro ver=1.0.0 blake3=b88ebf8cfe1de69aee6d865823a1ebbc4c0ab8ecbd81d79c2acc3224794ca549
 // @hydro-provenance-end
