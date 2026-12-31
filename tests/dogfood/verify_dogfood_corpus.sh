@@ -27,7 +27,7 @@ compare() {
     echo "PASS: $* (rc=$a)"
 }
 
-shopt -s nullglob
+shopt -s nullglob dotglob
 tomls=("$CORPUS_DIR"/*.toml)
 replays=("$CORPUS_DIR"/*.ggr)
 if (( ${#tomls[@]} + ${#replays[@]} == 0 )); then

@@ -58,6 +58,7 @@ static vapor_scenario_config_t scenario(const uint32_t path[DEPTH], vapor_move_t
         gengar_move_init(&m[i]);
         m[i].kind = VAPOR_MOVE_SPIKES;
         m[i].at_step = i + 1;
+        m[i].target_node = 0;
         m[i].move_seed = cfg.seed + i;
         m[i].order_idx = i;
     }
@@ -312,6 +313,245 @@ static void shrink(const uint32_t path[DEPTH], repro_t *repro) {
     }
 }
 
+static void emit(const char *dir, const char *name, const void *data, size_t len) {
+    size_t size = strlen(dir) + strlen(name) + 2;
+    char *path = malloc(size);
+    CHECK(path);
+    snprintf(path, size, "%s/%s", dir, name);
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(data, 1, len, f) != len || fclose(f)) {
+        perror(path);
+        exit(1);
+    }
+    free(path);
+}
+
+enum format { REPLAY, KERNEL, ENV, COVERAGE, EXPLORER };
+
+typedef struct {
+    gengar_kernel_t kernel;
+    gengar_cap_slot_t caps[2];
+    gengar_event_slot_t slots[4];
+    uint32_t heap[4];
+    gengar_fault_scope_t faults[2];
+    uint64_t cursor;
+    gengar_sim_env_t env;
+    run_t run;
+} destination_t;
+
+static void populate(destination_t *d, unsigned seed) {
+    memset(d, 0, sizeof(*d));
+    gengar_kernel_buffers_t bufs = { .struct_size = sizeof(bufs), .abi_version = GENGAR_CAP_ABI_VERSION,
+        .caps = d->caps, .cap_cap = COUNT(d->caps), .event_slots = d->slots,
+        .event_heap = d->heap, .event_cap = COUNT(d->heap),
+        .faults = d->faults, .fault_cap = COUNT(d->faults) };
+    OK(gengar_kernel_init(&d->kernel, &bufs));
+    OK(gengar_kernel_set_sim_version(&d->kernel, GENGAR_SIM_VERSION_GENGAR_V2));
+    OK(gengar_kernel_reset(&d->kernel, seed));
+    d->cursor = seed;
+    gengar_sim_env_init(&d->env, seed);
+    gengar_sim_env_set_time(&d->env, seed * 1000000, seed);
+    gengar_explore_config_t cfg = config(GENGAR_EXPLORE_STRAT_SCHED_ENUM);
+    cfg.prune_mode = GENGAR_EXPLORE_PRUNE_EXACT_EVIDENCE;
+    init(&d->run, cfg);
+    advance(&d->run, seed, 0);
+    CHECK(d->run.exp.corpus_len && d->run.exp.visited_len && d->run.exp.frontier_len);
+}
+
+static int load(enum format fmt, destination_t *d, const uint8_t *p, size_t n) {
+    gengar_ggr_decode_out_t out = {0};
+    switch (fmt) {
+    case REPLAY: return gengar_ggr_decode(p, n, &out);
+    case KERNEL: return gengar_ckpt_kernel_load(&d->kernel, p, n, &d->cursor);
+    case ENV: return gengar_ckpt_env_load(&d->env, p, n);
+    case COVERAGE: return gengar_cov_v2_deserialize(&d->run.cov, p, n);
+    case EXPLORER: return gengar_explore_state_load(&d->run.exp, p, n);
+    }
+    abort();
+}
+
+/* GGR v1 hashes the header prefix and payload separately. Keep the checksum
+ * valid for structural errors so they reach the section parser. */
+static void rehash_ggr(uint8_t *p, size_t n) {
+    uint64_t h = gengar_hash_mix_u64(0x4747523148415348ULL, gengar_hash_bytes(p, 56));
+    h = gengar_hash_mix_u64(h, n - 64);
+    h = gengar_hash_mix_u64(h, gengar_hash_bytes(p + 64, n - 64));
+    memcpy(p + 56, &h, sizeof(h));
+}
+
+static void malformed(enum format fmt, const uint8_t *wire, size_t len) {
+    /* Wire offsets, not native struct offsets. GCOV uses word counts for
+     * lengths; GEXP stores opaque flags and validates its strategy instead. */
+    static const struct {
+        const char *magic;
+        size_t header, hash, flags, length, count;
+    } layout[] = {
+        [REPLAY]   = { "GGR\0", 64, 56, 16, 48, 52 },
+        [KERNEL]   = { "GCKP", 48, 32, 12, 16, 20 },
+        [ENV]      = { "GCKP", 48, 32, 12, 16, 20 },
+        [COVERAGE] = { "GCOV", 48, 40, 36, 8, 20 },
+        [EXPLORER] = { "GEXP", 216, 208, 8, 204, 192 }
+    };
+    size_t header = layout[fmt].header;
+    CHECK(len > header && !memcmp(wire, layout[fmt].magic, 4));
+    destination_t dst, before;
+    populate(&dst, 2);
+    memcpy(&before, &dst, sizeof(dst));
+    uint8_t *bad = malloc(2 * len);
+    CHECK(bad);
+    vapor_rng_t rng;
+    gengar_rng_seed(&rng, 0x475247 + fmt);
+    for (unsigned i = 0; i < 256 * scale; ++i) {
+        size_t n = len;
+        memcpy(bad, wire, n);
+        uint64_t r = gengar_rng_next_u64(&rng);
+        uint8_t bit = 1u << ((r >> 32) & 7);
+        switch (i % 10) {
+        case 0: bad[r % 4] ^= bit; break;
+        case 1: bad[4] ^= bit; break;
+        case 2: memset(bad + layout[fmt].flags, 0xff, 4); break;
+        case 3: memset(bad + layout[fmt].length, 0xff, 4); break;
+        case 4:
+            memset(bad + layout[fmt].count, 0xff, 4);
+            if (fmt == REPLAY) rehash_ggr(bad, n);
+            break;
+        case 5: bad[layout[fmt].hash + r % 8] ^= bit; break;
+        case 6: n = i == 6 ? 0 : i == 16 ? len - 1 : r % len; break;
+        case 7: {
+            size_t extra = len - header;
+            memcpy(bad + n, wire + header, extra);
+            n += extra;
+            if (fmt == REPLAY) {
+                uint32_t payload = n - header;
+                memcpy(bad + 48, &payload, sizeof(payload));
+                bad[52] *= 2;
+                rehash_ggr(bad, n);
+            }
+            break;
+        }
+        case 8:
+            if (fmt == REPLAY) {
+                memset(bad + header + 4, 0xff, 4);
+                rehash_ggr(bad, n);
+                break;
+            }
+            /* fall through */
+        default: bad[header + r % (len - header)] ^= bit; break;
+        }
+        int rc = load(fmt, &dst, bad, n);
+        if (rc == GENGAR_OK || memcmp(&dst, &before, sizeof(dst))) {
+            fprintf(stderr, "%.4s format %d case %u: rc=%d, rejected input must leave state intact\n",
+                    layout[fmt].magic, fmt, i, rc);
+            exit(1);
+        }
+    }
+    free(bad);
+    OK(load(fmt, &dst, wire, len));
+    CHECK(fmt == REPLAY || memcmp(&dst, &before, sizeof(dst)));
+}
+
+static void state_formats(void) {
+    destination_t src, dst;
+    populate(&src, 7);
+    populate(&dst, 2);
+    size_t cap, n;
+    OK(gengar_ckpt_kernel_size(&src.kernel, 0, &cap));
+    uint8_t *buf = malloc(cap);
+    CHECK(buf);
+    OK(gengar_ckpt_kernel_save(&src.kernel, src.cursor, buf, cap, &n));
+    malformed(KERNEL, buf, n);
+    OK(load(KERNEL, &dst, buf, n));
+    CHECK(dst.cursor == src.cursor);
+    free(buf);
+
+    OK(gengar_ckpt_env_size(&src.env, &cap));
+    buf = malloc(cap);
+    CHECK(buf);
+    OK(gengar_ckpt_env_save(&src.env, buf, cap, &n));
+    malformed(ENV, buf, n);
+    OK(load(ENV, &dst, buf, n));
+    CHECK(gengar_sim_env_snap_hash(&src.env) == gengar_sim_env_snap_hash(&dst.env));
+    free(buf);
+
+    cap = gengar_cov_v2_serialized_size(&src.run.cov);
+    buf = malloc(cap);
+    CHECK(buf);
+    OK(gengar_cov_v2_serialize(&src.run.cov, buf, cap, &n));
+    malformed(COVERAGE, buf, n);
+    OK(load(COVERAGE, &dst, buf, n));
+    CHECK(!memcmp(src.run.bits, dst.run.bits, sizeof(src.run.bits)));
+    free(buf);
+
+    cap = gengar_explore_state_serialized_size(&src.run.exp);
+    buf = malloc(cap);
+    CHECK(buf);
+    OK(gengar_explore_state_save(&src.run.exp, buf, cap, &n));
+    malformed(EXPLORER, buf, n);
+    free(buf);
+}
+
+static void replay(const repro_t *repro, const char *dir) {
+    /* Translate the minimized overlap to runnable indices: both reads,
+     * then finish the first transfer before committing the stale debit. */
+    const unsigned schedule[] = {0, 1, 0, 0, 0, 0};
+    gengar_ggr_record_t records[COUNT(schedule)], decoded[COUNT(schedule)];
+    gengar_ggr_recorder_t recorder;
+    gengar_ggr_recorder_init(&recorder, records, COUNT(records));
+    const vapor_result_t *r = &repro->result;
+    for (unsigned i = 0; i < COUNT(schedule); ++i) {
+        gengar_ggr_record_t rec = { .step = i, .now_ns = i * 1000000,
+            .rec_kind = GGR_REC_OP_DECISION, .cap_id = BANK, .node_id = VAPOR_NODE_ALL,
+            .op_kind = 4, .action_or_status = schedule[i], .arg0 = i, .digest = r->trace_hash };
+        CHECK(gengar_ggr_recorder_emit(&recorder, &rec) == i + 1);
+    }
+    gengar_ggr_cap_entry_t cap = { BANK, GENGAR_CAP_KIND_SCHEDULER, 1, GENGAR_CAP_ABI_VERSION, 0 };
+    gengar_ggr_bundle_t bundle = {
+        .hdr = { .artifact_kind = GGR_ARTIFACT_COUNTEREXAMPLE, .seed = 42,
+            .sim_version = GENGAR_SIM_VERSION_GENGAR_V2, .steps = r->steps_run, .step_dt_ns = 1000000 },
+        .scenario_ptr = repro->toml, .scenario_len = repro->len, .caps_ptr = &cap, .cap_count = 1,
+        .decisions_ptr = records, .decision_count = COUNT(records), .has_result = 1,
+        .result = { .passed = r->passed, .fail_kind = r->fail_kind, .fail_cap_id = r->fail_cap_id,
+            .fail_inv_code = r->fail_inv_code, .fail_step = r->fail_step, .steps_done = COUNT(records),
+            .trace_hash = r->trace_hash, .moves_applied = r->moves_applied }
+    };
+    size_t size = gengar_ggr_encoded_size(&bundle), n;
+    uint8_t *wire = malloc(size);
+    CHECK(wire);
+    OK(gengar_ggr_encode(&bundle, wire, size, &n));
+    CHECK(n == size);
+    uint8_t scenario_buf[sizeof(repro->toml)];
+    gengar_ggr_decode_out_t out = { .decisions_buf = decoded, .decision_cap = COUNT(decoded),
+        .scenario_buf = scenario_buf, .scenario_cap = sizeof(scenario_buf) };
+    OK(gengar_ggr_decode(wire, n, &out));
+    CHECK(out.scenario_len == repro->len && !memcmp(scenario_buf, repro->toml, repro->len));
+    CHECK(out.has_result && out.result.trace_hash == r->trace_hash && out.decision_count == COUNT(records));
+    gengar_ggr_replayer_t rep;
+    gengar_ggr_replayer_init(&rep, decoded, out.decision_count);
+    for (unsigned i = 0; i < COUNT(records); ++i) OK(gengar_ggr_replayer_consume(&rep, &records[i]));
+    OK(gengar_ggr_replayer_finish(&rep, &out.result, &bundle.result));
+    records[1].action_or_status ^= 1;
+    gengar_ggr_divergence_t div;
+    CHECK(gengar_ggr_compare_traces(decoded, out.decision_count, records, COUNT(records), &div)
+          == GENGAR_ERR_DIVERGENCE);
+    CHECK(div.record_idx == 1 && div.kind == GGR_DIV_ACTION_MISMATCH);
+    uint8_t text[2048];
+    size_t used = gengar_ggr_explain_divergence(&div, 1, text, sizeof(text) - 1);
+    CHECK(used && used < sizeof(text));
+    text[used] = 0;
+    CHECK(strstr((char *)text, "\"record_idx\":1,") && strstr((char *)text, "action_mismatch"));
+    used = gengar_ggr_explain_timeline(decoded, out.decision_count, &out.result, 1, text, sizeof(text) - 1);
+    CHECK(used && used < sizeof(text));
+    text[used] = 0;
+    CHECK(strstr((char *)text, "\"passed\":0") && strstr((char *)text, "\"fail_inv_code\":3001"));
+    malformed(REPLAY, wire, n);
+    if (dir) {
+        CHECK(mkdir(dir, 0777) == 0 || errno == EEXIST);
+        emit(dir, "bank_buggy.toml", repro->toml, repro->len);
+        emit(dir, "bank_buggy.ggr", wire, n);
+    }
+    free(wire);
+}
+
 int main(int argc, char **argv) {
     const char *budget = getenv("DOGFOOD_BUDGET");
     if (budget && !strcmp(budget, "deep")) scale = 8;
@@ -322,5 +562,8 @@ int main(int argc, char **argv) {
     explore(path);
     shrink(path, &repro);
     puts("H6: exploration, resume, merge and shrink passed");
+    state_formats();
+    replay(&repro, argc == 3 ? argv[2] : NULL);
+    puts("H5: GGR, GCKP, GCOV, GEXP and bank canary passed");
     return 0;
 }
