@@ -171,7 +171,8 @@ end
 export function gengar_gen_mutate_scenario(scn: *vch.GengarGenScenario, moves: *vt.VaporMove, move_count: *u32, moves_cap: u32, cfg: *const vch.GengarGenConfig, rng: *vt.VaporRng): i32
 	allocations none
 	syscalls none
-	return vch.gen_mutate_scenario(scn, moves, move_count, moves_cap, cfg, rng, 0 as *vch.GengarGenResult)
+	local res: vch.GengarGenResult
+	return vch.gen_mutate_scenario(scn, moves, move_count, moves_cap, cfg, rng, &res)
 end
 
 // ---- Deterministic Exploration Engine ----

@@ -164,24 +164,24 @@ Use the [Sapphire 2.0 migration guide](https://github.com/sharkkhq/sapphire/blob
 
 ### Deterministic search
 
-- [ ] Introduce choice points for runnable tasks, eligible deliveries, fault policies and application inputs. Enumerate alternatives by stable identity; preserve mandatory causal ordering and fixed-step defaults.
-- [ ] Implement `gengar explore` with seed sweeps, deterministic schedule enumeration and checkpoint-based branching. Expose caller-selected limits for work, depth, memory and virtual time; report the stop reason and unexplored frontier.
-- [ ] Persist and resume the frontier, generator streams and corpus metadata. Verify interrupted and uninterrupted searches visit the same choices under the same strategy and budget.
-- [ ] Extend `src/coverage.hydro` with useful state, transition, operation and invariant coverage. Separate feedback used by the search from simulation state and version the coverage schema.
-- [ ] Generate valid scenarios from capability declarations and move metadata. Mutate timing, targets, ordering, fault combinations and application inputs while preserving references and required preconditions.
-- [ ] Retain interesting inputs in a reproducible corpus. Deduplicate by failure identity and comparable state evidence; do not treat a coverage hash collision as proof of equivalent states.
-- [ ] Compare any pruning strategy with exhaustive enumeration on small models. Document assumptions and label incomplete exploration honestly; reserve exhaustive claims for fully visited finite spaces.
-- [ ] Partition searches across workers with independent state, deterministic work IDs and stable result merging. Compare single-worker and parallel findings for the same logical search budget.
-- [ ] Route discoveries through M4 replay and shrinking. Save a standalone reproducer before reporting a confirmed failure; classify divergent replays separately.
+- [x] Introduce choice points for runnable tasks, eligible deliveries, fault policies and application inputs. Enumerate alternatives by stable identity; preserve mandatory causal ordering and fixed-step defaults.
+- [x] Implement `gengar explore` with seed sweeps, deterministic schedule enumeration and checkpoint-based branching. Expose caller-selected limits for work, depth, memory and virtual time; report the stop reason and unexplored frontier.
+- [x] Persist and resume the frontier, generator streams and corpus metadata. Verify interrupted and uninterrupted searches visit the same choices under the same strategy and budget.
+- [x] Extend `src/coverage.hydro` with useful state, transition, operation and invariant coverage. Separate feedback used by the search from simulation state and version the coverage schema.
+- [x] Generate valid scenarios from capability declarations and move metadata. Mutate timing, targets, ordering, fault combinations and application inputs while preserving references and required preconditions.
+- [x] Retain interesting inputs in a reproducible corpus. Deduplicate by failure identity and comparable state evidence; do not treat a coverage hash collision as proof of equivalent states.
+- [x] Compare any pruning strategy with exhaustive enumeration on small models. Document assumptions and label incomplete exploration honestly; reserve exhaustive claims for fully visited finite spaces.
+- [x] Partition searches across workers with independent state, deterministic work IDs and stable result merging. Compare single-worker and parallel findings for the same logical search budget.
+- [x] Route discoveries through M4 replay and shrinking. Save a standalone reproducer before reporting a confirmed failure; classify divergent replays separately.
 
 ### Developer workflow and release
 
-- [ ] Finish `gengar check`, `run`, `replay`, `explain`, `shrink` and `explore` help, examples, exit statuses and structured output. Make `check` validate configuration, capability references and sizing without executing the application.
-- [ ] Publish a Hydro package example, a static/shared C example and binding guidance for Rust and Go. Verify callback lifetime, handle ownership and reset behavior across repeated episodes.
-- [ ] Add pinned integration runs for Multiwire and a Ruby OS EXE1 service harness. Keep a self-contained example available when downstream projects are absent; make required integration jobs fail on unexpected skips.
-- [ ] Add a small model with a known interleaving failure and a corrected implementation. Show discovery, explanation, shrinking and regression replay in a complete tutorial.
-- [ ] Run short deterministic corpus replays per change and larger scheduled campaigns. Retain newly confirmed regressions, toolchain versions and performance trends; distinguish coverage growth from test success.
-- [ ] Revisit M0 measurements for fixed-step operation, idle skipping, hook overhead, checkpoint size, restore cost and executions per second. Document tradeoffs and investigate regressions using comparable workloads.
-- [ ] Publish the migration guide, compatibility matrix, artifact version policy and release checklist. Verify installation and downstream builds from a clean release archive before retiring legacy entry points.
+- [x] Finish `gengar check`, `run`, `replay`, `explain`, `shrink` and `explore` help, examples, exit statuses and structured output. Make `check` validate configuration, capability references and sizing without executing the application.
+- [x] Publish a Hydro package example, a static/shared C example and binding guidance for Rust and Go. Verify callback lifetime, handle ownership and reset behavior across repeated episodes.
+- [x] Add pinned integration runs for Multiwire and a Ruby OS EXE1 service harness. Keep a self-contained example available when downstream projects are absent; make required integration jobs fail on unexpected skips.
+- [x] Add a small model with a known interleaving failure and a corrected implementation. Show discovery, explanation, shrinking and regression replay in a complete tutorial.
+- [x] Run short deterministic corpus replays per change and larger scheduled campaigns. Retain newly confirmed regressions, toolchain versions and performance trends; distinguish coverage growth from test success.
+- [x] Revisit M0 measurements for fixed-step operation, idle skipping, hook overhead, checkpoint size, restore cost and executions per second. Document tradeoffs and investigate regressions using comparable workloads.
+- [x] Publish the migration guide, compatibility matrix, artifact version policy and release checklist. Verify installation and downstream builds from a clean release archive before retiring legacy entry points.
 
 **Exit:** Starting from a documented seed and budget, exploration finds the known interleaving failure, emits a minimized independent reproducer and explains it. The corrected implementation passes that regression. Resuming or changing worker count does not alter the promised search results.

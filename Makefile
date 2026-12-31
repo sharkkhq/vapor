@@ -39,9 +39,9 @@ DEPFILES := \
 	$(BUILD_DIR)/vapor_smoke_x64.d \
 	$(BUILD_DIR)/vapor_smoke_arm64.d
 
-.PHONY: all check test lib test-c test-gengar test-m3 test-m4 cli test-cli test-examples test-baseline test-multiwire exe bench bench-m2 bench-m3 clean
+.PHONY: all check test lib test-c test-gengar test-m3 test-m4 test-m5 cli test-cli test-examples test-ruby-exe1 test-integrations test-baseline test-multiwire exe bench bench-m2 bench-m3 bench-m5 verify-release clean
 
-all: check test lib test-c test-gengar test-m3 test-m4 cli test-cli test-examples test-baseline test-multiwire exe
+all: check test lib test-c test-gengar test-m3 test-m4 test-m5 cli test-cli test-examples test-ruby-exe1 test-baseline test-multiwire exe
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -57,6 +57,9 @@ check:
 	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only examples/custom_timer_host.asm
 	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only examples/custom_kv_host.asm
 	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only examples/dual_adapter_host.asm
+	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only examples/interleaving_host.asm
+	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only examples/hydro_pkg_host.asm
+	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only tests/ruby_exe1_host.asm
 
 # Native + cross-arch host verification suites (depfile-tracked)
 $(BUILD_DIR)/vapor_test_x64: tests/host_test.asm | $(BUILD_DIR)
@@ -160,6 +163,24 @@ test-m4: lib cli include/gengar.h tests/gengar_m4_test.c tests/verify_m4_parity.
 		echo "[SKIP] ELF64 Gengar M4 C ABI test requires Linux host"; \
 	fi
 
+test-m5: lib cli include/gengar.h tests/gengar_m5_test.c tests/verify_m5_parity.sh
+	@if [ "$(HOST_OS)" = "Linux" ]; then \
+		$(CC) -fPIE -pie -std=c11 -O2 -Wall -Wextra -Werror -I include tests/gengar_m5_test.c $(BUILD_DIR)/libgengar.a -o $(BUILD_DIR)/gengar_m5_test_static && \
+		./$(BUILD_DIR)/gengar_m5_test_static && \
+		$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I include tests/gengar_m5_test.c -L$(BUILD_DIR) -Wl,-rpath,$(abspath $(BUILD_DIR)) -lgengar -o $(BUILD_DIR)/gengar_m5_test_shared && \
+		./$(BUILD_DIR)/gengar_m5_test_shared && \
+		bash ./tests/verify_m5_parity.sh $(BUILD_DIR)/gengar_arm64 $(BUILD_DIR)/gengar_x64; \
+	else \
+		echo "[SKIP] ELF64 Gengar M5 C ABI test requires Linux host"; \
+	fi
+
+bench-m5: lib include/gengar.h tests/m5_bench.c
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -I include tests/m5_bench.c $(BUILD_DIR)/libgengar.a -o $(BUILD_DIR)/m5_bench
+	./$(BUILD_DIR)/m5_bench
+
+verify-release:
+	bash ./scripts/verify_release_archive.sh
+
 bench-m3: lib include/gengar.h tests/m3_bench.c
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -I include tests/m3_bench.c $(BUILD_DIR)/libgengar.a -o $(BUILD_DIR)/m3_bench
 	./$(BUILD_DIR)/m3_bench
@@ -239,8 +260,32 @@ $(BUILD_DIR)/dual_adapter_arm64: examples/dual_adapter_host.asm | $(BUILD_DIR)
 	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target aapcs64 -o $@ $<
 	@chmod +x $@
 
-test-examples: $(BUILD_DIR)/custom_timer_x64 $(BUILD_DIR)/custom_timer_arm64 $(BUILD_DIR)/custom_kv_x64 $(BUILD_DIR)/custom_kv_arm64 $(BUILD_DIR)/dual_adapter_x64 $(BUILD_DIR)/dual_adapter_arm64
-	@for ex in custom_timer custom_kv dual_adapter; do \
+$(BUILD_DIR)/interleaving_x64: examples/interleaving_host.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target sysv_x64 -o $@ $<
+	@chmod +x $@
+
+$(BUILD_DIR)/interleaving_arm64: examples/interleaving_host.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target aapcs64 -o $@ $<
+	@chmod +x $@
+
+$(BUILD_DIR)/hydro_pkg_x64: examples/hydro_pkg_host.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target sysv_x64 -o $@ $<
+	@chmod +x $@
+
+$(BUILD_DIR)/hydro_pkg_arm64: examples/hydro_pkg_host.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target aapcs64 -o $@ $<
+	@chmod +x $@
+
+$(BUILD_DIR)/ruby_exe1_x64: tests/ruby_exe1_host.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target sysv_x64 -o $@ $<
+	@chmod +x $@
+
+$(BUILD_DIR)/ruby_exe1_arm64: tests/ruby_exe1_host.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target aapcs64 -o $@ $<
+	@chmod +x $@
+
+test-examples: lib $(BUILD_DIR)/custom_timer_x64 $(BUILD_DIR)/custom_timer_arm64 $(BUILD_DIR)/custom_kv_x64 $(BUILD_DIR)/custom_kv_arm64 $(BUILD_DIR)/dual_adapter_x64 $(BUILD_DIR)/dual_adapter_arm64 $(BUILD_DIR)/interleaving_x64 $(BUILD_DIR)/interleaving_arm64 $(BUILD_DIR)/hydro_pkg_x64 $(BUILD_DIR)/hydro_pkg_arm64
+	@for ex in custom_timer custom_kv dual_adapter interleaving hydro_pkg; do \
 		if [ "$(HOST_ABI)" = "aapcs64" ]; then \
 			A64="$$(./$(BUILD_DIR)/$${ex}_arm64)" && \
 			X64="$$($${QEMU_X64:-qemu-x86_64} ./$(BUILD_DIR)/$${ex}_x64)"; \
@@ -252,6 +297,26 @@ test-examples: $(BUILD_DIR)/custom_timer_x64 $(BUILD_DIR)/custom_timer_arm64 $(B
 		test "$$A64" = "$$X64" && \
 		echo "[PASS] $$ex example cross-arch parity" || exit 1; \
 	done
+	@if [ "$(HOST_OS)" = "Linux" ]; then \
+		$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I include examples/c_explore_example.c $(BUILD_DIR)/libgengar.a -o $(BUILD_DIR)/c_explore_static && \
+		./$(BUILD_DIR)/c_explore_static && \
+		$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I include examples/c_explore_example.c -L$(BUILD_DIR) -Wl,-rpath,$(abspath $(BUILD_DIR)) -lgengar -o $(BUILD_DIR)/c_explore_shared && \
+		./$(BUILD_DIR)/c_explore_shared; \
+	fi
+
+test-ruby-exe1: $(BUILD_DIR)/ruby_exe1_x64 $(BUILD_DIR)/ruby_exe1_arm64
+	@if [ "$(HOST_ABI)" = "aapcs64" ]; then \
+		A64="$$(./$(BUILD_DIR)/ruby_exe1_arm64)" && \
+		X64="$$($${QEMU_X64:-qemu-x86_64} ./$(BUILD_DIR)/ruby_exe1_x64)"; \
+	else \
+		X64="$$(./$(BUILD_DIR)/ruby_exe1_x64)" && \
+		A64="$$($${QEMU_A64:-qemu-aarch64} ./$(BUILD_DIR)/ruby_exe1_arm64)"; \
+	fi && \
+	printf '%s\n' "$$A64" && \
+	test "$$A64" = "$$X64" && \
+	echo "[PASS] Ruby OS EXE1 service harness cross-arch parity"
+
+test-integrations: test-ruby-exe1 test-multiwire
 
 test-cli: cli
 	./$(BUILD_DIR)/vapor moves >/dev/null
@@ -277,6 +342,10 @@ test-multiwire: | $(BUILD_DIR)
 		test -n "$$X64_H" && test "$$X64_H" = "$$A64_H" && \
 		echo "[PASS] Multiwire x VAPOR cross-arch parity: $$X64_H"; \
 	else \
+		if [ "$(REQUIRE_MULTIWIRE)" = "1" ] || [ "$(REQUIRE_INTEGRATIONS)" = "1" ]; then \
+			echo "[FAIL] REQUIRE_MULTIWIRE/REQUIRE_INTEGRATIONS=1 but ../multiwire is absent"; \
+			exit 1; \
+		fi; \
 		echo "[SKIP] ../multiwire not present; standalone core/C/CLI suites verified"; \
 	fi
 
