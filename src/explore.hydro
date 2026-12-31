@@ -797,19 +797,25 @@ function corpus_less(a: *const GengarCorpusEntry, b: *const GengarCorpusEntry): 
 	allocations none
 	syscalls none
 	calls none
-	if a.work_id ~= b.work_id then
-		return a.work_id < b.work_id
-	end
-	if a.seed ~= b.seed then
-		return a.seed < b.seed
-	end
 	if a.fail_kind ~= b.fail_kind then
 		return a.fail_kind < b.fail_kind
+	end
+	if a.fail_cap_id ~= b.fail_cap_id then
+		return a.fail_cap_id < b.fail_cap_id
 	end
 	if a.fail_inv_code ~= b.fail_inv_code then
 		return a.fail_inv_code < b.fail_inv_code
 	end
-	return a.evidence.snap_hash < b.evidence.snap_hash
+	if a.evidence.snap_hash ~= b.evidence.snap_hash then
+		return a.evidence.snap_hash < b.evidence.snap_hash
+	end
+	if a.evidence.app_digest ~= b.evidence.app_digest then
+		return a.evidence.app_digest < b.evidence.app_digest
+	end
+	if a.work_id ~= b.work_id then
+		return a.work_id < b.work_id
+	end
+	return a.seed < b.seed
 end
 
 export function explore_sort_corpus(exp: *GengarExplorer)
