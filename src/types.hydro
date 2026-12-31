@@ -192,12 +192,25 @@ const assert(offsetof(VaporResult, trace_hash) == 32)
 const assert(offsetof(VaporResult, faults_injected) == 56)
 
 // ============================================================================
+// Distinct Nominal Types (Hydro 2.0 type safety; C ABI struct layouts unchanged)
+// ============================================================================
+
+export type CapId      = distinct u32
+export type NodeId     = distinct u32
+export type MoveKind   = distinct u32
+export type SimTimeNs  = distinct u64
+export type DurationNs = distinct u64
+
+// ============================================================================
 // Pure Integer PRNG (SplitMix64 + Xoshiro256**), Hashing & Saturating Math
 // ============================================================================
 
 region text
 
 export function splitmix64_mix(x: u64): u64
+	allocations none
+	syscalls none
+	calls none
 	local z: u64 = x + 0x9E3779B97F4A7C15
 	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
 	z = (z ^ (z >> 27)) * 0x94D049BB133111EB
@@ -205,6 +218,9 @@ export function splitmix64_mix(x: u64): u64
 end
 
 export function splitmix64_next(state: *u64): u64
+	allocations none
+	syscalls none
+	calls none
 	local s: u64 = state[0] + 0x9E3779B97F4A7C15
 	state[0] = s
 	local z: u64 = s
@@ -214,6 +230,8 @@ export function splitmix64_next(state: *u64): u64
 end
 
 export function rng_seed(rng: *VaporRng, seed: u64)
+	allocations none
+	syscalls none
 	local sm: u64 = seed
 	rng.s0 = splitmix64_next(&sm)
 	rng.s1 = splitmix64_next(&sm)
@@ -226,12 +244,17 @@ export function rng_seed(rng: *VaporRng, seed: u64)
 end
 
 export function rng_derive(rng: *VaporRng, master_seed: u64, domain: u64, id: u64)
+	allocations none
+	syscalls none
 	local h: u64 = splitmix64_mix(master_seed ^ domain)
 	h = splitmix64_mix(h ^ id)
 	rng_seed(rng, h)
 end
 
 export function rng_next_u64(rng: *VaporRng): u64
+	allocations none
+	syscalls none
+	calls none
 	local result: u64 = rol64(rng.s1 * 5, 7) * 9
 	local t: u64 = rng.s1 << 17
 	rng.s2 = rng.s2 ^ rng.s0
@@ -244,6 +267,8 @@ export function rng_next_u64(rng: *VaporRng): u64
 end
 
 export function rng_range(rng: *VaporRng, bound: u64): u64
+	allocations none
+	syscalls none
 	if bound <= 1 then
 		return 0
 	end
@@ -251,6 +276,8 @@ export function rng_range(rng: *VaporRng, bound: u64): u64
 end
 
 export function rng_chance_pct(rng: *VaporRng, pct: u32): bool
+	allocations none
+	syscalls none
 	if pct == 0 then
 		return false
 	end
@@ -261,21 +288,37 @@ export function rng_chance_pct(rng: *VaporRng, pct: u32): bool
 end
 
 export function hash_mix_u64(acc: u64, val: u64): u64
+	allocations none
+	syscalls none
 	local m: u64 = splitmix64_mix(val ^ 0x9E3779B97F4A7C15)
 	return splitmix64_mix(acc ^ m)
 end
 
-export function hash_bytes(data: *const u8, len: usize): u64
+export function hash_bytes_span(data: []const u8): u64
+	allocations none
+	syscalls none
 	local h: u64 = 0xCBF29CE484222325
-	local i: usize = 0
-	while i < len do
+	for i in 0 ..< data.len do
 		h = (h ^ (data[i] as u64)) * 0x100000001B3
-		i += 1
 	end
-	return splitmix64_mix(h ^ (len as u64))
+	return splitmix64_mix(h ^ (data.len as u64))
+end
+
+export function hash_bytes(data: *const u8, len: usize): u64
+	allocations none
+	syscalls none
+	if len == 0 or (data as usize) == 0 then
+		return splitmix64_mix(0xCBF29CE484222325)
+	end
+	local s: []const u8 = span(data, len)
+	return hash_bytes_span(s)
 end
 
 export function sat_add_u32(a: u32, b: u32): u32
+	allocations none
+	syscalls none
+	calls none
+	ensures result >= a and result >= b
 	local max_u32: u32 = 0xFFFFFFFF
 	if a > max_u32 - b then
 		return max_u32
@@ -284,6 +327,10 @@ export function sat_add_u32(a: u32, b: u32): u32
 end
 
 export function sat_add_u64(a: u64, b: u64): u64
+	allocations none
+	syscalls none
+	calls none
+	ensures result >= a and result >= b
 	local max_u64: u64 = 0xFFFFFFFFFFFFFFFF
 	if a > max_u64 - b then
 		return max_u64
@@ -292,6 +339,9 @@ export function sat_add_u64(a: u64, b: u64): u64
 end
 
 export function sat_mul_u64(a: u64, b: u64): u64
+	allocations none
+	syscalls none
+	calls none
 	if a == 0 or b == 0 then
 		return 0
 	end
@@ -303,6 +353,9 @@ export function sat_mul_u64(a: u64, b: u64): u64
 end
 
 export function sat_add_i64(a: i64, b: i64): i64
+	allocations none
+	syscalls none
+	calls none
 	local max_i64: i64 = 0x7FFFFFFFFFFFFFFF
 	local min_i64: i64 = (0x8000000000000000 as u64) as i64
 	if b > 0 and a > max_i64 - b then
@@ -315,8 +368,16 @@ export function sat_add_i64(a: i64, b: i64): i64
 end
 
 export function sat_add_u64_i64(base: u64, delta: i64): u64
+	allocations none
+	syscalls none
+	calls none
 	if delta >= 0 then
-		return sat_add_u64(base, delta as u64)
+		local d: u64 = delta as u64
+		local max_u64: u64 = 0xFFFFFFFFFFFFFFFF
+		if base > max_u64 - d then
+			return max_u64
+		end
+		return base + d
 	end
 	// Negative delta without signed-min overflow: compute magnitude in u64 safely
 	local mag: u64 = (0 as u64) - (delta as u64)
@@ -327,6 +388,9 @@ export function sat_add_u64_i64(base: u64, delta: i64): u64
 end
 
 export function move_init(mv: *VaporMove)
+	allocations none
+	syscalls none
+	calls none
 	mv.kind = MOVE_NONE
 	mv.cap_id = CAP_ID_ALL
 	mv.at_step = 0
@@ -343,10 +407,16 @@ export function move_init(mv: *VaporMove)
 end
 
 export function move_is_cause(kind: u32): bool
+	allocations none
+	syscalls none
+	calls none
 	return kind >= MOVE_SMOKESCREEN and kind <= MOVE_PERISH_SONG
 end
 
 export function move_is_cure(kind: u32): bool
+	allocations none
+	syscalls none
+	calls none
 	return kind >= MOVE_REFRESH and kind <= MOVE_MIST
 end
 

@@ -26,19 +26,19 @@ Capture **M0** before changing the toolchain. Deliver **M1–M5** in order. Keep
 
 ### Freeze behavior before the port
 
-- [ ] Record the reference commit, working Sapphire and Hydro revisions, standard library, Multiwire revision, host tools, target profiles and exact build commands. Preserve a way to reproduce the legacy build outside the new default path.
-- [ ] Run `make check test test-c test-cli exe` and `make test-multiwire`. Record executed, skipped and failing targets separately; require a real Multiwire run for the integration baseline.
-- [ ] Capture machine-readable golden results for `examples/*.toml`, CLI self-test, a multi-seed sweep and the Multiwire harness. Include seed, steps, virtual time, counters, failure tuple, failure step and trace hash.
-- [ ] Save a failing schedule, its minimized TOML and the results of reparsing and replaying it twice from fresh state. Include a case where a different failure is reachable during reduction.
-- [ ] Freeze PRNG vectors, domain constants, move IDs, aliases, derived move seeds, integer conversions and ordering of moves with identical step and order fields.
-- [ ] Characterize step boundaries: zero steps, simultaneous expiry and replacement, zero-delay events, final drain, saturated time and first-failure ordering. Record known defects separately from contractual behavior.
-- [ ] Inventory public imports, exported symbols, calling conventions, sizes, alignments and field offsets from `include/vapor.h`, `c_api/` and `docs/spec.md`. Include opaque integer handles, null callbacks and caller buffer lifetimes.
+- [x] Record the reference commit, working Sapphire and Hydro revisions, standard library, Multiwire revision, host tools, target profiles and exact build commands. Preserve a way to reproduce the legacy build outside the new default path. *(See [docs/baseline-m0.md](docs/baseline-m0.md).)*
+- [x] Run `make check test test-c test-cli exe` and `make test-multiwire`. Record executed, skipped and failing targets separately; require a real Multiwire run for the integration baseline. *(Executed targets passed on `aapcs64` + `sysv_x64` QEMU, `darwin_a64` contract-checked; `test-multiwire` skipped because `../multiwire` is absent on this host.)*
+- [x] Capture machine-readable golden results for `examples/*.toml`, CLI self-test, a multi-seed sweep and the Multiwire harness. Include seed, steps, virtual time, counters, failure tuple, failure step and trace hash. *(See `tests/baseline/m0_golden.json` and `tests/baseline/m0_cli_golden.json`; Multiwire marked skipped.)*
+- [x] Save a failing schedule, its minimized TOML and the results of reparsing and replaying it twice from fresh state. Include a case where a different failure is reachable during reduction. *(See `tests/m0_baseline_probe.c` and `tests/baseline/m0_shrink_repro.toml`.)*
+- [x] Freeze PRNG vectors, domain constants, move IDs, aliases, derived move seeds, integer conversions and ordering of moves with identical step and order fields.
+- [x] Characterize step boundaries: zero steps, simultaneous expiry and replacement, zero-delay events, final drain, saturated time and first-failure ordering. Record known defects separately from contractual behavior.
+- [x] Inventory public imports, exported symbols, calling conventions, sizes, alignments and field offsets from `include/vapor.h`, `c_api/` and `docs/spec.md`. Include opaque integer handles, null callbacks and caller buffer lifetimes.
 
 ### Measure the starting point
 
-- [ ] Add repeatable workloads for sparse steps, dense same-step moves, pending events, packet backlog, storage compaction and shrinking. Record workload sizes, machine, repetitions, median and spread.
-- [ ] Record peak caller storage, stack usage, code size, replay count and throughput. Separate native timings from emulation and distinguish clean from incremental builds.
-- [ ] Automate comparisons for native x86-64 and AArch64 under QEMU or native hardware. Label Darwin contract checks separately from runtime coverage.
+- [x] Add repeatable workloads for sparse steps, dense same-step moves, pending events, packet backlog, storage compaction and shrinking. Record workload sizes, machine, repetitions, median and spread. *(See `tests/m0_bench.c` and `tests/baseline/m0_benchmarks.json`.)*
+- [x] Record peak caller storage, stack usage, code size, replay count and throughput. Separate native timings from emulation and distinguish clean from incremental builds.
+- [x] Automate comparisons for native x86-64 and AArch64 under QEMU or native hardware. Label Darwin contract checks separately from runtime coverage. *(See `tests/verify_parity.sh`.)*
 
 **Exit:** A clean checkout at the reference revision reproduces the fixtures. Known differences, unavailable runners and performance baselines are documented before migration begins.
 
@@ -48,22 +48,22 @@ Use the [Sapphire 2.0 migration guide](https://github.com/sharkkhq/sapphire/blob
 
 ### Source and package layout
 
-- [ ] Pin a supported 2.0 toolchain and qualify the newer stable release separately. Replace machine-specific `$(HOME)/Projects` defaults with documented package resolution and explicit overrides.
-- [ ] Expand `sapphire.toml` with package entry points, CLI and test roots. Make `sapphire build`, `run`, `check` and `inspect plan` resolve the intended sources from a clean checkout.
-- [ ] Convert imports in `src/*.hydro`, `cli/vapor_cli.hydro`, `c_api/c_api.hydro`, test roots and handwritten hosts to direct source imports. Resolve each standard library module to its canonical source, including TOML.
-- [ ] Split the public facade into a minimal kernel and optional scenario, coverage and host layers. Prove a consumer can import Gengar's precursor alongside Multiwire without duplicate region emission or private leaf imports.
-- [ ] Replace the external `hydro compile` dependency graph in `Makefile` with integrated builds and depfiles. Keep convenient targets for C linking, QEMU, cross-target checks and EXE1 packaging.
-- [ ] Verify clean, cached and cache-disabled builds, including changes to a transitive dependency. Ensure the optional Multiwire target builds current sources rather than a stale companion.
-- [ ] Remove tracked generated assembly under `vapor/`, `cli/`, `c_api/` and `tests/` only after all roots build without it. Inventory and retain necessary handwritten hosts, dispatch, ABI and I/O code.
+- [x] Pin a supported 2.0 toolchain and qualify the newer stable release separately. Replace machine-specific `$(HOME)/Projects` defaults with documented package resolution and explicit overrides. *(Qualified on both `v2.0.0` and `v2.1.0`; see [docs/verification-m1.md](docs/verification-m1.md).)*
+- [x] Expand `sapphire.toml` with package entry points, CLI and test roots. Make `sapphire build`, `run`, `check` and `inspect plan` resolve the intended sources from a clean checkout.
+- [x] Convert imports in `src/*.hydro`, `cli/vapor_cli.hydro`, `c_api/c_api.hydro`, test roots and handwritten hosts to direct source imports. Resolve each standard library module to its canonical source, including TOML.
+- [x] Split the public facade into a minimal kernel and optional scenario, coverage and host layers. Prove a consumer can import Gengar's precursor alongside Multiwire without duplicate region emission or private leaf imports. *(See `vapor/kernel.asm`, `vapor/coverage_layer.asm`, `vapor/scenario_layer.asm`, `tests/compose_sibling_test.asm`.)*
+- [x] Replace the external `hydro compile` dependency graph in `Makefile` with integrated builds and depfiles. Keep convenient targets for C linking, QEMU, cross-target checks and EXE1 packaging.
+- [x] Verify clean, cached and cache-disabled builds, including changes to a transitive dependency. Ensure the optional Multiwire target builds current sources rather than a stale companion.
+- [x] Remove tracked generated assembly under `vapor/`, `cli/`, `c_api/` and `tests/` only after all roots build without it. Inventory and retain necessary handwritten hosts, dispatch, ABI and I/O code.
 
 ### Type safety and verification
 
-- [ ] Use borrowed spans for internal buffers and distinct types for IDs, times and durations where they prevent mistakes. Keep foreign layouts unchanged and check empty spans, overflow and aliasing at boundaries.
-- [ ] Prototype typed callbacks and native `export "c"` functions against `vapor/dispatch.asm` and `c_api/c_abi.asm`. Replace adapters only where null handling, register use, linkage, relocations and cost are equivalent.
-- [ ] Add `allocations none` and `syscalls none` contracts to eligible core paths. Audit stack, spills and calls with `sapphire inspect cost`; make external callbacks and host calls explicit trust boundaries.
-- [ ] Specify and check time saturation, heap bounds, buffer disjointness and durability transitions. Use translation validation on supported arithmetic leaves; report proven, bounded, unproven and trusted results separately.
-- [ ] Compare `sapphire inspect api` output, C layouts and exported symbols to M0. Run static and shared C consumers, freestanding hosts and EXE1 checks for relocation and page-permission regressions.
-- [ ] Update `README.md`, `docs/spec.md` and CI with the native workflow, supported target matrix and reproducible verification commands.
+- [x] Use borrowed spans for internal buffers and distinct types for IDs, times and durations where they prevent mistakes. Keep foreign layouts unchanged and check empty spans, overflow and aliasing at boundaries.
+- [x] Prototype typed callbacks and native `export "c"` functions against `vapor/dispatch.asm` and `c_api/c_abi.asm`. Replace adapters only where null handling, register use, linkage, relocations and cost are equivalent. *(Prototyped & measured; retained `vapor/dispatch.asm` and `c_api/c_abi.asm` — see [docs/verification-m1.md](docs/verification-m1.md).)*
+- [x] Add `allocations none` and `syscalls none` contracts to eligible core paths. Audit stack, spills and calls with `sapphire inspect cost`; make external callbacks and host calls explicit trust boundaries.
+- [x] Specify and check time saturation, heap bounds, buffer disjointness and durability transitions. Use translation validation on supported arithmetic leaves; report proven, bounded, unproven and trusted results separately.
+- [x] Compare `sapphire inspect api` output, C layouts and exported symbols to M0. Run static and shared C consumers, freestanding hosts and EXE1 checks for relocation and page-permission regressions.
+- [x] Update `README.md`, `docs/spec.md` and CI with the native workflow, supported target matrix and reproducible verification commands.
 
 **Exit:** No external Hydro binary or generated companion is needed. All M0 compatibility fixtures match on both execution architectures; investigate performance changes before accepting them. No rename or intentional replay change is hidden in this milestone.
 

@@ -43,6 +43,9 @@ const assert(sizeof(VaporEngine) == 168)
 region text
 
 function event_less(a: *const vt.VaporEvent, b: *const vt.VaporEvent): bool
+	allocations none
+	syscalls none
+	calls none
 	if a.deliver_at_ns < b.deliver_at_ns then
 		return true
 	end
@@ -53,6 +56,8 @@ function event_less(a: *const vt.VaporEvent, b: *const vt.VaporEvent): bool
 end
 
 function swap_events(a: *vt.VaporEvent, b: *vt.VaporEvent)
+	allocations none
+	syscalls none
 	local tmp: vt.VaporEvent
 	smem.copy(&tmp as *u8, a as *const u8, sizeof(vt.VaporEvent))
 	smem.copy(a as *u8, b as *const u8, sizeof(vt.VaporEvent))
@@ -83,10 +88,16 @@ export function engine_init(
 end
 
 export function engine_set_coverage(eng: *VaporEngine, cov: *vcov.VaporCoverage)
+	allocations none
+	syscalls none
+	calls none
 	eng.cov = cov
 end
 
 export function engine_set_step_dt(eng: *VaporEngine, step_dt_ns: u64)
+	allocations none
+	syscalls none
+	calls none
 	if step_dt_ns == 0 then
 		eng.step_dt_ns = 1000000
 	else
@@ -95,6 +106,8 @@ export function engine_set_step_dt(eng: *VaporEngine, step_dt_ns: u64)
 end
 
 export function engine_register_cap(eng: *VaporEngine, cap: *const vt.VaporCapability): i32
+	allocations none
+	syscalls none
 	if eng.cap_count >= eng.cap_cap then
 		return vt.VAPOR_ERR_FULL
 	end
@@ -105,6 +118,8 @@ export function engine_register_cap(eng: *VaporEngine, cap: *const vt.VaporCapab
 end
 
 export function engine_register_net(eng: *VaporEngine, id: u32, net: *vnet.VaporNet): i32
+	allocations none
+	syscalls none
 	local cap: vt.VaporCapability
 	smem.zero(&cap as *u8, sizeof(vt.VaporCapability))
 	cap.id = id
@@ -115,6 +130,8 @@ export function engine_register_net(eng: *VaporEngine, id: u32, net: *vnet.Vapor
 end
 
 export function engine_register_storage(eng: *VaporEngine, id: u32, st: *vsto.VaporStorage): i32
+	allocations none
+	syscalls none
 	vsto.storage_set_cap_id(st, id)
 	local cap: vt.VaporCapability
 	smem.zero(&cap as *u8, sizeof(vt.VaporCapability))
@@ -126,6 +143,8 @@ export function engine_register_storage(eng: *VaporEngine, id: u32, st: *vsto.Va
 end
 
 export function engine_register_clock(eng: *VaporEngine, id: u32, clk: *vclk.VaporClock): i32
+	allocations none
+	syscalls none
 	local cap: vt.VaporCapability
 	smem.zero(&cap as *u8, sizeof(vt.VaporCapability))
 	cap.id = id
@@ -164,6 +183,9 @@ export function engine_schedule_event(
 end
 
 export function engine_peek_ns(eng: *const VaporEngine): u64
+	allocations none
+	syscalls none
+	calls none
 	if eng.event_count == 0 then
 		return 0xFFFFFFFFFFFFFFFF
 	end
@@ -171,6 +193,8 @@ export function engine_peek_ns(eng: *const VaporEngine): u64
 end
 
 export function engine_pop_event(eng: *VaporEngine, out_ev: *vt.VaporEvent): bool
+	allocations none
+	syscalls none
 	if eng.event_count == 0 then
 		return false
 	end
@@ -511,6 +535,8 @@ function apply_step_moves(eng: *VaporEngine, step: u32, moves: *const vt.VaporMo
 end
 
 function accumulate_cap_faults(eng: *const VaporEngine): u64
+	allocations none
+	syscalls none
 	local total: u64 = eng.faults_injected
 	local i: u32 = 0
 	while i < eng.cap_count do

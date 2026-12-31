@@ -13,7 +13,7 @@ VAPOR has **zero libc dependencies, zero OS syscalls in core simulation, zero he
   - `CAP_STORAGE` (`VaporStorage`): Crashable key-value store strictly separating volatile vs. durable (`storage_sync`) state, `WillOWisp` crash-at-write, intra-episode `Recover` (`volatile := durable`), and inter-episode `Reset` (full wipe).
   - `CAP_CLOCK` (`VaporClock`): Per-node signed skew and `ThunderWave` clock freezes without ever rewinding causal simulation time.
   - `CAP_KIND_CUSTOM`: Register any protocol, state machine, or distributed service via portable indirect callbacks (`apply_move_fn`, `step_fn`, `check_inv_fn`, `snap_hash_fn`, `reset_fn`) with Go `cgo`-safe `uint64_t user_ctx`.
-- **Declarative `vapor.toml` Scenarios**: Strict integer-only TOML schema parsed via freestanding `std/toml.asm` (floating-point values are hard-rejected with `VAPOR_ERR_FLOAT_REJECTED`).
+- **Declarative `vapor.toml` Scenarios**: Strict integer-only TOML schema parsed via freestanding `std/toml.hydro` (floating-point values are hard-rejected with `VAPOR_ERR_FLOAT_REJECTED`).
 - **Automatic Zeller `ddmin` Counterexample Shrinker**: Minimizes failing schedules down to minimal counterexamples (`<= 3` moves) using domain-separated `move_seed`, exact failure-signature matching `(fail_kind, fail_cap_id, fail_inv_code)`, pair-aware deletion, intensity/duration binary search, double-replay `trace_hash` verification, and reproducible `repro.toml` emission.
 - **Universal Embeddings**: Native Hydro & Sapphire (`vapor/lib.asm`), zero-malloc C/C++/Rust/Go ABI (`include/vapor.h`, `libvapor.a`, `libvapor.so`), freestanding standalone CLI (`vapor`), and dual-arch `EXE1` binaries for Ruby OS.
 
@@ -52,50 +52,60 @@ See [`docs/spec.md`](docs/spec.md) for the complete wire/struct layout, TOML gra
 ## Repository Layout
 
 ```text
-sapphire.toml                  Package manifest (vapor = "vapor")
-Makefile                       Build, static contracts, dual-arch tests, EXE1 smoke
+sapphire.toml                  Sapphire 2.0/2.1 package manifest ([project], [package], [bin.*], [check])
+Makefile                       Native Sapphire 2.0/2.1 builds with depfiles, contracts, dual-arch tests, EXE1
 README.md                      Overview & quick reference
 docs/spec.md                   Complete VAPOR architecture, ABI, TOML & shrinker spec
+docs/baseline-m0.md            Frozen M0 baseline report (revisions, ABI, boundaries, benchmarks)
+docs/verification-m1.md        M1 Sapphire 2.0/2.1 verification, cost audit, proofs & M0-vs-M1 diff
 include/vapor.h                Zero-malloc, zero-libc C/Rust/Go public header
-src/                           Authoritative Hydro sources
-  types.hydro                  Move IDs, frozen POD structs, SplitMix64/Xoshiro256**, integer hashing
+src/                           Canonical Hydro 2.0 sources (lowered directly in-process by Sapphire)
+  lib.hydro                    Public Hydro re-export facade
+  types.hydro                  Move IDs, distinct types, frozen POD structs, PRNG, saturating math
   net.hydro                    CAP_NET virtual packet fabric
   storage.hydro                CAP_STORAGE crashable durable KV store
   clock.hydro                  CAP_CLOCK per-node skewed & freezable virtual clock
   coverage.hydro               Caller-owned state-space & transition coverage bitsets
   engine.hydro                 Binary min-heap discrete-event orchestrator
   scenario.hydro               TOML parser, swarm generator, Zeller ddmin shrinker, repro formatter
-vapor/                         Reproducible portable Sapphire assembly (0 B emitted on import)
-  lib.asm                      Umbrella package module (emits vapor.rodata + vapor.text)
+vapor/                         Handwritten Sapphire facades & portable dispatch (0 B emitted on import)
+  lib.asm                      Batteries-included umbrella (emits std/mem, std/toml, kernel, coverage, scenario)
+  kernel.asm                   Minimal kernel layer (no std/mem or std/toml claims; multi-package safe)
+  coverage_layer.asm           Optional coverage layer
+  scenario_layer.asm           Optional scenario layer
   dispatch.asm                 Portable indirect callback trampolines (zero if_arch, NULL-safe)
-  *.asm                        Generated from src/*.hydro
-c_api/                         Portable C ABI wrapper (c_api.hydro -> c_api.asm + c_abi.asm)
-cli/                           Standalone freestanding CLI (help, moves, self-test, run, shrink)
+c_api/                         Portable C ABI wrapper (c_api.hydro + c_abi.asm object root)
+cli/                           Standalone freestanding CLI (vapor_cli.hydro + vapor_host.asm + host_io.asm)
 examples/                      Declarative TOML scenarios
-  sandstorm_recovery.toml      Compound Sandstorm + Whirlpool + TrickRoom + HealBell/Haze/Safeguard/Mist
-  crash_recovery.toml          WillOWisp crash-at-write + Recover + Safeguard + Mist
-  toxic_escalation.toml        Toxic + Spikes + ThunderWave + Refresh + Aromatherapy + Safeguard
 tests/
-  test_core.hydro/.asm         9 core dual-arch unit & determinism tests
-  host_test.asm                Native x86-64 / QEMU AArch64 / macOS runner
+  baseline/                    Frozen M0 golden JSON, symbol tables, shrink repro & benchmarks
+  test_core.hydro              9 core dual-arch unit & determinism tests
+  host_test.asm                Native / QEMU cross-arch host runner
   exe_smoke.asm                Freestanding EXE1 W^X smoke binary
+  compose_sibling_test.asm     Multi-package composition test (vapor/kernel.asm + sibling std/mem consumer)
   c_api_test.c                 C ABI static & shared library verification suite
-  multiwire_vapor_test.hydro   Real cross-project Multiwire (MWR1) x VAPOR adversarial suite
-  multiwire_vapor_host.asm     Dual-arch cross-project host runner
+  m0_baseline_probe.c          Automated M0 ABI, PRNG, boundary, sweep & shrink differential probe
+  m0_bench.c                   Repeatable 6-workload benchmark suite
+  verify_parity.sh             Automated native vs QEMU cross-arch parity runner
+  multiwire_vapor_test.hydro   Optional cross-project Multiwire (MWR1) x VAPOR adversarial suite
 ```
 
 ## Quick Start
 
 ### Building & Core Verification
 
-Requires `hydro` and `sapphire` (defaulting to `~/Projects/sapphire/`) and `qemu-aarch64` for ARM64 verification on x86-64 hosts:
+Requires `sapphire` `>= 2.0.0` (auto-discovered from `PATH`, `../sapphire/sapphire`, or override via `SAPPHIRE=/path/to/sapphire`) and QEMU (`qemu-x86_64` on ARM64 hosts, or `qemu-aarch64` on x86-64 hosts) for cross-arch parity. No external `hydro` binary or generated `.asm` companions are needed:
 
 ```sh
-make hydro   # Recompile src/*.hydro -> vapor/*.asm (reproducible)
-make check   # Static Sapphire contract verification (sysv_x64, aapcs64, darwin_a64)
-make test    # Run native x86-64 & QEMU AArch64 suites and assert bit-identical TRACE_HASH
-make exe     # Build dual-arch freestanding EXE1 smoke binaries (Ruby OS)
-make all     # check + test + exe
+sapphire inspect plan    # Inspect resolved native build plan from sapphire.toml
+make check               # Static Sapphire contract verification (sysv_x64, aapcs64, darwin_a64)
+make test                # Run native & QEMU cross-arch suites and assert bit-identical TRACE_HASH
+make test-c              # Build & test static (libvapor.a) and shared (libvapor.so) C ABI suites
+make test-baseline       # Verify 100% bit-for-bit parity against M0 golden JSON & 47 C symbols
+make test-cli            # Verify CLI self-test, examples/*.toml, and shrink across x86_64 & aarch64
+make exe                 # Build dual-arch freestanding EXE1 smoke binaries (Ruby OS)
+make bench               # Run repeatable 6-workload performance benchmark suite
+make all                 # Full check + test + lib + test-c + cli + test-cli + test-baseline + exe
 ```
 
 ### Standalone CLI
@@ -114,13 +124,7 @@ make all     # check + test + exe
 `tests/multiwire_vapor_test.hydro` wraps a real two-peer **Multiwire (`MWR1`)** session pair (`Noise_IK` handshake, ChaCha20-Poly1305 AEAD, 256-bit replay window, 6-channel SACK multiplexer, Westwood+ congestion pacer) as a `CAP_KIND_CUSTOM` capability communicating exclusively through VAPOR's `CAP_NET` and `CAP_CLOCK`:
 
 ```sh
-~/Projects/sapphire/hydro compile -t portable --reproducible -I . -I ../multiwire -I ~/Projects/sapphire \
-    tests/multiwire_vapor_test.hydro -o tests/multiwire_vapor_test.asm
-~/Projects/sapphire/sapphire check --prune -I . -I ../multiwire --target sysv_x64,aapcs64 --contracts tests/multiwire_vapor_host.asm
-~/Projects/sapphire/sapphire build -I . -I ../multiwire --target sysv_x64 -o build/multiwire_vapor_test_x64 tests/multiwire_vapor_host.asm
-~/Projects/sapphire/sapphire build -I . -I ../multiwire --target aapcs64  -o build/multiwire_vapor_test_arm64 tests/multiwire_vapor_host.asm
-./build/multiwire_vapor_test_x64
-qemu-aarch64 ./build/multiwire_vapor_test_arm64
+make MULTIWIRE_DIR=../multiwire test-multiwire
 ```
 
 ## License

@@ -29,6 +29,8 @@ export function coverage_init(
 	trans_bits: *u64,
 	trans_words: u32
 )
+	allocations none
+	syscalls none
 	smem.zero(cov as *u8, sizeof(VaporCoverage))
 	cov.state_bits = state_bits
 	if (state_bits as u64) == 0 then
@@ -46,6 +48,8 @@ export function coverage_init(
 end
 
 export function coverage_reset(cov: *VaporCoverage)
+	allocations none
+	syscalls none
 	if (cov.state_bits as u64) ~= 0 and cov.state_words > 0 then
 		smem.zero(cov.state_bits as *u8, (cov.state_words as usize) * 8)
 	end
@@ -59,6 +63,8 @@ export function coverage_reset(cov: *VaporCoverage)
 end
 
 export function coverage_record_state(cov: *VaporCoverage, state_hash: u64): bool
+	allocations none
+	syscalls none
 	cov.total_samples += 1
 	if (cov.state_bits as u64) == 0 or cov.state_words == 0 then
 		return false
@@ -82,6 +88,8 @@ export function coverage_record_transition(
 	cur_move_kind: u32,
 	state_hash: u64
 ): bool
+	allocations none
+	syscalls none
 	if (cov.trans_bits as u64) == 0 or cov.trans_words == 0 then
 		return false
 	end

@@ -128,12 +128,12 @@ All sizes and offsets are proven at compile time (`const assert` in Hydro, `VAPO
 | `VaporEvent` / `vapor_event_t` | `64 B` | Min-heap event `(deliver_at_ns, tie_seq, cap_id, kind, ...)` |
 | `VaporCapability` / `vapor_capability_t` | `88 B` | Built-in or custom capability descriptor & callback table |
 | `VaporResult` / `vapor_result_t` | `64 B` | Episode summary (`passed`, failure signature, `trace_hash`, telemetry) |
-| `VaporEngine` / `vapor_engine_t` | `160 B` | Discrete-event simulation orchestrator |
+| `VaporEngine` / `vapor_engine_t` | `168 B` | Discrete-event simulation orchestrator |
 | `VaporNetNode` / `vapor_net_node_t` | `32 B` | Per-node stall/crash/disable/toxic/asymmetric `partition_mask` |
 | `VaporNetPacket` / `vapor_net_packet_t` | `40 B` | In-flight packet slot metadata (`PKT_FLAG_*`) |
 | `VaporNet` / `vapor_net_t` | `208 B` | `CAP_NET` virtual packet fabric state |
 | `VaporStorageEntry` / `vapor_storage_entry_t` | `64 B` | Volatile + durable key slice & integrity hashes |
-| `VaporStorage` / `vapor_storage_t` | `120 B` | `CAP_STORAGE` crashable durable store |
+| `VaporStorage` / `vapor_storage_t` | `144 B` | `CAP_STORAGE` crashable durable store |
 | `VaporClockNode` / `vapor_clock_node_t` | `32 B` | Per-node signed `skew_ns` & `ThunderWave` freeze state |
 | `VaporClock` / `vapor_clock_t` | `48 B` | `CAP_CLOCK` virtual clock state |
 | `VaporCoverage` / `vapor_coverage_t` | `56 B` | Caller-owned state-space & move-transition bitsets |
@@ -166,7 +166,7 @@ addr @t1, my_mod.my_apply_move
 mem64[t0 + my_mod.CbTable.apply_move_fn] = t1
 ```
 
-> **Multi-Library Umbrella Composition Note:** Because Sapphire enforces that each `region` is emitted at most once per image, when combining two umbrella packages that both emit `std/mem.asm` (such as `vapor/lib.asm` and `multiwire/lib.asm`), import one umbrella (`vapor/lib.asm`) and the leaf modules of the second (`multiwire/{bitpack,pacer,channels,transport}.asm` plus crypto/compress dependencies) so `std/mem.asm` is emitted exactly once.
+> **Multi-Library Composition Note:** Because Sapphire enforces that each `region` is emitted at most once per image, VAPOR splits its public facade into `vapor/kernel.asm`, `vapor/coverage_layer.asm`, and `vapor/scenario_layer.asm` (none of which claim `std/mem.hydro` or `std/toml.hydro`), alongside the batteries-included `vapor/lib.asm` umbrella. Multi-package consumers (e.g., alongside Multiwire) import `vapor/kernel.asm` (and optional layers) and emit `std/mem.hydro` once at the host root — verified in `tests/compose_sibling_test.asm`.
 
 ### 5.2 C / C++ / Rust / Go Embedding (`include/vapor.h`)
 

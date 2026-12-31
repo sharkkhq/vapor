@@ -33,10 +33,15 @@ const assert(sizeof(VaporClock) == 48)
 region text
 
 function is_safeguarded(clk: *const VaporClock): bool
+	allocations none
+	syscalls none
+	calls none
 	return clk.safeguard_until_step ~= 0 and clk.cur_step < clk.safeguard_until_step
 end
 
 export function clock_init(clk: *VaporClock, nodes: *VaporClockNode, node_cap: u32)
+	allocations none
+	syscalls none
 	smem.zero(clk as *u8, sizeof(VaporClock))
 	clk.nodes = nodes
 	if (nodes as u64) == 0 then
@@ -48,6 +53,8 @@ export function clock_init(clk: *VaporClock, nodes: *VaporClockNode, node_cap: u
 end
 
 export function clock_reset(clk: *VaporClock): i32
+	allocations none
+	syscalls none
 	if (clk.nodes as u64) ~= 0 and clk.node_cap > 0 then
 		smem.zero(clk.nodes as *u8, (clk.node_cap as usize) * sizeof(VaporClockNode))
 	end
@@ -60,6 +67,8 @@ export function clock_reset(clk: *VaporClock): i32
 end
 
 export function clock_now_ns(clk: *const VaporClock, causal_now_ns: u64, node: u32): u64
+	allocations none
+	syscalls none
 	if node < clk.node_cap and clk.nodes[node].frozen ~= 0 then
 		return clk.nodes[node].frozen_ns
 	end
@@ -71,6 +80,8 @@ export function clock_now_ns(clk: *const VaporClock, causal_now_ns: u64, node: u
 end
 
 export function clock_apply_move(clk: *VaporClock, mv: *const vt.VaporMove, causal_now_ns: u64): i32
+	allocations none
+	syscalls none
 	local k: u32 = mv.kind
 	local is_exp: bool = (mv.flags & vt.MOVE_FLAG_EXPIRE) ~= 0
 
@@ -172,6 +183,8 @@ export function clock_apply_move(clk: *VaporClock, mv: *const vt.VaporMove, caus
 end
 
 export function clock_step(clk: *VaporClock, now_ns: u64): i32
+	allocations none
+	syscalls none
 	clk.last_now_ns = now_ns
 	local i: u32 = 0
 	while i < clk.node_cap do
@@ -187,11 +200,16 @@ export function clock_step(clk: *VaporClock, now_ns: u64): i32
 end
 
 export function clock_check_inv(clk: *const VaporClock): i32
+	allocations none
+	syscalls none
+	calls none
 	local _unused: *const VaporClock = clk
 	return vt.VAPOR_OK
 end
 
 export function clock_snap_hash(clk: *const VaporClock): u64
+	allocations none
+	syscalls none
 	local h: u64 = 0x434C4B534E415031 // "CLKSNAP1"
 	h = vt.hash_mix_u64(h, clk.global_skew_ns as u64)
 	local i: u32 = 0

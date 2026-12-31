@@ -49,6 +49,9 @@ region text
 // ============================================================================
 
 function ascii_lower(b: u8): u8
+	allocations none
+	syscalls none
+	calls none
 	if b >= ('A' as u8) and b <= ('Z' as u8) then
 		return b + 32
 	end
@@ -118,39 +121,75 @@ function decode_toml_str(
 	return true
 end
 
-function span_eq_lit(a: *const u8, alen: usize, b: *const u8, blen: usize): bool
-	if alen ~= blen then
+function span_eq_bytes(a: []const u8, b: []const u8): bool
+	allocations none
+	syscalls none
+	calls none
+	if a.len ~= b.len then
 		return false
 	end
-	local i: usize = 0
-	while i < alen do
+	for i in 0 ..< a.len do
+		if i >= b.len then
+			return false
+		end
 		if a[i] ~= b[i] then
 			return false
 		end
-		i += 1
 	end
 	return true
 end
 
+function span_eq_lit(a: *const u8, alen: usize, b: *const u8, blen: usize): bool
+	allocations none
+	syscalls none
+	if alen ~= blen then
+		return false
+	end
+	if alen == 0 then
+		return true
+	end
+	if (a as usize) == 0 or (b as usize) == 0 then
+		return false
+	end
+	return span_eq_bytes(span(a, alen), span(b, blen))
+end
+
 // Case-insensitive match ignoring '-' and '_' so "WillOWisp", "will_o_wisp", "will-o-wisp" all match "willowisp".
-function norm_eq_lower(a: *const u8, alen: usize, target_lower: *const u8, tlen: usize): bool
-	local ai: usize = 0
+function norm_eq_lower_span(a: []const u8, target: []const u8): bool
+	allocations none
+	syscalls none
 	local ti: usize = 0
-	while ai < alen do
+	for ai in 0 ..< a.len do
 		local c: u8 = a[ai]
-		ai += 1
 		if c == ('_' as u8) or c == ('-' as u8) or c == (' ' as u8) then
 			continue
 		end
-		if ti >= tlen then
+		if ti >= target.len then
 			return false
 		end
-		if ascii_lower(c) ~= target_lower[ti] then
+		if ascii_lower(c) ~= target[ti] then
 			return false
 		end
 		ti += 1
 	end
-	return ti == tlen
+	return ti == target.len
+end
+
+function norm_eq_lower(a: *const u8, alen: usize, target_lower: *const u8, tlen: usize): bool
+	allocations none
+	syscalls none
+	if alen == 0 then
+		return tlen == 0
+	end
+	if (a as usize) == 0 or (tlen > 0 and (target_lower as usize) == 0) then
+		return false
+	end
+	local sa: []const u8 = span(a, alen)
+	local sb: []const u8 = nil
+	if tlen > 0 then
+		sb = span(target_lower, tlen)
+	end
+	return norm_eq_lower_span(sa, sb)
 end
 
 function fw_init(w: *FmtWriter, dst: *u8, cap: usize)

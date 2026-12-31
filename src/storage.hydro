@@ -63,6 +63,9 @@ const assert(sizeof(VaporStorage) == 144)
 region text
 
 function node_bit(n: u32): u64
+	allocations none
+	syscalls none
+	calls none
 	if n >= 64 then
 		return 0
 	end
@@ -70,10 +73,15 @@ function node_bit(n: u32): u64
 end
 
 function is_safeguarded(st: *const VaporStorage): bool
+	allocations none
+	syscalls none
+	calls none
 	return st.safeguard_until_step ~= 0 and st.cur_step < st.safeguard_until_step
 end
 
 export function storage_is_crashed(st: *const VaporStorage, node: u32): bool
+	allocations none
+	syscalls none
 	if st.crashed_all ~= 0 then
 		return true
 	end
@@ -223,6 +231,8 @@ end
 
 // Inter-episode wipe: volatile := 0, durable := 0, all fault latches cleared.
 export function storage_reset(st: *VaporStorage): i32
+	allocations none
+	syscalls none
 	if (st.entries as u64) ~= 0 and st.entry_cap > 0 then
 		smem.zero(st.entries as *u8, (st.entry_cap as usize) * sizeof(VaporStorageEntry))
 	end
@@ -249,6 +259,8 @@ end
 
 // Drops all unsynced volatile writes on node while preserving durable (synced) state intact.
 export function storage_crash(st: *VaporStorage, node: u32)
+	allocations none
+	syscalls none
 	if node == vt.NODE_ALL then
 		st.crashed_all = 1
 		st.crashed_mask = 0xFFFFFFFFFFFFFFFF
@@ -276,6 +288,8 @@ end
 // Intra-episode reboot: restore all durable entries into volatile FIRST;
 // only clear crashed flag if all restores succeed (leave crashed on VAPOR_ERR_FULL).
 export function storage_recover(st: *VaporStorage, node: u32): i32
+	allocations none
+	syscalls none
 	if node ~= vt.NODE_ALL and node >= 64 then
 		return vt.VAPOR_ERR_INVAL
 	end
@@ -334,6 +348,8 @@ export function storage_recover(st: *VaporStorage, node: u32): i32
 end
 
 export function storage_put(st: *VaporStorage, node: u32, key: u64, data: *const u8, len: u32): i32
+	allocations none
+	syscalls none
 	if node >= 64 then
 		return vt.VAPOR_ERR_INVAL
 	end
@@ -407,6 +423,8 @@ export function storage_put(st: *VaporStorage, node: u32, key: u64, data: *const
 end
 
 export function storage_sync(st: *VaporStorage, node: u32): i32
+	allocations none
+	syscalls none
 	if node ~= vt.NODE_ALL and node >= 64 then
 		return vt.VAPOR_ERR_INVAL
 	end
@@ -446,6 +464,8 @@ export function storage_sync(st: *VaporStorage, node: u32): i32
 end
 
 export function storage_get(st: *const VaporStorage, node: u32, key: u64, out_buf: *u8, out_cap: u32): i32
+	allocations none
+	syscalls none
 	if node >= 64 then
 		return vt.VAPOR_ERR_INVAL
 	end
@@ -471,6 +491,8 @@ export function storage_get(st: *const VaporStorage, node: u32, key: u64, out_bu
 end
 
 export function storage_apply_move(st: *VaporStorage, mv: *const vt.VaporMove): i32
+	allocations none
+	syscalls none
 	local k: u32 = mv.kind
 	local is_exp: bool = (mv.flags & vt.MOVE_FLAG_EXPIRE) ~= 0
 	if is_exp then
@@ -546,6 +568,8 @@ export function storage_apply_move(st: *VaporStorage, mv: *const vt.VaporMove): 
 end
 
 export function storage_step(st: *VaporStorage, now_ns: u64): i32
+	allocations none
+	syscalls none
 	local _unused: u64 = now_ns
 	st.cur_step = vt.sat_add_u32(st.cur_step, 1)
 	return vt.VAPOR_OK
@@ -553,6 +577,8 @@ end
 
 // Invariant: every previously synced durable key MUST remain intact & uncorrupted across crashes.
 export function storage_check_inv(st: *const VaporStorage): i32
+	allocations none
+	syscalls none
 	if st.data_used > st.data_cap then
 		return ST_INV_BOUNDS
 	end
@@ -580,6 +606,8 @@ export function storage_check_inv(st: *const VaporStorage): i32
 end
 
 export function storage_snap_hash(st: *const VaporStorage): u64
+	allocations none
+	syscalls none
 	local h: u64 = 0x53544F534E415031 // "STOSNAP1"
 	h = vt.hash_mix_u64(h, st.write_count)
 	h = vt.hash_mix_u64(h, st.sync_count)

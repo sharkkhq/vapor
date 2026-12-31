@@ -81,6 +81,9 @@ const assert(sizeof(VaporNet) == 208)
 region text
 
 function node_bit(n: u32): u64
+	allocations none
+	syscalls none
+	calls none
 	if n >= 64 then
 		return 0
 	end
@@ -88,6 +91,9 @@ function node_bit(n: u32): u64
 end
 
 function is_safeguarded(net: *const VaporNet): bool
+	allocations none
+	syscalls none
+	calls none
 	return net.safeguard_until_step ~= 0 and net.cur_step < net.safeguard_until_step
 end
 
@@ -215,6 +221,9 @@ export function net_init(
 end
 
 export function net_set_payload_buf(net: *VaporNet, payload_buf: *u8, payload_cap: u32)
+	allocations none
+	syscalls none
+	calls none
 	net.payload_buf = payload_buf
 	if (payload_buf as u64) == 0 then
 		net.payload_cap = 0
@@ -225,19 +234,30 @@ export function net_set_payload_buf(net: *VaporNet, payload_buf: *u8, payload_ca
 end
 
 export function net_set_deliver_cb(net: *VaporNet, fn_ptr: u64, ctx: u64)
+	allocations none
+	syscalls none
+	calls none
 	net.deliver_fn = fn_ptr
 	net.deliver_ctx = ctx
 end
 
 export function net_set_base_latency(net: *VaporNet, base_latency_ns: u64)
+	allocations none
+	syscalls none
+	calls none
 	net.base_latency_ns = base_latency_ns
 end
 
 export function net_set_seed(net: *VaporNet, master_seed: u64)
+	allocations none
+	syscalls none
+	calls none
 	net.master_seed = master_seed
 end
 
 export function net_is_partitioned(net: *const VaporNet, src: u32, dst: u32): bool
+	allocations none
+	syscalls none
 	if src >= net.node_cap or dst >= net.node_cap then
 		return false
 	end
@@ -245,6 +265,9 @@ export function net_is_partitioned(net: *const VaporNet, src: u32, dst: u32): bo
 end
 
 export function net_node_is_crashed(net: *const VaporNet, node: u32): bool
+	allocations none
+	syscalls none
+	calls none
 	if node >= net.node_cap then
 		return false
 	end
@@ -252,6 +275,9 @@ export function net_node_is_crashed(net: *const VaporNet, node: u32): bool
 end
 
 export function net_node_is_stalled(net: *const VaporNet, node: u32): bool
+	allocations none
+	syscalls none
+	calls none
 	if node >= net.node_cap then
 		return false
 	end
@@ -259,6 +285,8 @@ export function net_node_is_stalled(net: *const VaporNet, node: u32): bool
 end
 
 export function net_reset(net: *VaporNet): i32
+	allocations none
+	syscalls none
 	if (net.nodes as u64) ~= 0 and net.node_cap > 0 then
 		smem.zero(net.nodes as *u8, (net.node_cap as usize) * sizeof(VaporNetNode))
 	end
@@ -506,6 +534,8 @@ export function net_recv(
 end
 
 export function net_apply_move(net: *VaporNet, mv: *const vt.VaporMove): i32
+	allocations none
+	syscalls none
 	local k: u32 = mv.kind
 	local is_exp: bool = (mv.flags & vt.MOVE_FLAG_EXPIRE) ~= 0
 
@@ -837,6 +867,8 @@ export function net_step(net: *VaporNet, now_ns: u64): i32
 end
 
 export function net_check_inv(net: *const VaporNet): i32
+	allocations none
+	syscalls none
 	if net.pkt_in_flight > net.pkt_cap then
 		return 1
 	end
@@ -847,6 +879,8 @@ export function net_check_inv(net: *const VaporNet): i32
 end
 
 export function net_snap_hash(net: *const VaporNet): u64
+	allocations none
+	syscalls none
 	local h: u64 = 0x4E4554534E415031 // "NETSNAP1"
 	h = vt.hash_mix_u64(h, net.sent_count)
 	h = vt.hash_mix_u64(h, net.delivered_count)
