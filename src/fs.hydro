@@ -1,0 +1,559 @@
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/hooks.hydro" as vhk
+import "src/observe.hydro" as vobs
+import "src/storage_v2.hydro" as vst2
+
+export const FS_KIND_FILE: u32 = 1
+export const FS_KIND_DIR: u32 = 2
+export const FS_FLAG_ACTIVE: u32 = 1
+export const FS_FLAG_DIRTY_META: u32 = 2
+export const FS_FLAG_DIRTY_DATA: u32 = 4
+export const FS_FLAG_UNLINKED: u32 = 8
+
+export struct GengarFsNode
+	inode_id: u32
+	parent_id: u32
+	node_id: u32
+	kind: u32
+	name_hash: u64
+	size_bytes: u32
+	open_count: u32
+	flags: u32
+	data_val: u64
+	dur_parent_id: u32
+	dur_name_hash: u64
+	dur_size_bytes: u32
+	dur_data_val: u64
+	dur_active: u32
+	_pad: u32
+end
+const assert(sizeof(GengarFsNode) == 88)
+
+export struct GengarFs
+	inodes: *GengarFsNode
+	st: *vst2.GengarStorageV2
+	hooks: *vhk.GengarHookRegistry
+	obs: *vobs.GengarObserver
+	inode_cap: u32
+	inode_count: u32
+	next_inode_id: u32
+	cap_id: u32
+	cur_step: u32
+	faults_injected: u64
+end
+const assert(sizeof(GengarFs) == 64)
+
+region text
+
+export function fs_reset(fs: *GengarFs)
+	allocations none
+	syscalls none
+	fs.inode_count = 0
+	fs.next_inode_id = 1
+	fs.cur_step = 0
+	fs.faults_injected = 0
+	if fs.inode_cap > 0 then
+		smem.zero(fs.inodes as *u8, (fs.inode_cap as usize) * sizeof(GengarFsNode))
+	end
+end
+
+export function fs_init(fs: *GengarFs, inodes: *GengarFsNode, inode_cap: u32, st: *vst2.GengarStorageV2)
+	allocations none
+	syscalls none
+	smem.zero(fs as *u8, sizeof(GengarFs))
+	fs.inodes = inodes
+	if (inodes as u64) ~= 0 then
+		fs.inode_cap = inode_cap
+	end
+	fs.st = st
+	fs.cap_id = vt.CAP_KIND_FILESYSTEM
+	fs_reset(fs)
+end
+
+export function fs_set_hooks(fs: *GengarFs, hooks: *vhk.GengarHookRegistry)
+	allocations none
+	syscalls none
+	fs.hooks = hooks
+end
+
+export function fs_set_observer(fs: *GengarFs, obs: *vobs.GengarObserver)
+	allocations none
+	syscalls none
+	fs.obs = obs
+end
+
+function status(fs: *const GengarFs, node: u32): i32
+	allocations none
+	syscalls none
+	if node >= 64 or (fs.st as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if (fs.st.crashed_mask & ((1 as u64) << (node as u64))) ~= 0 then
+		return vt.VAPOR_ERR_CRASHED
+	end
+	return vt.VAPOR_OK
+end
+
+function intercept(fs: *GengarFs, node: u32, op: u32, key: u64, arg: u32, now: u64): i32
+	allocations none
+	syscalls none
+	local rc: i32 = status(fs, node)
+	if rc ~= 0 then
+		return rc
+	end
+	local req: vhk.GengarOpReq
+	local dec: vhk.GengarHookDecision
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(fs.hooks)
+	req.op_kind = op
+	req.cap_id = fs.cap_id
+	req.node_id = node
+	req.peer_node = vt.NODE_ALL
+	req.now_ns = now
+	req.handle_or_key = key
+	req.size_or_len = arg as u64
+	req.aux_u32 = arg
+	rc = vhk.hooks_eval(fs.hooks, &req, &dec)
+	if rc ~= 0 then
+		return rc
+	end
+	if (fs.obs as u64) ~= 0 and ((fs.hooks as u64) == 0 or (fs.hooks.obs as u64) ~= (fs.obs as u64)) then
+		vobs.obs_emit(fs.obs, now, fs.cur_step, vobs.OBS_KIND_OP_DECISION, fs.cap_id, node, op, dec.action as i32, req.op_id, dec.rng_draw, dec.matched_hook_id as u64)
+	end
+	if dec.action == vhk.DECISION_PASS then
+		return vt.VAPOR_OK
+	end
+	fs.faults_injected = fs.faults_injected + 1
+	if dec.action == vhk.DECISION_FAIL and dec.err_code ~= 0 then
+		return dec.err_code
+	elseif dec.action == vhk.DECISION_STALL then
+		return vt.VAPOR_ERR_STALLED
+	elseif dec.action == vhk.DECISION_DROP or (dec.flags & vhk.DEC_MOD_DELAY) ~= 0 then
+		return vt.GENGAR_ERR_NOT_READY
+	elseif dec.action == vhk.DECISION_CORRUPT then
+		return vt.GENGAR_ERR_STALE
+	end
+	return vt.VAPOR_ERR_DISABLED
+end
+
+function by_id(fs: *GengarFs, node: u32, id: u32): *GengarFsNode
+	allocations none
+	syscalls none
+	local i: u32 = 0
+	while i < fs.inode_cap do
+		local n: *GengarFsNode = &fs.inodes[i]
+		if n.node_id == node and n.inode_id == id and n.flags ~= 0 then
+			return n
+		end
+		i = i + 1
+	end
+	return 0 as *GengarFsNode
+end
+
+export function fs_lookup(fs: *GengarFs, node_id: u32, parent_id: u32, name_hash: u64, out_inode: *u32): i32
+	allocations none
+	syscalls none
+	local rc: i32 = status(fs, node_id)
+	if rc ~= 0 then
+		return rc
+	end
+	local i: u32 = 0
+	while i < fs.inode_cap do
+		local n: *GengarFsNode = &fs.inodes[i]
+		if (n.flags & FS_FLAG_ACTIVE) ~= 0 and n.node_id == node_id and n.parent_id == parent_id and n.name_hash == name_hash then
+			if (out_inode as u64) ~= 0 then
+				out_inode[0] = n.inode_id
+			end
+			return vt.VAPOR_OK
+		end
+		i = i + 1
+	end
+	return vt.VAPOR_ERR_NOT_FOUND
+end
+
+// Parent zero denotes the implicit root. Reject cycles before writing metadata.
+function check_parent(fs: *GengarFs, node: u32, parent: u32, moving: u32): i32
+	allocations none
+	syscalls none
+	local id: u32 = parent
+	while id ~= 0 do
+		if id == moving then
+			return vt.VAPOR_ERR_INVAL
+		end
+		local n: *GengarFsNode = by_id(fs, node, id)
+		if (n as u64) == 0 or (n.flags & FS_FLAG_ACTIVE) == 0 then
+			return vt.VAPOR_ERR_NOT_FOUND
+		end
+		if n.kind ~= FS_KIND_DIR then
+			return vt.GENGAR_ERR_NOT_DIR
+		end
+		id = n.parent_id
+	end
+	return vt.VAPOR_OK
+end
+
+// The metadata key authenticates the caller-owned name/parent snapshot; zero is a tombstone.
+function meta_key(id: u32): u64
+	allocations none
+	syscalls none
+	return 0x46534D4500000000 | (id as u64)
+end
+
+function data_key(id: u32): u64
+	allocations none
+	syscalls none
+	return 0x4653444100000000 | (id as u64)
+end
+
+function metadata(parent: u32, name: u64): u64
+	allocations none
+	syscalls none
+	return vt.hash_mix_u64(parent as u64, name) | 1
+end
+
+function write_meta(fs: *GengarFs, node: u32, id: u32, token: u64, now: u64): i32
+	allocations none
+	syscalls none
+	local written: u32 = 0
+	local rc: i32 = vst2.storage_v2_write(fs.st, node, meta_key(id), token, 8, now, &written)
+	if rc == 0 and written ~= 8 then
+		return vt.GENGAR_ERR_NOT_READY
+	end
+	return rc
+end
+
+function acquire(fs: *GengarFs, node: u32, parent: u32, name: u64, kind: u32, create: u32, now: u64, out_inode: *u32): i32
+	allocations none
+	syscalls none
+	if (out_inode as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local op: u32 = vhk.OP_FS_OPEN
+	if kind == FS_KIND_DIR then
+		op = vhk.OP_FS_MKDIR
+	end
+	local rc: i32 = intercept(fs, node, op, name, parent, now)
+	if rc ~= 0 then
+		return rc
+	end
+	local id: u32 = 0
+	if fs_lookup(fs, node, parent, name, &id) == 0 then
+		local existing: *GengarFsNode = by_id(fs, node, id)
+		if kind == FS_KIND_DIR then
+			return vt.GENGAR_ERR_EXISTS
+		elseif existing.kind == FS_KIND_DIR then
+			return vt.GENGAR_ERR_IS_DIR
+		elseif existing.open_count == 0xFFFFFFFF then
+			return vt.GENGAR_ERR_NO_FD
+		end
+		existing.open_count = existing.open_count + 1
+		out_inode[0] = id
+		return vt.VAPOR_OK
+	end
+	if create == 0 then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	rc = check_parent(fs, node, parent, 0)
+	if rc ~= 0 then
+		return rc
+	end
+	if fs.inode_count == fs.inode_cap then
+		return vt.VAPOR_ERR_FULL
+	end
+	id = fs.next_inode_id
+	if id == 0 then
+		return vt.GENGAR_ERR_SEQ_EXHAUSTED
+	end
+	rc = write_meta(fs, node, id, metadata(parent, name), now)
+	if rc ~= 0 then
+		return rc
+	end
+	local i: u32 = 0
+	while fs.inodes[i].flags ~= 0 do
+		i = i + 1
+	end
+	local n: *GengarFsNode = &fs.inodes[i]
+	n.inode_id = id
+	n.node_id = node
+	n.parent_id = parent
+	n.name_hash = name
+	n.kind = kind
+	n.flags = FS_FLAG_ACTIVE | FS_FLAG_DIRTY_META
+	if kind == FS_KIND_FILE then
+		n.open_count = 1
+	end
+	fs.next_inode_id = id + 1
+	fs.inode_count = fs.inode_count + 1
+	out_inode[0] = id
+	return vt.VAPOR_OK
+end
+
+export function fs_mkdir(fs: *GengarFs, node_id: u32, parent_id: u32, name_hash: u64, now_ns: u64, out_inode: *u32): i32
+	allocations none
+	syscalls none
+	return acquire(fs, node_id, parent_id, name_hash, FS_KIND_DIR, 1, now_ns, out_inode)
+end
+
+export function fs_open(fs: *GengarFs, node_id: u32, parent_id: u32, name_hash: u64, create: u32, now_ns: u64, out_inode: *u32): i32
+	allocations none
+	syscalls none
+	return acquire(fs, node_id, parent_id, name_hash, FS_KIND_FILE, create, now_ns, out_inode)
+end
+
+function check_file(fs: *GengarFs, node: u32, n: *GengarFsNode): i32
+	allocations none
+	syscalls none
+	local rc: i32 = status(fs, node)
+	if rc ~= 0 then
+		return rc
+	elseif (n as u64) == 0 then
+		return vt.VAPOR_ERR_NOT_FOUND
+	elseif n.kind == FS_KIND_DIR then
+		return vt.GENGAR_ERR_IS_DIR
+	elseif n.open_count == 0 then
+		return vt.GENGAR_ERR_CLOSED
+	end
+	return vt.VAPOR_OK
+end
+
+function release(fs: *GengarFs, n: *GengarFsNode)
+	allocations none
+	syscalls none
+	smem.zero(n as *u8, sizeof(GengarFsNode))
+	fs.inode_count = fs.inode_count - 1
+end
+
+export function fs_close(fs: *GengarFs, node_id: u32, inode_id: u32): i32
+	allocations none
+	syscalls none
+	local n: *GengarFsNode = by_id(fs, node_id, inode_id)
+	local rc: i32 = check_file(fs, node_id, n)
+	if rc ~= 0 then
+		return rc
+	end
+	n.open_count = n.open_count - 1
+	if n.open_count == 0 and n.flags == FS_FLAG_UNLINKED then
+		release(fs, n)
+	end
+	return vt.VAPOR_OK
+end
+
+export function fs_write(fs: *GengarFs, node_id: u32, inode_id: u32, data_val: u64, byte_len: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	local n: *GengarFsNode = by_id(fs, node_id, inode_id)
+	local rc: i32 = check_file(fs, node_id, n)
+	if rc ~= 0 then
+		return rc
+	end
+	local seq: u64 = fs.st.write_seq
+	local written: u32 = 0
+	rc = vst2.storage_v2_write(fs.st, node_id, data_key(inode_id), data_val, byte_len, now_ns, &written)
+	if rc ~= 0 then
+		return rc
+	end
+	if seq == fs.st.write_seq then
+		return vt.GENGAR_ERR_NOT_READY
+	end
+	n.data_val = fs.st.entries[fs.st.entry_count - 1].vol_val
+	n.size_bytes = written
+	n.flags = n.flags | FS_FLAG_DIRTY_DATA
+	return vt.VAPOR_OK
+end
+
+export function fs_read(fs: *GengarFs, node_id: u32, inode_id: u32, now_ns: u64, out_val: *u64, out_size: *u32): i32
+	allocations none
+	syscalls none
+	local n: *GengarFsNode = by_id(fs, node_id, inode_id)
+	local rc: i32 = check_file(fs, node_id, n)
+	if rc ~= 0 then
+		return rc
+	end
+	rc = vst2.storage_v2_read(fs.st, node_id, data_key(inode_id), now_ns, out_val, out_size)
+	if rc == vt.VAPOR_ERR_NOT_FOUND and n.size_bytes == 0 then
+		out_val[0] = 0
+		out_size[0] = 0
+		return vt.VAPOR_OK
+	end
+	return rc
+end
+
+export function fs_truncate(fs: *GengarFs, node_id: u32, inode_id: u32, new_size: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	local rc: i32 = intercept(fs, node_id, vhk.OP_FS_TRUNCATE, inode_id as u64, new_size, now_ns)
+	if rc ~= 0 then
+		return rc
+	end
+	local n: *GengarFsNode = by_id(fs, node_id, inode_id)
+	rc = check_file(fs, node_id, n)
+	if rc ~= 0 then
+		return rc
+	end
+	local val: u64 = n.data_val
+	if new_size < 8 then
+		val = val & (((1 as u64) << ((new_size as u64) * 8)) - 1)
+	end
+	return fs_write(fs, node_id, inode_id, val, new_size, now_ns)
+end
+
+export function fs_rename(fs: *GengarFs, node_id: u32, old_parent: u32, old_name_hash: u64, new_parent: u32, new_name_hash: u64, now_ns: u64): i32
+	allocations none
+	syscalls none
+	local rc: i32 = intercept(fs, node_id, vhk.OP_FS_RENAME, old_name_hash, old_parent, now_ns)
+	if rc ~= 0 then
+		return rc
+	end
+	local id: u32 = 0
+	rc = fs_lookup(fs, node_id, old_parent, old_name_hash, &id)
+	if rc ~= 0 or (old_parent == new_parent and old_name_hash == new_name_hash) then
+		return rc
+	end
+	if fs_lookup(fs, node_id, new_parent, new_name_hash, 0 as *u32) == 0 then
+		return vt.GENGAR_ERR_EXISTS
+	end
+	rc = check_parent(fs, node_id, new_parent, id)
+	if rc ~= 0 then
+		return rc
+	end
+	rc = write_meta(fs, node_id, id, metadata(new_parent, new_name_hash), now_ns)
+	if rc ~= 0 then
+		return rc
+	end
+	local n: *GengarFsNode = by_id(fs, node_id, id)
+	n.parent_id = new_parent
+	n.name_hash = new_name_hash
+	n.flags = n.flags | FS_FLAG_DIRTY_META
+	return vt.VAPOR_OK
+end
+
+export function fs_unlink(fs: *GengarFs, node_id: u32, parent_id: u32, name_hash: u64, now_ns: u64): i32
+	allocations none
+	syscalls none
+	local rc: i32 = intercept(fs, node_id, vhk.OP_FS_UNLINK, name_hash, parent_id, now_ns)
+	if rc ~= 0 then
+		return rc
+	end
+	local id: u32 = 0
+	rc = fs_lookup(fs, node_id, parent_id, name_hash, &id)
+	if rc ~= 0 then
+		return rc
+	end
+	local n: *GengarFsNode = by_id(fs, node_id, id)
+	if n.kind == FS_KIND_DIR then
+		local i: u32 = 0
+		while i < fs.inode_cap do
+			if fs.inodes[i].parent_id == id and (fs.inodes[i].flags & FS_FLAG_ACTIVE) ~= 0 then
+				return vt.GENGAR_ERR_NOT_EMPTY
+			end
+			i = i + 1
+		end
+	end
+	rc = write_meta(fs, node_id, id, 0, now_ns)
+	if rc == 0 then
+		n.flags = (n.flags & ~FS_FLAG_ACTIVE) | FS_FLAG_DIRTY_META | FS_FLAG_UNLINKED
+	end
+	return rc
+end
+
+// A node-wide sync can commit several inodes, or only a prefix on a torn flush.
+function snapshot(fs: *GengarFs, node: u32, recovery: bool): u32
+	allocations none
+	syscalls none
+	local restored: u32 = 0
+	local i: u32 = 0
+	while i < fs.inode_cap do
+		local n: *GengarFsNode = &fs.inodes[i]
+		i = i + 1
+		if n.flags ~= 0 and n.node_id == node then
+			local token: u64 = 0
+			local len: u32 = 0
+			if vst2.storage_v2_has_durable(fs.st, node, meta_key(n.inode_id), &token, &len) and len == 8 then
+				if token == 0 then
+					n.dur_active = 0
+				elseif token == metadata(n.parent_id, n.name_hash) then
+					n.dur_active = 1
+					n.dur_parent_id = n.parent_id
+					n.dur_name_hash = n.name_hash
+				end
+			end
+			n.dur_size_bytes = 0
+			n.dur_data_val = 0
+			vst2.storage_v2_has_durable(fs.st, node, data_key(n.inode_id), &n.dur_data_val, &n.dur_size_bytes)
+			if recovery then
+				n.open_count = 0
+				n.parent_id = n.dur_parent_id
+				n.name_hash = n.dur_name_hash
+				n.size_bytes = n.dur_size_bytes
+				n.data_val = n.dur_data_val
+			end
+			if n.dur_active ~= 0 then
+				n.flags = FS_FLAG_ACTIVE
+				restored = restored + 1
+			elseif n.open_count == 0 then
+				release(fs, n)
+			else
+				n.flags = FS_FLAG_UNLINKED
+			end
+		end
+	end
+	return restored
+end
+
+export function fs_sync(fs: *GengarFs, node_id: u32, inode_id: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	local rc: i32 = intercept(fs, node_id, vhk.OP_FS_SYNC, inode_id as u64, 0, now_ns)
+	if rc ~= 0 then
+		return rc
+	end
+	if inode_id ~= 0 and (by_id(fs, node_id, inode_id) as u64) == 0 then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	local before: u64 = fs.st.sync_count
+	rc = vst2.storage_v2_sync(fs.st, node_id, now_ns)
+	if rc == 0 and before ~= fs.st.sync_count then
+		snapshot(fs, node_id, false)
+	end
+	return rc
+end
+
+export function fs_on_node_crash(fs: *GengarFs, node_id: u32, now_ns: u64): u32
+	allocations none
+	syscalls none
+	if (fs.st as u64) == 0 or node_id >= 64 then
+		return 0
+	end
+	vst2.storage_v2_on_node_crash(fs.st, node_id, now_ns)
+	local count: u32 = snapshot(fs, node_id, true)
+	vobs.obs_emit(fs.obs, now_ns, fs.cur_step, vobs.OBS_KIND_LIFECYCLE, fs.cap_id, node_id, vhk.OP_PROC_CRASH, 0, count as u64, 0, 0)
+	return count
+end
+
+export function fs_on_node_restart(fs: *GengarFs, node_id: u32, now_ns: u64): u32
+	allocations none
+	syscalls none
+	if (fs.st as u64) == 0 or node_id >= 64 then
+		return 0
+	end
+	vst2.storage_v2_on_node_restart(fs.st, node_id, now_ns)
+	local count: u32 = snapshot(fs, node_id, true)
+	vobs.obs_emit(fs.obs, now_ns, fs.cur_step, vobs.OBS_KIND_LIFECYCLE, fs.cap_id, node_id, vhk.OP_PROC_RESTART, 0, count as u64, 0, 0)
+	return count
+end
+
+export function fs_snap_hash(fs: *const GengarFs): u64
+	allocations none
+	syscalls none
+	local h: u64 = vt.hash_bytes(&fs.inode_cap as *const u8, sizeof(GengarFs) - 32)
+	h = vt.hash_mix_u64(h, vt.hash_bytes(fs.inodes as *const u8, (fs.inode_cap as usize) * sizeof(GengarFsNode)))
+	if (fs.st as u64) ~= 0 then
+		h = vt.hash_mix_u64(h, vst2.storage_v2_snap_hash(fs.st))
+	end
+	return h
+end
+
+end
