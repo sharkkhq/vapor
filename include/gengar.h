@@ -45,6 +45,7 @@ extern "C" {
 #define GENGAR_SCENARIO_VERSION_V2       2u
 #define GENGAR_CAP_ABI_VERSION           2u
 #define GENGAR_CAP_ID_RESERVED_MIN       0xFFFF0000u
+#define GENGAR_NODE_ALL                  VAPOR_NODE_ALL
 #define GENGAR_EVENT_HANDLE_INVALID      0ULL
 
 #define GENGAR_OK                        VAPOR_OK
@@ -364,6 +365,915 @@ uint64_t gengar_rng_next_u64(gengar_rng_t *rng);
 uint64_t gengar_rng_range(gengar_rng_t *rng, uint64_t bound);
 uint64_t gengar_hash_mix_u64(uint64_t acc, uint64_t val);
 uint64_t gengar_hash_bytes(const uint8_t *data, size_t len);
+
+/* ============================================================================
+ * M3 — Operation Hooks, Observers, Invariants, Simulated Services & Adapters
+ * ============================================================================ */
+
+#define GENGAR_CAP_KIND_PROCESS          4u
+#define GENGAR_CAP_KIND_SCHEDULER        5u
+#define GENGAR_CAP_KIND_RESOURCES        6u
+#define GENGAR_CAP_KIND_FILESYSTEM       7u
+#define GENGAR_CAP_KIND_DISCOVERY        8u
+
+#define GENGAR_ERR_UNSUPPORTED_DECISION  (-19)
+#define GENGAR_ERR_REENTRANT             (-20)
+#define GENGAR_ERR_DEADLOCK              (-21)
+#define GENGAR_ERR_NO_SPACE              (-22)
+#define GENGAR_ERR_NO_FD                 (-23)
+#define GENGAR_ERR_NO_MEM                (-24)
+#define GENGAR_ERR_EXISTS                (-25)
+#define GENGAR_ERR_IS_DIR                (-26)
+#define GENGAR_ERR_NOT_DIR               (-27)
+#define GENGAR_ERR_NOT_EMPTY             (-28)
+#define GENGAR_ERR_CLOSED                (-29)
+#define GENGAR_ERR_STALE                 (-30)
+#define GENGAR_ERR_TIMEOUT               (-31)
+
+/* Observer kinds & modes */
+#define GENGAR_OBS_KIND_NONE             0u
+#define GENGAR_OBS_KIND_MOVE             1u
+#define GENGAR_OBS_KIND_EVENT            2u
+#define GENGAR_OBS_KIND_OP_DECISION      3u
+#define GENGAR_OBS_KIND_LIFECYCLE        4u
+#define GENGAR_OBS_KIND_INV_FAIL         5u
+#define GENGAR_OBS_KIND_CUSTOM           6u
+
+#define GENGAR_OBS_MODE_TELEMETRY        0u
+#define GENGAR_OBS_MODE_REPLAY           1u
+#define GENGAR_OBS_MODE_RING             2u
+
+/* Operation IDs */
+#define GENGAR_OP_NONE                   0u
+#define GENGAR_OP_NET_SEND               1u
+#define GENGAR_OP_NET_RECV               2u
+#define GENGAR_OP_NET_CONNECT            3u
+#define GENGAR_OP_NET_DISCONNECT         4u
+#define GENGAR_OP_STORAGE_READ           10u
+#define GENGAR_OP_STORAGE_WRITE          11u
+#define GENGAR_OP_STORAGE_SYNC           12u
+#define GENGAR_OP_TIME_NOW               20u
+#define GENGAR_OP_TIME_TIMER_SET         21u
+#define GENGAR_OP_TIME_TIMER_CANCEL      22u
+#define GENGAR_OP_PROC_CRASH             30u
+#define GENGAR_OP_PROC_RESTART           31u
+#define GENGAR_OP_RES_ALLOC              40u
+#define GENGAR_OP_RES_FREE               41u
+#define GENGAR_OP_RES_FD_OPEN            42u
+#define GENGAR_OP_RES_FD_CLOSE           43u
+#define GENGAR_OP_SCHED_YIELD            50u
+#define GENGAR_OP_SCHED_BLOCK            51u
+#define GENGAR_OP_SCHED_WAKE             52u
+#define GENGAR_OP_SCHED_COMPLETE         53u
+#define GENGAR_OP_RNG_DRAW               60u
+#define GENGAR_OP_FS_OPEN                70u
+#define GENGAR_OP_FS_RENAME              71u
+#define GENGAR_OP_FS_TRUNCATE            72u
+#define GENGAR_OP_FS_SYNC                73u
+#define GENGAR_OP_FS_MKDIR               74u
+#define GENGAR_OP_FS_UNLINK              75u
+#define GENGAR_OP_DISC_REGISTER          80u
+#define GENGAR_OP_DISC_RESOLVE           81u
+#define GENGAR_OP_DISC_UNREGISTER        82u
+#define GENGAR_OP_CUSTOM_BASE            1000u
+
+/* Hook Decisions & Flags */
+#define GENGAR_DECISION_PASS             0u
+#define GENGAR_DECISION_DROP             1u
+#define GENGAR_DECISION_DELAY            2u
+#define GENGAR_DECISION_DUPLICATE        3u
+#define GENGAR_DECISION_CORRUPT          4u
+#define GENGAR_DECISION_FAIL             5u
+#define GENGAR_DECISION_STALL            6u
+#define GENGAR_DECISION_REDIRECT         7u
+
+#define GENGAR_DECISION_FLAG_SHORT_CIRCUIT (1u << 0)
+#define GENGAR_DECISION_FLAG_CONSUMED_RNG  (1u << 1)
+#define GENGAR_DECISION_FLAG_COMPOSED      (1u << 2)
+#define GENGAR_DECISION_FLAG_FROM_POLICY   (1u << 3)
+#define GENGAR_DEC_MOD_DELAY               (1u << 8)
+#define GENGAR_DEC_MOD_CORRUPT             (1u << 9)
+#define GENGAR_DEC_MOD_DUPLICATE           (1u << 10)
+#define GENGAR_DEC_MOD_REDIRECT            (1u << 11)
+
+#define GENGAR_POLICY_FLAG_ACTIVE        (1u << 0)
+#define GENGAR_POLICY_FLAG_IMMUNITY      (1u << 1)
+#define GENGAR_POLICY_FLAG_ESCALATE      (1u << 2)
+
+/* Invariant IDs */
+#define GENGAR_INV_NONE                           0u
+#define GENGAR_INV_DURABLE_ACK_SURVIVES_CRASH     1001u
+#define GENGAR_INV_NO_DELIVERY_TO_CRASHED         1002u
+#define GENGAR_INV_MONOTONIC_CLOCK_NONDECREASING  1003u
+#define GENGAR_INV_RESOURCE_NO_LEAK_AFTER_REBOOT  1004u
+#define GENGAR_INV_FS_SYNCED_META_INTACT          1005u
+#define GENGAR_INV_SCHED_NO_DEADLOCK              1006u
+#define GENGAR_INV_LIVENESS_DEADLINE_EXCEEDED     2001u
+
+/* Capability Constants */
+#define GENGAR_PROC_STATE_UP             0u
+#define GENGAR_PROC_STATE_CRASHED        1u
+#define GENGAR_PROC_STATE_RESTARTING     2u
+#define GENGAR_PROC_STATE_DEAD           3u
+#define GENGAR_PROC_EVT_CRASH            1u
+#define GENGAR_PROC_EVT_RESTART          2u
+#define GENGAR_PROC_EVT_RESET            3u
+#define GENGAR_PROC_TIER_NET             10u
+#define GENGAR_PROC_TIER_STORAGE         20u
+#define GENGAR_PROC_TIER_CLOCK           30u
+#define GENGAR_PROC_TIER_SCHED           40u
+#define GENGAR_PROC_TIER_RES             50u
+#define GENGAR_PROC_TIER_FS              60u
+#define GENGAR_PROC_TIER_DISC            70u
+#define GENGAR_PROC_TIER_APP             80u
+
+#define GENGAR_CONN_CLOSED               0u
+#define GENGAR_CONN_CONNECTING           1u
+#define GENGAR_CONN_ESTABLISHED          2u
+#define GENGAR_CONN_HALF_CLOSED          3u
+
+#define GENGAR_DUR_STRICT_FSYNC          0u
+#define GENGAR_DUR_REORDERED_WRITEBACK   1u
+#define GENGAR_DUR_PARTIAL_WRITE         2u
+#define GENGAR_CRASH_PT_NONE             0u
+#define GENGAR_CRASH_PT_BEFORE_WRITE     1u
+#define GENGAR_CRASH_PT_MID_WRITE        2u
+#define GENGAR_CRASH_PT_AFTER_WRITE_BEFORE_SYNC 3u
+#define GENGAR_CRASH_PT_DURING_SYNC      4u
+
+#define GENGAR_CLK_DOMAIN_CAUSAL         0u
+#define GENGAR_CLK_DOMAIN_MONO           1u
+#define GENGAR_CLK_DOMAIN_WALL           2u
+
+#define GENGAR_TASK_FREE                 0u
+#define GENGAR_TASK_READY                1u
+#define GENGAR_TASK_RUNNING              2u
+#define GENGAR_TASK_BLOCKED_WAIT         3u
+#define GENGAR_TASK_BLOCKED_TIMER        4u
+#define GENGAR_TASK_COMPLETED            5u
+
+#define GENGAR_FS_KIND_FILE              1u
+#define GENGAR_FS_KIND_DIR               2u
+
+/* M3 POD Structs */
+
+typedef struct gengar_obs_record {
+    uint64_t seq;
+    uint64_t now_ns;
+    uint32_t step;
+    uint32_t kind;
+    uint32_t cap_id;
+    uint32_t node_id;
+    uint32_t op_or_code;
+    int32_t  action_or_status;
+    uint64_t a0;
+    uint64_t a1;
+    uint64_t a2;
+} gengar_obs_record_t;
+
+typedef struct gengar_observer {
+    gengar_obs_record_t *buf;
+    uint32_t cap;
+    uint32_t count;
+    uint32_t write_idx;
+    uint32_t mode;
+    uint32_t enabled;
+    uint32_t truncated;
+    uint32_t kind_mask;
+    uint32_t _pad;
+    uint64_t total_emitted;
+    uint64_t dropped_count;
+    uint64_t first_truncated_seq;
+    uint64_t emit_fn;
+    uint64_t emit_ctx;
+} gengar_observer_t;
+
+typedef struct gengar_op_req {
+    uint64_t op_id;
+    uint64_t parent_op_id;
+    uint64_t now_ns;
+    uint32_t op_kind;
+    uint32_t cap_id;
+    uint32_t node_id;
+    uint32_t peer_node;
+    uint64_t handle_or_key;
+    uint64_t size_or_len;
+    uint32_t flags;
+    uint32_t aux_u32;
+    uint64_t payload_ptr;
+    uint32_t payload_len;
+    uint32_t payload_cap;
+} gengar_op_req_t;
+
+typedef struct gengar_hook_decision {
+    uint32_t action;
+    uint32_t flags;
+    uint64_t delay_ns;
+    uint32_t redirect_node;
+    uint32_t dup_count;
+    int32_t  err_code;
+    uint32_t corrupt_byte_idx;
+    uint32_t corrupt_xor_mask;
+    uint32_t matched_hook_id;
+    uint64_t rng_draw;
+} gengar_hook_decision_t;
+
+typedef struct gengar_hook_entry {
+    uint32_t     hook_id;
+    int32_t      priority;
+    uint32_t     reg_order;
+    uint32_t     enabled;
+    uint32_t     op_kind_filter;
+    uint32_t     cap_id_filter;
+    uint32_t     node_filter;
+    uint32_t     _pad;
+    uint64_t     eval_fn;
+    uint64_t     user_ctx;
+    gengar_rng_t rng;
+} gengar_hook_entry_t;
+
+typedef struct gengar_policy {
+    uint32_t     policy_id;
+    int32_t      priority;
+    uint32_t     reg_order;
+    uint32_t     flags;
+    uint32_t     op_kind_filter;
+    uint32_t     cap_id_filter;
+    uint32_t     node_filter;
+    uint32_t     action;
+    uint32_t     start_step;
+    uint32_t     end_step;
+    uint32_t     base_prob_pct;
+    uint32_t     cur_prob_pct;
+    uint32_t     escalate_delta_pct;
+    uint32_t     max_prob_pct;
+    uint32_t     dup_count;
+    uint32_t     redirect_node;
+    int32_t      err_code;
+    uint32_t     corrupt_byte_idx;
+    uint32_t     corrupt_xor_mask;
+    uint32_t     _pad;
+    uint64_t     delay_ns;
+    gengar_rng_t rng;
+} gengar_policy_t;
+
+typedef struct gengar_hook_registry {
+    gengar_hook_entry_t *hooks;
+    gengar_policy_t     *policies;
+    gengar_observer_t   *obs;
+    uint32_t hook_cap;
+    uint32_t hook_count;
+    uint32_t active_hooks;
+    uint32_t policy_cap;
+    uint32_t policy_count;
+    uint32_t active_policies;
+    uint32_t next_reg_order;
+    uint32_t cur_step;
+    uint32_t in_eval;
+    uint32_t _pad;
+    uint64_t master_seed;
+    uint64_t next_op_id;
+    uint64_t eval_count;
+    uint64_t fault_decisions;
+} gengar_hook_registry_t;
+
+typedef struct gengar_liveness_watch {
+    uint32_t watch_id;
+    uint32_t inv_id;
+    uint32_t cap_id;
+    uint32_t node_id;
+    uint64_t op_id;
+    uint64_t deadline_ns;
+    uint32_t armed;
+    uint32_t satisfied;
+} gengar_liveness_watch_t;
+
+typedef struct gengar_inv_report {
+    uint32_t failed;
+    uint32_t inv_id;
+    uint32_t cap_id;
+    uint32_t node_id;
+    uint32_t first_fail_step;
+    uint32_t op_kind;
+    uint64_t op_id;
+    uint64_t first_fail_ns;
+    uint64_t detail_u64;
+} gengar_inv_report_t;
+
+typedef struct gengar_inv_tracker {
+    gengar_liveness_watch_t *watches;
+    gengar_observer_t       *obs;
+    uint32_t                 watch_cap;
+    uint32_t                 watch_count;
+    gengar_inv_report_t      report;
+} gengar_inv_tracker_t;
+
+typedef struct gengar_proc_node {
+    uint32_t state;
+    uint32_t pending_io_count;
+    uint64_t incarnation;
+    uint64_t volatile_gen;
+    uint64_t crash_count;
+    uint64_t restart_count;
+    uint64_t last_crash_ns;
+    uint64_t last_restart_ns;
+} gengar_proc_node_t;
+
+typedef struct gengar_proc_listener {
+    uint32_t listener_id;
+    uint32_t tier;
+    uint32_t reg_order;
+    uint32_t enabled;
+    uint64_t notify_fn;
+    uint64_t user_ctx;
+} gengar_proc_listener_t;
+
+typedef struct gengar_process {
+    gengar_proc_node_t     *nodes;
+    gengar_proc_listener_t *listeners;
+    gengar_hook_registry_t *hooks;
+    gengar_observer_t      *obs;
+    uint32_t node_cap;
+    uint32_t listener_cap;
+    uint32_t listener_count;
+    uint32_t next_reg_order;
+    uint32_t cap_id;
+    uint32_t cur_step;
+    uint64_t total_crashes;
+    uint64_t total_restarts;
+    uint64_t faults_injected;
+} gengar_process_t;
+
+typedef struct gengar_net_link {
+    uint32_t src_node;
+    uint32_t dst_node;
+    uint32_t partitioned;
+    uint32_t max_queue_pkts;
+    uint32_t max_queue_bytes;
+    uint32_t queued_pkts;
+    uint32_t queued_bytes;
+    uint32_t conn_state;
+    uint64_t base_latency_ns;
+    uint64_t bandwidth_bps;
+    uint64_t next_free_tx_ns;
+    uint64_t link_seq;
+} gengar_net_link_t;
+
+typedef struct gengar_net_v2_pkt {
+    uint64_t deliver_at_ns;
+    uint64_t link_seq;
+    uint64_t pkt_seq;
+    uint64_t op_id;
+    uint32_t src_node;
+    uint32_t dst_node;
+    uint32_t payload_off;
+    uint32_t payload_len;
+    uint32_t flags;
+    uint32_t _pad;
+} gengar_net_v2_pkt_t;
+
+typedef struct gengar_net_v2 {
+    gengar_net_link_t      *links;
+    gengar_net_v2_pkt_t    *pkts;
+    uint8_t                *payload_buf;
+    gengar_hook_registry_t *hooks;
+    gengar_observer_t      *obs;
+    uint64_t deliver_fn;
+    uint64_t deliver_ctx;
+    uint32_t link_cap;
+    uint32_t link_count;
+    uint32_t pkt_cap;
+    uint32_t pkt_in_flight;
+    uint32_t payload_cap;
+    uint32_t payload_used;
+    uint32_t node_cap;
+    uint32_t cap_id;
+    uint32_t cur_step;
+    uint32_t _pad;
+    uint64_t crashed_mask;
+    uint64_t last_now_ns;
+    uint64_t pkt_seq;
+    uint64_t sent_count;
+    uint64_t delivered_count;
+    uint64_t dropped_count;
+    uint64_t queue_drop_count;
+    uint64_t corrupted_count;
+    uint64_t faults_injected;
+} gengar_net_v2_t;
+
+typedef struct gengar_storage_v2_entry {
+    uint32_t node_id;
+    uint32_t flags;
+    uint64_t key;
+    uint64_t vol_val;
+    uint64_t dur_val;
+    uint32_t vol_len;
+    uint32_t dur_len;
+    uint32_t partial_len;
+    uint32_t flush_order;
+    uint64_t write_seq;
+} gengar_storage_v2_entry_t;
+
+typedef struct gengar_storage_v2 {
+    gengar_storage_v2_entry_t *entries;
+    gengar_hook_registry_t    *hooks;
+    gengar_observer_t         *obs;
+    uint32_t entry_cap;
+    uint32_t entry_count;
+    uint32_t durability_policy;
+    uint32_t crash_point;
+    uint32_t crash_target_node;
+    uint32_t crash_after_ops;
+    uint32_t cap_id;
+    uint32_t cur_step;
+    uint64_t capacity_bytes;
+    uint64_t used_bytes;
+    uint64_t crashed_mask;
+    uint64_t write_seq;
+    uint64_t op_count;
+    uint64_t sync_count;
+    uint64_t partial_write_count;
+    uint64_t faults_injected;
+} gengar_storage_v2_t;
+
+typedef struct gengar_fs_node {
+    uint32_t inode_id;
+    uint32_t parent_id;
+    uint32_t node_id;
+    uint32_t kind;
+    uint64_t name_hash;
+    uint32_t size_bytes;
+    uint32_t open_count;
+    uint32_t flags;
+    uint64_t data_val;
+    uint32_t dur_parent_id;
+    uint64_t dur_name_hash;
+    uint32_t dur_size_bytes;
+    uint64_t dur_data_val;
+    uint32_t dur_active;
+    uint32_t _pad;
+} gengar_fs_node_t;
+
+typedef struct gengar_fs {
+    gengar_fs_node_t       *inodes;
+    gengar_storage_v2_t    *st;
+    gengar_hook_registry_t *hooks;
+    gengar_observer_t      *obs;
+    uint32_t inode_cap;
+    uint32_t inode_count;
+    uint32_t next_inode_id;
+    uint32_t cap_id;
+    uint32_t cur_step;
+    uint64_t faults_injected;
+} gengar_fs_t;
+
+typedef struct gengar_clock_v2_node {
+    int64_t  mono_drift_ppm;
+    uint64_t last_mono_ns;
+    int64_t  wall_skew_ns;
+    int64_t  wall_drift_ppm;
+    int64_t  wall_jump_ns;
+    uint64_t frozen_wall_ns;
+    uint32_t mono_frozen;
+    uint32_t wall_frozen;
+    uint32_t crashed;
+    uint32_t _pad;
+} gengar_clock_v2_node_t;
+
+typedef struct gengar_clock_timer {
+    uint32_t timer_id;
+    uint32_t node_id;
+    uint32_t clock_domain;
+    uint32_t active;
+    uint64_t fire_at_ns;
+    uint32_t fired;
+    uint32_t _pad;
+    uint64_t user_ctx;
+} gengar_clock_timer_t;
+
+typedef struct gengar_clock_v2 {
+    gengar_clock_v2_node_t *nodes;
+    gengar_clock_timer_t   *timers;
+    gengar_hook_registry_t *hooks;
+    gengar_observer_t      *obs;
+    uint64_t causal_now_ns;
+    uint32_t node_cap;
+    uint32_t timer_cap;
+    uint32_t cap_id;
+    uint32_t cur_step;
+} gengar_clock_v2_t;
+
+typedef struct gengar_task {
+    uint32_t task_id;
+    uint32_t node_id;
+    uint32_t state;
+    int32_t  priority;
+    uint64_t wait_key;
+    uint64_t wake_at_ns;
+    uint64_t yield_count;
+    uint64_t run_count;
+    uint64_t user_ctx;
+} gengar_task_t;
+
+typedef struct gengar_scheduler {
+    gengar_task_t          *tasks;
+    gengar_hook_registry_t *hooks;
+    gengar_observer_t      *obs;
+    uint32_t task_cap;
+    uint32_t task_count;
+    uint32_t cap_id;
+    uint32_t current_task_id;
+    uint32_t cur_step;
+    uint32_t _pad;
+    uint64_t last_now_ns;
+    uint64_t pick_count;
+    uint64_t deadlock_count;
+    uint64_t faults_injected;
+} gengar_scheduler_t;
+
+typedef struct gengar_res_node {
+    uint64_t mem_limit;
+    uint64_t mem_used;
+    uint64_t mem_peak;
+    uint32_t fd_limit;
+    uint32_t fd_used;
+    uint32_t fd_peak;
+    uint32_t queue_limit;
+    uint32_t queue_used;
+    uint32_t next_fd;
+    uint64_t alloc_count;
+    uint64_t alloc_fail_count;
+    uint64_t fd_open_count;
+    uint64_t fd_fail_count;
+} gengar_res_node_t;
+
+typedef struct gengar_res_alloc {
+    uint64_t alloc_id;
+    uint64_t bytes;
+    uint32_t node_id;
+    uint32_t active;
+} gengar_res_alloc_t;
+
+typedef struct gengar_resources {
+    gengar_res_node_t      *nodes;
+    gengar_res_alloc_t     *allocs;
+    gengar_hook_registry_t *hooks;
+    gengar_observer_t      *obs;
+    uint32_t node_cap;
+    uint32_t alloc_cap;
+    uint32_t cap_id;
+    uint32_t cur_step;
+    uint64_t next_alloc_id;
+    uint64_t faults_injected;
+} gengar_resources_t;
+
+typedef struct gengar_disc_record {
+    uint32_t service_id;
+    uint32_t node_id;
+    uint32_t port;
+    uint32_t active;
+    uint64_t version;
+    uint64_t registered_at_ns;
+    uint64_t ttl_ns;
+} gengar_disc_record_t;
+
+typedef struct gengar_disc_cache_entry {
+    uint32_t client_node;
+    uint32_t service_id;
+    uint32_t target_node;
+    uint32_t port;
+    uint32_t valid;
+    uint32_t _pad;
+    uint64_t version;
+    uint64_t cached_at_ns;
+    uint64_t expires_at_ns;
+} gengar_disc_cache_entry_t;
+
+typedef struct gengar_discovery {
+    gengar_disc_record_t      *records;
+    gengar_disc_cache_entry_t *cache;
+    gengar_hook_registry_t    *hooks;
+    gengar_observer_t         *obs;
+    uint32_t record_cap;
+    uint32_t cache_cap;
+    uint32_t cap_id;
+    uint32_t cur_step;
+    uint64_t partition_mask;
+    uint64_t next_version;
+    uint64_t resolve_count;
+    uint64_t stale_count;
+    uint64_t fail_count;
+    uint64_t faults_injected;
+} gengar_discovery_t;
+
+typedef struct gengar_service {
+    uint64_t ctx;
+    uint32_t node_id;
+    uint32_t is_simulated;
+    uint64_t net_send_fn;
+    uint64_t net_recv_fn;
+    uint64_t storage_write_fn;
+    uint64_t storage_read_fn;
+    uint64_t storage_sync_fn;
+    uint64_t clock_now_fn;
+    uint64_t rng_u64_fn;
+    uint64_t alloc_fn;
+    uint64_t free_fn;
+} gengar_service_t;
+
+typedef struct gengar_sim_env {
+    gengar_process_t       *proc;
+    gengar_net_v2_t        *net;
+    gengar_storage_v2_t    *storage;
+    gengar_clock_v2_t      *clock;
+    gengar_scheduler_t     *sched;
+    gengar_resources_t     *res;
+    gengar_fs_t            *fs;
+    gengar_discovery_t     *disc;
+    gengar_hook_registry_t *hooks;
+    gengar_observer_t      *obs;
+    gengar_inv_tracker_t   *inv;
+    gengar_rng_t            app_rng;
+    uint64_t                now_ns;
+    uint32_t                cur_step;
+    uint32_t                _pad;
+} gengar_sim_env_t;
+
+typedef struct gengar_normal_msg {
+    uint32_t src_node;
+    uint32_t dst_node;
+    uint32_t len;
+    uint32_t occupied;
+    uint8_t  data[64];
+} gengar_normal_msg_t;
+
+typedef struct gengar_normal_kv {
+    uint32_t node_id;
+    uint32_t byte_len;
+    uint64_t key;
+    uint64_t val;
+    uint32_t occupied;
+    uint32_t _pad;
+} gengar_normal_kv_t;
+
+typedef struct gengar_normal_env {
+    gengar_normal_msg_t *msgs;
+    gengar_normal_kv_t  *kvs;
+    uint32_t             msg_cap;
+    uint32_t             kv_cap;
+    uint64_t             now_ns;
+    uint64_t             next_alloc_id;
+    gengar_rng_t         rng;
+} gengar_normal_env_t;
+
+/* Compact C ABI Request/Descriptor Structs (all C ABI calls <= 6 register args) */
+typedef struct gengar_hook_desc {
+    uint32_t hook_id;
+    int32_t  priority;
+    uint32_t op_kind_filter;
+    uint32_t cap_id_filter;
+    uint32_t node_filter;
+    uint32_t _pad;
+    uint64_t eval_fn;
+    uint64_t user_ctx;
+} gengar_hook_desc_t;
+
+typedef struct gengar_net_v2_buffers {
+    gengar_net_link_t   *links;
+    gengar_net_v2_pkt_t *pkts;
+    uint8_t             *payload_buf;
+    uint32_t             link_cap;
+    uint32_t             pkt_cap;
+    uint32_t             payload_cap;
+    uint32_t             node_cap;
+    uint32_t             cap_id;
+    uint32_t             _pad;
+} gengar_net_v2_buffers_t;
+
+typedef struct gengar_net_link_cfg {
+    uint32_t src;
+    uint32_t dst;
+    uint32_t max_queue_pkts;
+    uint32_t max_queue_bytes;
+    uint64_t base_latency_ns;
+    uint64_t bandwidth_bps;
+} gengar_net_link_cfg_t;
+
+typedef struct gengar_net_recv_meta {
+    uint32_t src_node;
+    uint32_t len;
+} gengar_net_recv_meta_t;
+
+typedef struct gengar_storage_write_req {
+    uint32_t node_id;
+    uint32_t byte_len;
+    uint64_t key;
+    uint64_t val;
+    uint64_t now_ns;
+} gengar_storage_write_req_t;
+
+typedef struct gengar_fs_open_req {
+    uint32_t node_id;
+    uint32_t parent_id;
+    uint32_t create;
+    uint32_t _pad;
+    uint64_t name_hash;
+    uint64_t now_ns;
+} gengar_fs_open_req_t;
+
+typedef struct gengar_fs_rename_req {
+    uint32_t node_id;
+    uint32_t old_parent;
+    uint32_t new_parent;
+    uint32_t _pad;
+    uint64_t old_name_hash;
+    uint64_t new_name_hash;
+    uint64_t now_ns;
+} gengar_fs_rename_req_t;
+
+typedef struct gengar_disc_answer {
+    uint32_t node_id;
+    uint32_t port;
+    uint32_t is_stale;
+    uint32_t _pad;
+    uint64_t version;
+} gengar_disc_answer_t;
+
+/* M3 Function Prototypes */
+size_t   gengar_obs_scratch_bytes(uint32_t record_cap);
+void     gengar_obs_init(gengar_observer_t *obs, gengar_obs_record_t *buf, uint32_t cap, uint32_t mode);
+void     gengar_obs_reset(gengar_observer_t *obs);
+void     gengar_obs_set_enabled(gengar_observer_t *obs, uint32_t enabled);
+void     gengar_obs_set_filter(gengar_observer_t *obs, uint32_t kind_mask);
+void     gengar_obs_set_callback(gengar_observer_t *obs, uint64_t emit_fn, uint64_t emit_ctx);
+uint32_t gengar_obs_is_truncated(const gengar_observer_t *obs);
+int32_t  gengar_obs_record_at(const gengar_observer_t *obs, uint32_t index, gengar_obs_record_t *out_rec);
+
+size_t   gengar_hooks_scratch_bytes(uint32_t hook_cap, uint32_t policy_cap);
+uint32_t gengar_hooks_legal_decisions(uint32_t op_kind);
+void     gengar_hooks_init(gengar_hook_registry_t *reg, gengar_hook_entry_t *hooks, uint32_t hook_cap, gengar_policy_t *policies, uint32_t policy_cap, uint64_t master_seed);
+void     gengar_hooks_set_observer(gengar_hook_registry_t *reg, gengar_observer_t *obs);
+void     gengar_hooks_reset(gengar_hook_registry_t *reg, uint64_t master_seed);
+void     gengar_hooks_step(gengar_hook_registry_t *reg, uint32_t cur_step);
+int32_t  gengar_hooks_register(gengar_hook_registry_t *reg, const gengar_hook_desc_t *desc);
+int32_t  gengar_hooks_set_enabled(gengar_hook_registry_t *reg, uint32_t hook_id, uint32_t enabled);
+int32_t  gengar_hooks_add_policy(gengar_hook_registry_t *reg, const gengar_policy_t *pol);
+uint32_t gengar_hooks_cure_policies(gengar_hook_registry_t *reg, uint32_t cap_id, uint32_t target_node);
+void     gengar_hooks_clear_policies(gengar_hook_registry_t *reg);
+int32_t  gengar_hooks_eval(gengar_hook_registry_t *reg, const gengar_op_req_t *req, gengar_hook_decision_t *out_dec);
+
+void     gengar_inv_init(gengar_inv_tracker_t *tr, gengar_liveness_watch_t *watches, uint32_t watch_cap);
+void     gengar_inv_set_observer(gengar_inv_tracker_t *tr, gengar_observer_t *obs);
+void     gengar_inv_reset(gengar_inv_tracker_t *tr);
+void     gengar_inv_record_failure(gengar_inv_tracker_t *tr, const gengar_inv_report_t *rep);
+int32_t  gengar_inv_arm_liveness(gengar_inv_tracker_t *tr, const gengar_liveness_watch_t *w);
+int32_t  gengar_inv_satisfy_liveness(gengar_inv_tracker_t *tr, uint32_t watch_id);
+uint32_t gengar_inv_check_liveness(gengar_inv_tracker_t *tr, uint32_t step, uint64_t now_ns);
+
+void     gengar_proc_init(gengar_process_t *proc, gengar_proc_node_t *nodes, uint32_t node_cap, gengar_proc_listener_t *listeners, uint32_t listener_cap, uint32_t cap_id);
+void     gengar_proc_set_hooks(gengar_process_t *proc, gengar_hook_registry_t *hooks);
+void     gengar_proc_set_observer(gengar_process_t *proc, gengar_observer_t *obs);
+int32_t  gengar_proc_reset(gengar_process_t *proc);
+int32_t  gengar_proc_register_listener(gengar_process_t *proc, uint32_t listener_id, uint32_t tier, uint64_t notify_fn, uint64_t user_ctx);
+uint32_t gengar_proc_is_up(const gengar_process_t *proc, uint32_t node_id);
+uint32_t gengar_proc_is_crashed(const gengar_process_t *proc, uint32_t node_id);
+uint64_t gengar_proc_incarnation(const gengar_process_t *proc, uint32_t node_id);
+int32_t  gengar_proc_io_begin(gengar_process_t *proc, uint32_t node_id);
+int32_t  gengar_proc_io_end(gengar_process_t *proc, uint32_t node_id);
+int32_t  gengar_proc_crash(gengar_process_t *proc, uint32_t node_id, uint64_t now_ns);
+int32_t  gengar_proc_restart(gengar_process_t *proc, uint32_t node_id, uint64_t now_ns);
+uint64_t gengar_proc_snap_hash(const gengar_process_t *proc);
+
+void     gengar_net_v2_init(gengar_net_v2_t *net, const gengar_net_v2_buffers_t *bufs);
+void     gengar_net_v2_set_hooks(gengar_net_v2_t *net, gengar_hook_registry_t *hooks);
+void     gengar_net_v2_set_observer(gengar_net_v2_t *net, gengar_observer_t *obs);
+void     gengar_net_v2_set_deliver_cb(gengar_net_v2_t *net, uint64_t deliver_fn, uint64_t deliver_ctx);
+int32_t  gengar_net_v2_reset(gengar_net_v2_t *net);
+int32_t  gengar_net_v2_config_link(gengar_net_v2_t *net, const gengar_net_link_cfg_t *cfg);
+int32_t  gengar_net_v2_set_partition(gengar_net_v2_t *net, uint32_t src, uint32_t dst, uint32_t partitioned);
+int32_t  gengar_net_v2_connect(gengar_net_v2_t *net, uint32_t src, uint32_t dst, uint64_t now_ns);
+int32_t  gengar_net_v2_disconnect(gengar_net_v2_t *net, uint32_t src, uint32_t dst, uint64_t now_ns);
+uint32_t gengar_net_v2_conn_state(const gengar_net_v2_t *net, uint32_t src, uint32_t dst);
+int32_t  gengar_net_v2_send(gengar_net_v2_t *net, uint32_t src, uint32_t dst, const uint8_t *data, uint32_t len, uint64_t now_ns);
+int32_t  gengar_net_v2_deliver_due(gengar_net_v2_t *net, uint64_t now_ns);
+int32_t  gengar_net_v2_recv(gengar_net_v2_t *net, uint32_t dst, uint64_t now_ns, uint8_t *out_buf, uint32_t buf_cap, gengar_net_recv_meta_t *out_meta);
+uint32_t gengar_net_v2_on_node_crash(gengar_net_v2_t *net, uint32_t node_id, uint64_t now_ns);
+uint32_t gengar_net_v2_on_node_restart(gengar_net_v2_t *net, uint32_t node_id, uint64_t now_ns);
+uint64_t gengar_net_v2_next_wakeup_ns(const gengar_net_v2_t *net, uint64_t now_ns);
+uint64_t gengar_net_v2_snap_hash(const gengar_net_v2_t *net);
+
+void     gengar_storage_v2_init(gengar_storage_v2_t *st, gengar_storage_v2_entry_t *entries, uint32_t entry_cap);
+void     gengar_storage_v2_set_hooks(gengar_storage_v2_t *st, gengar_hook_registry_t *hooks);
+void     gengar_storage_v2_set_observer(gengar_storage_v2_t *st, gengar_observer_t *obs);
+int32_t  gengar_storage_v2_set_policy(gengar_storage_v2_t *st, uint32_t durability_policy, uint64_t capacity_bytes);
+int32_t  gengar_storage_v2_arm_crash_point(gengar_storage_v2_t *st, uint32_t target_node, uint32_t crash_point, uint32_t after_ops);
+void     gengar_storage_v2_reset(gengar_storage_v2_t *st);
+int32_t  gengar_storage_v2_write(gengar_storage_v2_t *st, const gengar_storage_write_req_t *req, uint32_t *out_bytes_written);
+int32_t  gengar_storage_v2_read(gengar_storage_v2_t *st, uint32_t node_id, uint64_t key, uint64_t now_ns, uint64_t *out_val, uint32_t *out_len);
+int32_t  gengar_storage_v2_sync(gengar_storage_v2_t *st, uint32_t node_id, uint64_t now_ns);
+uint32_t gengar_storage_v2_on_node_crash(gengar_storage_v2_t *st, uint32_t node_id, uint64_t now_ns);
+uint32_t gengar_storage_v2_on_node_restart(gengar_storage_v2_t *st, uint32_t node_id, uint64_t now_ns);
+uint32_t gengar_storage_v2_has_durable(const gengar_storage_v2_t *st, uint32_t node_id, uint64_t key, uint64_t *out_val, uint32_t *out_len);
+uint64_t gengar_storage_v2_snap_hash(const gengar_storage_v2_t *st);
+
+void     gengar_fs_init(gengar_fs_t *fs, gengar_fs_node_t *inodes, uint32_t inode_cap, gengar_storage_v2_t *st);
+void     gengar_fs_set_hooks(gengar_fs_t *fs, gengar_hook_registry_t *hooks);
+void     gengar_fs_set_observer(gengar_fs_t *fs, gengar_observer_t *obs);
+void     gengar_fs_reset(gengar_fs_t *fs);
+int32_t  gengar_fs_mkdir(gengar_fs_t *fs, uint32_t node_id, uint32_t parent_id, uint64_t name_hash, uint64_t now_ns, uint32_t *out_inode);
+int32_t  gengar_fs_open(gengar_fs_t *fs, const gengar_fs_open_req_t *req, uint32_t *out_inode);
+int32_t  gengar_fs_close(gengar_fs_t *fs, uint32_t node_id, uint32_t inode_id);
+int32_t  gengar_fs_write(gengar_fs_t *fs, uint32_t node_id, uint32_t inode_id, uint64_t data_val, uint32_t byte_len, uint64_t now_ns);
+int32_t  gengar_fs_read(gengar_fs_t *fs, uint32_t node_id, uint32_t inode_id, uint64_t now_ns, uint64_t *out_val, uint32_t *out_size);
+int32_t  gengar_fs_truncate(gengar_fs_t *fs, uint32_t node_id, uint32_t inode_id, uint32_t new_size, uint64_t now_ns);
+int32_t  gengar_fs_rename(gengar_fs_t *fs, const gengar_fs_rename_req_t *req);
+int32_t  gengar_fs_unlink(gengar_fs_t *fs, uint32_t node_id, uint32_t parent_id, uint64_t name_hash, uint64_t now_ns);
+int32_t  gengar_fs_sync(gengar_fs_t *fs, uint32_t node_id, uint32_t inode_id, uint64_t now_ns);
+int32_t  gengar_fs_lookup(gengar_fs_t *fs, uint32_t node_id, uint32_t parent_id, uint64_t name_hash, uint32_t *out_inode);
+uint32_t gengar_fs_on_node_crash(gengar_fs_t *fs, uint32_t node_id, uint64_t now_ns);
+uint32_t gengar_fs_on_node_restart(gengar_fs_t *fs, uint32_t node_id, uint64_t now_ns);
+uint64_t gengar_fs_snap_hash(const gengar_fs_t *fs);
+
+void     gengar_clock_v2_init(gengar_clock_v2_t *clk, gengar_clock_v2_node_t *nodes, uint32_t node_cap, gengar_clock_timer_t *timers, uint32_t timer_cap);
+void     gengar_clock_v2_set_hooks(gengar_clock_v2_t *clk, gengar_hook_registry_t *hooks);
+void     gengar_clock_v2_set_observer(gengar_clock_v2_t *clk, gengar_observer_t *obs);
+void     gengar_clock_v2_reset(gengar_clock_v2_t *clk);
+int32_t  gengar_clock_v2_set_mono_drift(gengar_clock_v2_t *clk, uint32_t node, int64_t ppm);
+int32_t  gengar_clock_v2_set_wall_skew(gengar_clock_v2_t *clk, uint32_t node, int64_t skew_ns);
+int32_t  gengar_clock_v2_set_wall_drift(gengar_clock_v2_t *clk, uint32_t node, int64_t ppm);
+int32_t  gengar_clock_v2_wall_jump(gengar_clock_v2_t *clk, uint32_t node, int64_t delta_ns);
+int32_t  gengar_clock_v2_freeze(gengar_clock_v2_t *clk, uint32_t node, uint32_t domain);
+int32_t  gengar_clock_v2_unfreeze(gengar_clock_v2_t *clk, uint32_t node, uint32_t domain);
+int32_t  gengar_clock_v2_mono_ns(gengar_clock_v2_t *clk, uint32_t node, uint64_t *out_ns);
+int32_t  gengar_clock_v2_wall_ns(gengar_clock_v2_t *clk, uint32_t node, uint64_t *out_ns);
+int32_t  gengar_clock_v2_timer_set(gengar_clock_v2_t *clk, uint32_t node, uint32_t timer_id, uint32_t domain, uint64_t fire_at_ns, uint64_t user_ctx);
+int32_t  gengar_clock_v2_timer_cancel(gengar_clock_v2_t *clk, uint32_t timer_id);
+int32_t  gengar_clock_v2_poll_timer(gengar_clock_v2_t *clk, gengar_clock_timer_t *out_timer);
+uint64_t gengar_clock_v2_next_wakeup_ns(const gengar_clock_v2_t *clk);
+int32_t  gengar_clock_v2_on_node_crash(gengar_clock_v2_t *clk, uint32_t node);
+int32_t  gengar_clock_v2_on_node_restart(gengar_clock_v2_t *clk, uint32_t node);
+uint64_t gengar_clock_v2_snap_hash(const gengar_clock_v2_t *clk);
+
+void     gengar_sched_init(gengar_scheduler_t *sched, gengar_task_t *tasks, uint32_t task_cap, uint32_t cap_id);
+void     gengar_sched_set_hooks(gengar_scheduler_t *sched, gengar_hook_registry_t *hooks);
+void     gengar_sched_set_observer(gengar_scheduler_t *sched, gengar_observer_t *obs);
+int32_t  gengar_sched_reset(gengar_scheduler_t *sched);
+int32_t  gengar_sched_spawn(gengar_scheduler_t *sched, uint32_t task_id, uint32_t node_id, int32_t priority, uint64_t user_ctx);
+int32_t  gengar_sched_yield(gengar_scheduler_t *sched, uint32_t task_id, uint64_t now_ns);
+int32_t  gengar_sched_block_wait(gengar_scheduler_t *sched, uint32_t task_id, uint64_t wait_key, uint64_t now_ns);
+int32_t  gengar_sched_block_timer(gengar_scheduler_t *sched, uint32_t task_id, uint64_t wake_at_ns, uint64_t now_ns);
+uint32_t gengar_sched_wake_key(gengar_scheduler_t *sched, uint64_t wait_key, uint64_t now_ns);
+int32_t  gengar_sched_wake_task(gengar_scheduler_t *sched, uint32_t task_id, uint64_t now_ns);
+int32_t  gengar_sched_complete(gengar_scheduler_t *sched, uint32_t task_id, uint64_t now_ns);
+uint32_t gengar_sched_on_node_crash(gengar_scheduler_t *sched, uint32_t node_id, uint64_t now_ns);
+uint32_t gengar_sched_ready_count(const gengar_scheduler_t *sched);
+uint32_t gengar_sched_ready_list(const gengar_scheduler_t *sched, uint32_t *out_ids, uint32_t cap);
+uint64_t gengar_sched_next_wakeup_ns(const gengar_scheduler_t *sched, uint64_t now_ns);
+int32_t  gengar_sched_select_next(gengar_scheduler_t *sched, uint64_t now_ns, uint32_t *out_task_id);
+uint64_t gengar_sched_snap_hash(const gengar_scheduler_t *sched);
+
+void     gengar_res_init(gengar_resources_t *res, gengar_res_node_t *nodes, uint32_t node_cap, gengar_res_alloc_t *allocs, uint32_t alloc_cap, uint32_t cap_id);
+void     gengar_res_set_hooks(gengar_resources_t *res, gengar_hook_registry_t *hooks);
+void     gengar_res_set_observer(gengar_resources_t *res, gengar_observer_t *obs);
+int32_t  gengar_res_reset(gengar_resources_t *res);
+int32_t  gengar_res_set_limits(gengar_resources_t *res, uint32_t node_id, uint64_t mem_limit, uint32_t fd_limit, uint32_t queue_limit);
+int32_t  gengar_res_alloc(gengar_resources_t *res, uint32_t node_id, uint64_t bytes, uint64_t now_ns, uint64_t *out_alloc_id);
+int32_t  gengar_res_free(gengar_resources_t *res, uint32_t node_id, uint64_t alloc_id, uint64_t now_ns);
+int32_t  gengar_res_fd_open(gengar_resources_t *res, uint32_t node_id, uint64_t now_ns, uint32_t *out_fd);
+int32_t  gengar_res_fd_close(gengar_resources_t *res, uint32_t node_id, uint32_t fd, uint64_t now_ns);
+int32_t  gengar_res_queue_acquire(gengar_resources_t *res, uint32_t node_id, uint32_t count);
+int32_t  gengar_res_queue_release(gengar_resources_t *res, uint32_t node_id, uint32_t count);
+uint32_t gengar_res_on_node_crash(gengar_resources_t *res, uint32_t node_id, uint64_t now_ns);
+uint32_t gengar_res_is_clean(const gengar_resources_t *res, uint32_t node_id);
+uint64_t gengar_res_snap_hash(const gengar_resources_t *res);
+
+void     gengar_disc_init(gengar_discovery_t *disc, gengar_disc_record_t *records, uint32_t record_cap, gengar_disc_cache_entry_t *cache, uint32_t cache_cap, uint32_t cap_id);
+void     gengar_disc_set_hooks(gengar_discovery_t *disc, gengar_hook_registry_t *hooks);
+void     gengar_disc_set_observer(gengar_discovery_t *disc, gengar_observer_t *obs);
+int32_t  gengar_disc_reset(gengar_discovery_t *disc);
+void     gengar_disc_set_partition(gengar_discovery_t *disc, uint32_t node_id, uint32_t partitioned);
+int32_t  gengar_disc_register(gengar_discovery_t *disc, uint32_t service_id, uint32_t node_id, uint32_t port, uint64_t ttl_ns, uint64_t now_ns);
+int32_t  gengar_disc_unregister(gengar_discovery_t *disc, uint32_t service_id, uint32_t node_id, uint64_t now_ns);
+uint32_t gengar_disc_expire(gengar_discovery_t *disc, uint64_t now_ns);
+uint32_t gengar_disc_on_node_crash(gengar_discovery_t *disc, uint32_t node_id, uint64_t now_ns);
+int32_t  gengar_disc_resolve(gengar_discovery_t *disc, uint32_t client_node, uint32_t service_id, uint64_t now_ns, uint32_t allow_stale, gengar_disc_answer_t *out_ans);
+uint64_t gengar_disc_snap_hash(const gengar_discovery_t *disc);
+
+void     gengar_sim_env_init(gengar_sim_env_t *env, uint64_t master_seed);
+void     gengar_sim_env_set_time(gengar_sim_env_t *env, uint64_t now_ns, uint32_t cur_step);
+int32_t  gengar_sim_env_crash_node(gengar_sim_env_t *env, uint32_t node_id, uint64_t now_ns);
+int32_t  gengar_sim_env_restart_node(gengar_sim_env_t *env, uint32_t node_id, uint64_t now_ns);
+uint64_t gengar_sim_env_snap_hash(const gengar_sim_env_t *env);
+void     gengar_normal_env_init(gengar_normal_env_t *env, gengar_normal_msg_t *msgs, uint32_t msg_cap, gengar_normal_kv_t *kvs, uint32_t kv_cap, uint64_t seed);
+void     gengar_svc_init_simulated(gengar_service_t *svc, gengar_sim_env_t *env, uint32_t node_id);
+void     gengar_svc_init_normal(gengar_service_t *svc, gengar_normal_env_t *env, uint32_t node_id);
+int32_t  gengar_svc_net_send(const gengar_service_t *svc, uint32_t dst_node, const uint8_t *data, uint32_t len);
+int32_t  gengar_svc_net_recv(const gengar_service_t *svc, uint32_t *out_src, uint8_t *out_buf, uint32_t buf_cap, uint32_t *out_len);
+int32_t  gengar_svc_storage_write(const gengar_service_t *svc, uint64_t key, uint64_t val, uint32_t byte_len);
+int32_t  gengar_svc_storage_read(const gengar_service_t *svc, uint64_t key, uint64_t *out_val, uint32_t *out_len);
+int32_t  gengar_svc_storage_sync(const gengar_service_t *svc);
+uint64_t gengar_svc_clock_now(const gengar_service_t *svc);
+uint64_t gengar_svc_rng_u64(const gengar_service_t *svc);
 
 #ifdef __cplusplus
 }

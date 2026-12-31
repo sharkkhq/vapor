@@ -39,9 +39,9 @@ DEPFILES := \
 	$(BUILD_DIR)/vapor_smoke_x64.d \
 	$(BUILD_DIR)/vapor_smoke_arm64.d
 
-.PHONY: all check test lib test-c test-gengar cli test-cli test-examples test-baseline test-multiwire exe bench bench-m2 clean
+.PHONY: all check test lib test-c test-gengar test-m3 cli test-cli test-examples test-baseline test-multiwire exe bench bench-m2 bench-m3 clean
 
-all: check test lib test-c test-gengar cli test-cli test-examples test-baseline test-multiwire exe
+all: check test lib test-c test-gengar test-m3 cli test-cli test-examples test-baseline test-multiwire exe
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -55,6 +55,8 @@ check:
 	$(SAPPHIRE) check --emit obj --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only c_api/gengar_abi.asm
 	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only cli/vapor_host.asm
 	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only examples/custom_timer_host.asm
+	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only examples/custom_kv_host.asm
+	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only examples/dual_adapter_host.asm
 
 # Native + cross-arch host verification suites (depfile-tracked)
 $(BUILD_DIR)/vapor_test_x64: tests/host_test.asm | $(BUILD_DIR)
@@ -137,6 +139,20 @@ test-gengar: lib include/gengar.h tests/gengar_m2_test.c
 		echo "[SKIP] ELF64 Gengar C ABI test requires Linux host"; \
 	fi
 
+test-m3: lib include/gengar.h tests/gengar_m3_test.c
+	@if [ "$(HOST_OS)" = "Linux" ]; then \
+		$(CC) -fPIE -pie -std=c11 -O2 -Wall -Wextra -Werror -I include tests/gengar_m3_test.c $(BUILD_DIR)/libgengar.a -o $(BUILD_DIR)/gengar_m3_test_static && \
+		./$(BUILD_DIR)/gengar_m3_test_static && \
+		$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I include tests/gengar_m3_test.c -L$(BUILD_DIR) -Wl,-rpath,$(abspath $(BUILD_DIR)) -lgengar -o $(BUILD_DIR)/gengar_m3_test_shared && \
+		./$(BUILD_DIR)/gengar_m3_test_shared; \
+	else \
+		echo "[SKIP] ELF64 Gengar M3 C ABI test requires Linux host"; \
+	fi
+
+bench-m3: lib include/gengar.h tests/m3_bench.c
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -I include tests/m3_bench.c $(BUILD_DIR)/libgengar.a -o $(BUILD_DIR)/m3_bench
+	./$(BUILD_DIR)/m3_bench
+
 bench-m2: lib include/gengar.h tests/m2_bench.c
 	$(CC) -std=c99 -O2 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -I include tests/m2_bench.c $(BUILD_DIR)/libgengar.a $(BUILD_DIR)/libvapor.a -o $(BUILD_DIR)/m2_bench
 	./$(BUILD_DIR)/m2_bench
@@ -196,17 +212,35 @@ $(BUILD_DIR)/custom_timer_arm64: examples/custom_timer_host.asm | $(BUILD_DIR)
 	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target aapcs64 --deps $(BUILD_DIR)/custom_timer_arm64.d -o $@ $<
 	@chmod +x $@
 
-test-examples: $(BUILD_DIR)/custom_timer_x64 $(BUILD_DIR)/custom_timer_arm64
-	@if [ "$(HOST_ABI)" = "aapcs64" ]; then \
-		A64="$$(./$(BUILD_DIR)/custom_timer_arm64)" && \
-		X64="$$($${QEMU_X64:-qemu-x86_64} ./$(BUILD_DIR)/custom_timer_x64)"; \
-	else \
-		X64="$$(./$(BUILD_DIR)/custom_timer_x64)" && \
-		A64="$$($${QEMU_A64:-qemu-aarch64} ./$(BUILD_DIR)/custom_timer_arm64)"; \
-	fi && \
-	printf '%s\n' "$$A64" && \
-	test "$$A64" = "$$X64" && \
-	echo "[PASS] custom_timer example cross-arch parity"
+$(BUILD_DIR)/custom_kv_x64: examples/custom_kv_host.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target sysv_x64 -o $@ $<
+	@chmod +x $@
+
+$(BUILD_DIR)/custom_kv_arm64: examples/custom_kv_host.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target aapcs64 -o $@ $<
+	@chmod +x $@
+
+$(BUILD_DIR)/dual_adapter_x64: examples/dual_adapter_host.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target sysv_x64 -o $@ $<
+	@chmod +x $@
+
+$(BUILD_DIR)/dual_adapter_arm64: examples/dual_adapter_host.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target aapcs64 -o $@ $<
+	@chmod +x $@
+
+test-examples: $(BUILD_DIR)/custom_timer_x64 $(BUILD_DIR)/custom_timer_arm64 $(BUILD_DIR)/custom_kv_x64 $(BUILD_DIR)/custom_kv_arm64 $(BUILD_DIR)/dual_adapter_x64 $(BUILD_DIR)/dual_adapter_arm64
+	@for ex in custom_timer custom_kv dual_adapter; do \
+		if [ "$(HOST_ABI)" = "aapcs64" ]; then \
+			A64="$$(./$(BUILD_DIR)/$${ex}_arm64)" && \
+			X64="$$($${QEMU_X64:-qemu-x86_64} ./$(BUILD_DIR)/$${ex}_x64)"; \
+		else \
+			X64="$$(./$(BUILD_DIR)/$${ex}_x64)" && \
+			A64="$$($${QEMU_A64:-qemu-aarch64} ./$(BUILD_DIR)/$${ex}_arm64)"; \
+		fi && \
+		printf '%s\n' "$$A64" && \
+		test "$$A64" = "$$X64" && \
+		echo "[PASS] $$ex example cross-arch parity" || exit 1; \
+	done
 
 test-cli: cli
 	./$(BUILD_DIR)/vapor moves >/dev/null

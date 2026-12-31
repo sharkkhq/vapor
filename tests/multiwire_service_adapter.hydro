@@ -1,0 +1,77 @@
+// tests/multiwire_service_adapter.hydro — Multiwire Transport Harness on Gengar M3 Service Boundary
+// Ports Multiwire's transport packet send/recv, clock, and RNG calls onto the public
+// `GengarService` interface so the harness runs identically against Normal or Simulated adapters.
+// Note: Live Multiwire crypto integration (`tests/multiwire_vapor_host.asm`) remains gated on
+// upstream `/home/sky/projects/multiwire` migrating its legacy Sapphire 1.x `.asm` stdlib imports.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/service.hydro" as vsvc
+
+export const MWR_SVC_MAGIC: u32 = 0x4D575231 // "MWR1"
+
+export struct MwrSvcFrame
+	magic:    u32
+	channel:  u32
+	seq:      u64
+	payload:  u64
+	sent_ns:  u64
+end
+
+const assert(sizeof(MwrSvcFrame) == 32)
+
+region text
+
+export function mwr_svc_send_frame(svc: *const vsvc.GengarService, peer_node: u32, channel: u32, seq: u64, payload: u64): i32
+	allocations none
+	syscalls none
+	local f: MwrSvcFrame
+	f.magic = MWR_SVC_MAGIC
+	f.channel = channel
+	f.seq = seq
+	f.payload = payload
+	f.sent_ns = vsvc.svc_clock_now(svc)
+	return vsvc.svc_net_send(svc, peer_node, &f as *const u8, sizeof(MwrSvcFrame) as u32)
+end
+
+export function mwr_svc_recv_frame(svc: *const vsvc.GengarService, out_src: *u32, out_frame: *MwrSvcFrame): i32
+	allocations none
+	syscalls none
+	local got_len: u32 = 0
+	local rc: i32 = vsvc.svc_net_recv(svc, out_src, out_frame as *u8, sizeof(MwrSvcFrame) as u32, &got_len)
+	if rc ~= vt.VAPOR_OK then
+		return rc
+	end
+	if got_len ~= (sizeof(MwrSvcFrame) as u32) or out_frame.magic ~= MWR_SVC_MAGIC then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return vt.VAPOR_OK
+end
+
+// Compare no-fault Multiwire service-boundary exchange on Normal vs Simulated adapters.
+export function mwr_svc_run_exchange(cli_svc: *const vsvc.GengarService, srv_svc: *const vsvc.GengarService, out_digest: *u64): i32
+	allocations none
+	syscalls none
+	local h: u64 = 0x4D57525356434558 // "MWRSVCEX"
+	for i in 0 ..< 4 do
+		local nonce: u64 = vsvc.svc_rng_u64(cli_svc)
+		local rc: i32 = mwr_svc_send_frame(cli_svc, 1, (i as u32) + 1, (i as u64) + 1, nonce)
+		if rc ~= vt.VAPOR_OK then
+			return rc
+		end
+		local src: u32 = 0
+		local rx: MwrSvcFrame
+		local rrc: i32 = mwr_svc_recv_frame(srv_svc, &src, &rx)
+		if rrc ~= vt.VAPOR_OK or src ~= 0 or rx.payload ~= nonce then
+			return vt.VAPOR_ERR_INVAL
+		end
+		h = vt.hash_mix_u64(h, rx.payload)
+		h = vt.hash_mix_u64(h, rx.seq)
+	end
+	out_digest[0] = h
+	return vt.VAPOR_OK
+end
+
+end

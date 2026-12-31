@@ -1,0 +1,578 @@
+// src/service.hydro — Gengar M3 Application Service Boundary (Normal & Simulated Adapters)
+// Allows applications to run unchanged against either a direct normal environment
+// or Gengar's deterministic simulated environment (hooks + built-in capabilities + observers).
+// Zero heap, zero libc, zero float/SIMD, 100% deterministic across x86_64 and aarch64.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/observe.hydro" as vobs
+import "src/hooks.hydro" as vhk
+import "src/invariants.hydro" as vinv
+import "src/process.hydro" as vproc
+import "src/net_v2.hydro" as vnet2
+import "src/storage_v2.hydro" as vst2
+import "src/clock_v2.hydro" as vclk2
+import "src/scheduler.hydro" as vsched
+import "src/resources.hydro" as vres
+import "src/fs.hydro" as vfs
+import "src/discovery.hydro" as vdisc
+import "vapor/dispatch.asm" as disp
+
+// ============================================================================
+// Service Interface (Dependency Injection Boundary for Applications)
+// ============================================================================
+
+export struct GengarService
+	ctx:              u64 // +0x00 pointer to GengarSimEnv or GengarNormalEnv
+	node_id:          u32 // +0x08 acting node ID
+	is_simulated:     u32 // +0x0C 0 = normal adapter, 1 = simulated adapter
+	net_send_fn:      u64 // +0x10 i64(ctx, node_id, dst_node, data_ptr, len)
+	net_recv_fn:      u64 // +0x18 i64(ctx, node_id, out_src_ptr, buf_ptr, cap_and_outlen_ptr)
+	storage_write_fn: u64 // +0x20 i64(ctx, node_id, key, val, byte_len)
+	storage_read_fn:  u64 // +0x28 i64(ctx, node_id, key, out_val_ptr, out_len_ptr)
+	storage_sync_fn:  u64 // +0x30 i64(ctx, node_id, 0, 0, 0)
+	clock_now_fn:     u64 // +0x38 i64(ctx, node_id, 0, 0, 0) -> u64 ns
+	rng_u64_fn:       u64 // +0x40 i64(ctx, node_id, 0, 0, 0) -> u64 rand
+	alloc_fn:         u64 // +0x48 i64(ctx, node_id, bytes, out_alloc_id_ptr, 0)
+	free_fn:          u64 // +0x50 i64(ctx, node_id, alloc_id, 0, 0)
+end
+
+const assert(sizeof(GengarService) == 88)
+
+// ============================================================================
+// Coordinated Simulated Environment (GengarSimEnv)
+// ============================================================================
+
+export struct GengarSimEnv
+	proc:    *vproc.GengarProcess     // +0x00
+	net:     *vnet2.GengarNetV2       // +0x08
+	storage: *vst2.GengarStorageV2    // +0x10
+	clock:   *vclk2.GengarClockV2     // +0x18
+	sched:   *vsched.GengarScheduler  // +0x20
+	res:     *vres.GengarResources    // +0x28
+	fs:      *vfs.GengarFs            // +0x30
+	disc:    *vdisc.GengarDiscovery   // +0x38
+	hooks:   *vhk.GengarHookRegistry  // +0x40
+	obs:     *vobs.GengarObserver     // +0x48 (read-only; NEVER hashed into snap_hash!)
+	inv:     *vinv.GengarInvTracker   // +0x50
+	app_rng: vt.VaporRng              // +0x58 (32 bytes)
+	now_ns:  u64                      // +0x78
+	cur_step:u32                      // +0x80
+	_pad:    u32                      // +0x84
+end
+
+const assert(sizeof(GengarSimEnv) == 136)
+
+// ============================================================================
+// Direct Normal Environment (Zero Simulation Overhead, Caller-Owned Buffers)
+// ============================================================================
+
+export struct GengarNormalMsg
+	src_node: u32
+	dst_node: u32
+	len:      u32
+	occupied: u32
+	data:     [64]u8
+end
+
+const assert(sizeof(GengarNormalMsg) == 80)
+
+export struct GengarNormalKv
+	node_id:  u32
+	byte_len: u32
+	key:      u64
+	val:      u64
+	occupied: u32
+	_pad:     u32
+end
+
+const assert(sizeof(GengarNormalKv) == 32)
+
+export struct GengarNormalEnv
+	msgs:          *GengarNormalMsg // +0x00
+	kvs:           *GengarNormalKv  // +0x08
+	msg_cap:       u32              // +0x10
+	kv_cap:        u32              // +0x14
+	now_ns:        u64              // +0x18
+	next_alloc_id: u64              // +0x20
+	rng:           vt.VaporRng      // +0x28 (32 bytes)
+end
+
+const assert(sizeof(GengarNormalEnv) == 72)
+
+region text
+
+// ============================================================================
+// Coordinated SimEnv Lifecycle (Ordered Multi-Subsystem Crash & Restart)
+// ============================================================================
+
+export function sim_env_init(env: *GengarSimEnv, master_seed: u64)
+	allocations none
+	syscalls none
+	smem.zero(env as *u8, sizeof(GengarSimEnv))
+	vt.rng_derive(&env.app_rng, master_seed, vt.DOMAIN_APP_RNG, 0)
+end
+
+export function sim_env_set_time(env: *GengarSimEnv, now_ns: u64, cur_step: u32)
+	allocations none
+	syscalls none
+	if (env as u64) == 0 then
+		return
+	end
+	env.now_ns = now_ns
+	env.cur_step = cur_step
+	if (env.clock as u64) ~= 0 then
+		env.clock.causal_now_ns = now_ns
+		env.clock.cur_step = cur_step
+	end
+	if (env.hooks as u64) ~= 0 then
+		vhk.hooks_step(env.hooks, cur_step)
+	end
+end
+
+// Coordinated node crash across ALL attached capabilities in strict deterministic tier order:
+//   1. Process (records lifecycle transition & notifies any registered app listeners)
+//   2. Network (closes connections, drops inbound queued packets, keeps outbound in-flight)
+//   3. Storage (applies declared durability policy to unsynced volatile writes)
+//   4. Clock (cancels volatile timers)
+//   5. Scheduler (completes/drops volatile tasks)
+//   6. Resources (releases volatile allocations, FDs, queue slots)
+//   7. Filesystem (rebuilds/invalidates volatile metadata from durable storage)
+//   8. Discovery (clears client resolver cache)
+export function sim_env_crash_node(env: *GengarSimEnv, node_id: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (env as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	env.now_ns = now_ns
+	if (env.proc as u64) ~= 0 then
+		local prc: i32 = vproc.proc_crash(env.proc, node_id, now_ns)
+		if prc ~= vt.VAPOR_OK then
+			return prc
+		end
+	end
+	if (env.net as u64) ~= 0 then
+		local _d: u32 = vnet2.net_v2_on_node_crash(env.net, node_id, now_ns)
+	end
+	if (env.storage as u64) ~= 0 then
+		local _s: u32 = vst2.storage_v2_on_node_crash(env.storage, node_id, now_ns)
+	end
+	if (env.clock as u64) ~= 0 then
+		env.clock.causal_now_ns = now_ns
+		local _c: i32 = vclk2.clock_v2_on_node_crash(env.clock, node_id)
+	end
+	if (env.sched as u64) ~= 0 then
+		local _k: u32 = vsched.sched_on_node_crash(env.sched, node_id, now_ns)
+	end
+	if (env.res as u64) ~= 0 then
+		local _r: u32 = vres.res_on_node_crash(env.res, node_id, now_ns)
+	end
+	if (env.fs as u64) ~= 0 then
+		local _f: u32 = vfs.fs_on_node_crash(env.fs, node_id, now_ns)
+	end
+	if (env.disc as u64) ~= 0 then
+		local _dc: u32 = vdisc.disc_on_node_crash(env.disc, node_id, now_ns)
+	end
+	return vt.VAPOR_OK
+end
+
+export function sim_env_restart_node(env: *GengarSimEnv, node_id: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (env as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	env.now_ns = now_ns
+	if (env.proc as u64) ~= 0 then
+		local prc: i32 = vproc.proc_restart(env.proc, node_id, now_ns)
+		if prc ~= vt.VAPOR_OK then
+			return prc
+		end
+	end
+	if (env.net as u64) ~= 0 then
+		local _n: u32 = vnet2.net_v2_on_node_restart(env.net, node_id, now_ns)
+	end
+	if (env.storage as u64) ~= 0 then
+		local _s: u32 = vst2.storage_v2_on_node_restart(env.storage, node_id, now_ns)
+	end
+	if (env.clock as u64) ~= 0 then
+		env.clock.causal_now_ns = now_ns
+		local _c: i32 = vclk2.clock_v2_on_node_restart(env.clock, node_id)
+	end
+	if (env.fs as u64) ~= 0 then
+		local _f: u32 = vfs.fs_on_node_restart(env.fs, node_id, now_ns)
+	end
+	return vt.VAPOR_OK
+end
+
+// Deterministic snapshot hash of simulation state.
+// INVARIANT: Observer state (`env.obs`) is NEVER included, so enabling/disabling
+// tracing or changing observer buffer capacity NEVER alters the trace hash!
+export function sim_env_snap_hash(env: *const GengarSimEnv): u64
+	allocations none
+	syscalls none
+	if (env as u64) == 0 then
+		return 0
+	end
+	local h: u64 = 0x53494D454E56534E // "SIMENVSN"
+	h = vt.hash_mix_u64(h, env.now_ns)
+	h = vt.hash_mix_u64(h, env.cur_step as u64)
+	if (env.proc as u64) ~= 0 then
+		h = vt.hash_mix_u64(h, vproc.proc_snap_hash(env.proc))
+	end
+	if (env.net as u64) ~= 0 then
+		h = vt.hash_mix_u64(h, vnet2.net_v2_snap_hash(env.net))
+	end
+	if (env.storage as u64) ~= 0 then
+		h = vt.hash_mix_u64(h, vst2.storage_v2_snap_hash(env.storage))
+	end
+	if (env.clock as u64) ~= 0 then
+		h = vt.hash_mix_u64(h, vclk2.clock_v2_snap_hash(env.clock))
+	end
+	if (env.sched as u64) ~= 0 then
+		h = vt.hash_mix_u64(h, vsched.sched_snap_hash(env.sched))
+	end
+	if (env.res as u64) ~= 0 then
+		h = vt.hash_mix_u64(h, vres.res_snap_hash(env.res))
+	end
+	if (env.fs as u64) ~= 0 then
+		h = vt.hash_mix_u64(h, vfs.fs_snap_hash(env.fs))
+	end
+	if (env.disc as u64) ~= 0 then
+		h = vt.hash_mix_u64(h, vdisc.disc_snap_hash(env.disc))
+	end
+	return h
+end
+
+// ============================================================================
+// Simulated Adapter Operations (Direct Hydro Functions, Wired Into GengarService)
+// ============================================================================
+
+export function sim_svc_net_send(env: *GengarSimEnv, node_id: u32, dst_node: u32, data: *const u8, len: u32): i32
+	allocations none
+	syscalls none
+	if (env as u64) == 0 or (env.net as u64) == 0 then
+		return vt.GENGAR_ERR_UNSUPPORTED_OP
+	end
+	return vnet2.net_v2_send(env.net, node_id, dst_node, data, len, env.now_ns)
+end
+
+export function sim_svc_net_recv(env: *GengarSimEnv, node_id: u32, out_src: *u32, out_buf: *u8, buf_cap: u32, out_len: *u32): i32
+	allocations none
+	syscalls none
+	if (env as u64) == 0 or (env.net as u64) == 0 then
+		return vt.GENGAR_ERR_UNSUPPORTED_OP
+	end
+	return vnet2.net_v2_recv(env.net, node_id, env.now_ns, out_src, out_buf, buf_cap, out_len)
+end
+
+export function sim_svc_storage_write(env: *GengarSimEnv, node_id: u32, key: u64, val: u64, byte_len: u32): i32
+	allocations none
+	syscalls none
+	if (env as u64) == 0 or (env.storage as u64) == 0 then
+		return vt.GENGAR_ERR_UNSUPPORTED_OP
+	end
+	local written: u32 = 0
+	return vst2.storage_v2_write(env.storage, node_id, key, val, byte_len, env.now_ns, &written)
+end
+
+export function sim_svc_storage_read(env: *GengarSimEnv, node_id: u32, key: u64, out_val: *u64, out_len: *u32): i32
+	allocations none
+	syscalls none
+	if (env as u64) == 0 or (env.storage as u64) == 0 then
+		return vt.GENGAR_ERR_UNSUPPORTED_OP
+	end
+	return vst2.storage_v2_read(env.storage, node_id, key, env.now_ns, out_val, out_len)
+end
+
+export function sim_svc_storage_sync(env: *GengarSimEnv, node_id: u32): i32
+	allocations none
+	syscalls none
+	if (env as u64) == 0 or (env.storage as u64) == 0 then
+		return vt.GENGAR_ERR_UNSUPPORTED_OP
+	end
+	return vst2.storage_v2_sync(env.storage, node_id, env.now_ns)
+end
+
+export function sim_svc_clock_now(env: *GengarSimEnv, node_id: u32): u64
+	allocations none
+	syscalls none
+	if (env as u64) == 0 then
+		return 0
+	end
+	if (env.clock as u64) ~= 0 then
+		local t: u64 = 0
+		local rc: i32 = vclk2.clock_v2_mono_ns(env.clock, node_id, &t)
+		if rc == vt.VAPOR_OK then
+			return t
+		end
+	end
+	return env.now_ns
+end
+
+export function sim_svc_rng_u64(env: *GengarSimEnv, node_id: u32): u64
+	allocations none
+	syscalls none
+	if (env as u64) == 0 then
+		return 0
+	end
+	local val: u64 = vt.rng_next_u64(&env.app_rng)
+	if (env.hooks as u64) ~= 0 and (env.hooks.active_hooks > 0 or env.hooks.active_policies > 0) then
+		local req: vhk.GengarOpReq
+		smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+		req.op_id = vhk.hooks_next_op_id(env.hooks)
+		req.now_ns = env.now_ns
+		req.op_kind = vhk.OP_RNG_DRAW
+		req.node_id = node_id
+		local dec: vhk.GengarHookDecision
+		local hrc: i32 = vhk.hooks_eval(env.hooks, &req, &dec)
+		if hrc == vt.VAPOR_OK and (dec.action == vhk.DECISION_CORRUPT or (dec.flags & vhk.DEC_MOD_CORRUPT) ~= 0) then
+			val = val ^ (dec.corrupt_xor_mask as u64)
+		end
+	end
+	return val
+end
+
+// ============================================================================
+// Direct Normal Environment Operations (No Simulation, Zero Fault Injection)
+// ============================================================================
+
+export function normal_env_init(env: *GengarNormalEnv, msgs: *GengarNormalMsg, msg_cap: u32, kvs: *GengarNormalKv, kv_cap: u32, seed: u64)
+	allocations none
+	syscalls none
+	smem.zero(env as *u8, sizeof(GengarNormalEnv))
+	env.msgs = msgs
+	if (msgs as u64) ~= 0 then
+		env.msg_cap = msg_cap
+		smem.zero(msgs as *u8, (msg_cap as usize) * sizeof(GengarNormalMsg))
+	end
+	env.kvs = kvs
+	if (kvs as u64) ~= 0 then
+		env.kv_cap = kv_cap
+		smem.zero(kvs as *u8, (kv_cap as usize) * sizeof(GengarNormalKv))
+	end
+	env.next_alloc_id = 1
+	vt.rng_derive(&env.rng, seed, vt.DOMAIN_APP_RNG, 0)
+end
+
+export function normal_svc_net_send(env: *GengarNormalEnv, node_id: u32, dst_node: u32, data: *const u8, len: u32): i32
+	allocations none
+	syscalls none
+	if (env as u64) == 0 or (env.msgs as u64) == 0 or len > 64 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	for i in 0 ..< env.msg_cap do
+		if env.msgs[i].occupied == 0 then
+			env.msgs[i].src_node = node_id
+			env.msgs[i].dst_node = dst_node
+			env.msgs[i].len = len
+			env.msgs[i].occupied = 1
+			if len > 0 and (data as u64) ~= 0 then
+				smem.copy(&env.msgs[i].data[0], data, len as usize)
+			end
+			return vt.VAPOR_OK
+		end
+	end
+	return vt.VAPOR_ERR_FULL
+end
+
+export function normal_svc_net_recv(env: *GengarNormalEnv, node_id: u32, out_src: *u32, out_buf: *u8, buf_cap: u32, out_len: *u32): i32
+	allocations none
+	syscalls none
+	if (env as u64) == 0 or (env.msgs as u64) == 0 or (out_len as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	for i in 0 ..< env.msg_cap do
+		if env.msgs[i].occupied ~= 0 and env.msgs[i].dst_node == node_id then
+			local n: u32 = env.msgs[i].len
+			if n > buf_cap then
+				return vt.VAPOR_ERR_FULL
+			end
+			if n > 0 and (out_buf as u64) ~= 0 then
+				smem.copy(out_buf, &env.msgs[i].data[0], n as usize)
+			end
+			if (out_src as u64) ~= 0 then
+				out_src[0] = env.msgs[i].src_node
+			end
+			out_len[0] = n
+			env.msgs[i].occupied = 0
+			return vt.VAPOR_OK
+		end
+	end
+	return vt.VAPOR_ERR_NOT_FOUND
+end
+
+export function normal_svc_storage_write(env: *GengarNormalEnv, node_id: u32, key: u64, val: u64, byte_len: u32): i32
+	allocations none
+	syscalls none
+	if (env as u64) == 0 or (env.kvs as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	for i in 0 ..< env.kv_cap do
+		if env.kvs[i].occupied ~= 0 and env.kvs[i].node_id == node_id and env.kvs[i].key == key then
+			env.kvs[i].val = val
+			env.kvs[i].byte_len = byte_len
+			return vt.VAPOR_OK
+		end
+	end
+	for i in 0 ..< env.kv_cap do
+		if env.kvs[i].occupied == 0 then
+			env.kvs[i].occupied = 1
+			env.kvs[i].node_id = node_id
+			env.kvs[i].key = key
+			env.kvs[i].val = val
+			env.kvs[i].byte_len = byte_len
+			return vt.VAPOR_OK
+		end
+	end
+	return vt.VAPOR_ERR_FULL
+end
+
+export function normal_svc_storage_read(env: *GengarNormalEnv, node_id: u32, key: u64, out_val: *u64, out_len: *u32): i32
+	allocations none
+	syscalls none
+	if (env as u64) == 0 or (env.kvs as u64) == 0 or (out_val as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	for i in 0 ..< env.kv_cap do
+		if env.kvs[i].occupied ~= 0 and env.kvs[i].node_id == node_id and env.kvs[i].key == key then
+			out_val[0] = env.kvs[i].val
+			if (out_len as u64) ~= 0 then
+				out_len[0] = env.kvs[i].byte_len
+			end
+			return vt.VAPOR_OK
+		end
+	end
+	return vt.VAPOR_ERR_NOT_FOUND
+end
+
+// ============================================================================
+// Unified Application Service Dispatch (Normal OR Simulated — Zero App Changes)
+// ============================================================================
+
+export function svc_init_simulated(svc: *GengarService, env: *GengarSimEnv, node_id: u32)
+	allocations none
+	syscalls none
+	smem.zero(svc as *u8, sizeof(GengarService))
+	svc.ctx = env as u64
+	svc.node_id = node_id
+	svc.is_simulated = 1
+end
+
+export function svc_init_normal(svc: *GengarService, env: *GengarNormalEnv, node_id: u32)
+	allocations none
+	syscalls none
+	smem.zero(svc as *u8, sizeof(GengarService))
+	svc.ctx = env as u64
+	svc.node_id = node_id
+	svc.is_simulated = 0
+end
+
+export function svc_net_send(svc: *const GengarService, dst_node: u32, data: *const u8, len: u32): i32
+	allocations none
+	syscalls none
+	if (svc as u64) == 0 or svc.ctx == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if svc.net_send_fn ~= 0 then
+		return disp.call_svc_op(svc.net_send_fn, svc.ctx, svc.node_id, dst_node as u64, data as u64, len as u64) as i32
+	end
+	if svc.is_simulated ~= 0 then
+		return sim_svc_net_send(svc.ctx as *GengarSimEnv, svc.node_id, dst_node, data, len)
+	end
+	return normal_svc_net_send(svc.ctx as *GengarNormalEnv, svc.node_id, dst_node, data, len)
+end
+
+export function svc_net_recv(svc: *const GengarService, out_src: *u32, out_buf: *u8, buf_cap: u32, out_len: *u32): i32
+	allocations none
+	syscalls none
+	if (svc as u64) == 0 or svc.ctx == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if svc.is_simulated ~= 0 then
+		return sim_svc_net_recv(svc.ctx as *GengarSimEnv, svc.node_id, out_src, out_buf, buf_cap, out_len)
+	end
+	return normal_svc_net_recv(svc.ctx as *GengarNormalEnv, svc.node_id, out_src, out_buf, buf_cap, out_len)
+end
+
+export function svc_storage_write(svc: *const GengarService, key: u64, val: u64, byte_len: u32): i32
+	allocations none
+	syscalls none
+	if (svc as u64) == 0 or svc.ctx == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if svc.storage_write_fn ~= 0 then
+		return disp.call_svc_op(svc.storage_write_fn, svc.ctx, svc.node_id, key, val, byte_len as u64) as i32
+	end
+	if svc.is_simulated ~= 0 then
+		return sim_svc_storage_write(svc.ctx as *GengarSimEnv, svc.node_id, key, val, byte_len)
+	end
+	return normal_svc_storage_write(svc.ctx as *GengarNormalEnv, svc.node_id, key, val, byte_len)
+end
+
+export function svc_storage_read(svc: *const GengarService, key: u64, out_val: *u64, out_len: *u32): i32
+	allocations none
+	syscalls none
+	if (svc as u64) == 0 or svc.ctx == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if svc.storage_read_fn ~= 0 then
+		return disp.call_svc_op(svc.storage_read_fn, svc.ctx, svc.node_id, key, out_val as u64, out_len as u64) as i32
+	end
+	if svc.is_simulated ~= 0 then
+		return sim_svc_storage_read(svc.ctx as *GengarSimEnv, svc.node_id, key, out_val, out_len)
+	end
+	return normal_svc_storage_read(svc.ctx as *GengarNormalEnv, svc.node_id, key, out_val, out_len)
+end
+
+export function svc_storage_sync(svc: *const GengarService): i32
+	allocations none
+	syscalls none
+	if (svc as u64) == 0 or svc.ctx == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if svc.storage_sync_fn ~= 0 then
+		return disp.call_svc_op(svc.storage_sync_fn, svc.ctx, svc.node_id, 0, 0, 0) as i32
+	end
+	if svc.is_simulated ~= 0 then
+		return sim_svc_storage_sync(svc.ctx as *GengarSimEnv, svc.node_id)
+	end
+	return vt.VAPOR_OK
+end
+
+export function svc_clock_now(svc: *const GengarService): u64
+	allocations none
+	syscalls none
+	if (svc as u64) == 0 or svc.ctx == 0 then
+		return 0
+	end
+	if svc.clock_now_fn ~= 0 then
+		return disp.call_svc_op(svc.clock_now_fn, svc.ctx, svc.node_id, 0, 0, 0) as u64
+	end
+	if svc.is_simulated ~= 0 then
+		return sim_svc_clock_now(svc.ctx as *GengarSimEnv, svc.node_id)
+	end
+	local nenv: *GengarNormalEnv = svc.ctx as *GengarNormalEnv
+	return nenv.now_ns
+end
+
+export function svc_rng_u64(svc: *const GengarService): u64
+	allocations none
+	syscalls none
+	if (svc as u64) == 0 or svc.ctx == 0 then
+		return 0
+	end
+	if svc.rng_u64_fn ~= 0 then
+		return disp.call_svc_op(svc.rng_u64_fn, svc.ctx, svc.node_id, 0, 0, 0) as u64
+	end
+	if svc.is_simulated ~= 0 then
+		return sim_svc_rng_u64(svc.ctx as *GengarSimEnv, svc.node_id)
+	end
+	local nenv: *GengarNormalEnv = svc.ctx as *GengarNormalEnv
+	return vt.rng_next_u64(&nenv.rng)
+end
+
+end

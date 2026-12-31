@@ -1,0 +1,270 @@
+// examples/custom_kv_service.hydro — Minimal External Custom Service Example (M3)
+// Demonstrates a standalone external service with:
+//   - Custom hookable operations (OP_KV_PUT = OP_CUSTOM_BASE + 1, OP_KV_LEASE_RENEW = OP_CUSTOM_BASE + 2)
+//   - Kernel event handling (lease expiry event)
+//   - Invariant check (lease owner must have durable value)
+//   - Deterministic state digest (snap_hash)
+//   - Crash/restart behavior (volatile cache cleared, durable entries preserved)
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/hooks.hydro" as vhk
+import "src/observe.hydro" as vobs
+import "src/kernel.hydro" as vk
+
+export const CUSTOM_KV_CAP_ID:   u32 = 9001
+export const OP_KV_PUT:          u32 = vhk.OP_CUSTOM_BASE + 1
+export const OP_KV_LEASE_RENEW:  u32 = vhk.OP_CUSTOM_BASE + 2
+export const KV_INV_ORPHAN_LEASE:i32 = 901
+
+export struct CustomKvState
+	hooks:            *vhk.GengarHookRegistry
+	obs:              *vobs.GengarObserver
+	durable_val:      u64
+	volatile_cache:   u64
+	lease_owner:      u32
+	lease_active:     u32
+	crashed:          u32
+	restarts:         u32
+	events_handled:   u32
+	puts_ok:          u32
+	puts_failed:      u32
+	_pad:             u32
+end
+
+const assert(sizeof(CustomKvState) == 64)
+
+export struct CustomKvCallbacks
+	on_event_fn:   u64
+	on_crash_fn:   u64
+	on_restart_fn: u64
+	check_inv_fn:  u64
+	snap_hash_fn:  u64
+	reset_fn:      u64
+end
+
+const assert(sizeof(CustomKvCallbacks) == 48)
+
+region text
+
+export function kv_bind_cbs(cbs: *CustomKvCallbacks, on_event_fn: u64, on_crash_fn: u64, on_restart_fn: u64, check_inv_fn: u64, snap_hash_fn: u64)
+	allocations none
+	syscalls none
+	calls none
+	cbs.on_event_fn = on_event_fn
+	cbs.on_crash_fn = on_crash_fn
+	cbs.on_restart_fn = on_restart_fn
+	cbs.check_inv_fn = check_inv_fn
+	cbs.snap_hash_fn = snap_hash_fn
+end
+
+export function kv_init(st: *CustomKvState, hooks: *vhk.GengarHookRegistry, obs: *vobs.GengarObserver)
+	allocations none
+	syscalls none
+	smem.zero(st as *u8, sizeof(CustomKvState))
+	st.hooks = hooks
+	st.obs = obs
+end
+
+export function kv_put(st: *CustomKvState, node_id: u32, val: u64, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if st.crashed ~= 0 then
+		return vt.VAPOR_ERR_CRASHED
+	end
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(st.hooks)
+	req.now_ns = now_ns
+	req.op_kind = OP_KV_PUT
+	req.cap_id = CUSTOM_KV_CAP_ID
+	req.node_id = node_id
+	req.handle_or_key = val
+	local dec: vhk.GengarHookDecision
+	local hrc: i32 = vhk.hooks_eval(st.hooks, &req, &dec)
+	if hrc ~= vt.VAPOR_OK then
+		return hrc
+	end
+	if dec.action == vhk.DECISION_FAIL or dec.action == vhk.DECISION_DROP then
+		st.puts_failed = st.puts_failed + 1
+		if dec.err_code ~= 0 then
+			return dec.err_code
+		end
+		return vt.VAPOR_ERR_DISABLED
+	end
+	st.durable_val = val
+	st.volatile_cache = val
+	st.lease_owner = node_id
+	st.lease_active = 1
+	st.puts_ok = st.puts_ok + 1
+	return vt.VAPOR_OK
+end
+
+export function kv_on_event(k: *vk.GengarKernel, cap: *vk.GengarCapDesc, ev: *const vt.VaporEvent): i32
+	allocations none
+	syscalls none
+	local st: *CustomKvState = cap.user_ctx as *CustomKvState
+	st.events_handled = st.events_handled + 1
+	if ev.a0 == 1 then
+		// Lease expiry event
+		st.lease_active = 0
+		st.lease_owner = 0
+	end
+	return vt.VAPOR_OK
+end
+
+export function kv_on_crash(k: *vk.GengarKernel, cap: *vk.GengarCapDesc, node_id: u32): i32
+	allocations none
+	syscalls none
+	local st: *CustomKvState = cap.user_ctx as *CustomKvState
+	st.crashed = 1
+	st.volatile_cache = 0
+	st.lease_active = 0
+	return vt.VAPOR_OK
+end
+
+export function kv_on_restart(k: *vk.GengarKernel, cap: *vk.GengarCapDesc, node_id: u32): i32
+	allocations none
+	syscalls none
+	local st: *CustomKvState = cap.user_ctx as *CustomKvState
+	st.crashed = 0
+	st.restarts = st.restarts + 1
+	st.volatile_cache = st.durable_val
+	return vt.VAPOR_OK
+end
+
+export function kv_check_inv(k: *vk.GengarKernel, cap: *vk.GengarCapDesc): i32
+	allocations none
+	syscalls none
+	local st: *CustomKvState = cap.user_ctx as *CustomKvState
+	if st.lease_active ~= 0 and st.durable_val == 0 then
+		return KV_INV_ORPHAN_LEASE
+	end
+	return vt.VAPOR_OK
+end
+
+export function kv_snap_hash(k: *vk.GengarKernel, cap: *vk.GengarCapDesc): u64
+	allocations none
+	syscalls none
+	local st: *CustomKvState = cap.user_ctx as *CustomKvState
+	local h: u64 = 0x4B56535643534E50 // "KVSVCSNP"
+	h = vt.hash_mix_u64(h, st.durable_val)
+	h = vt.hash_mix_u64(h, st.volatile_cache)
+	h = vt.hash_mix_u64(h, ((st.lease_owner as u64) << 32) | (st.lease_active as u64))
+	h = vt.hash_mix_u64(h, ((st.events_handled as u64) << 32) | (st.restarts as u64))
+	h = vt.hash_mix_u64(h, ((st.puts_ok as u64) << 32) | (st.puts_failed as u64))
+	return h
+end
+
+export function kv_reset(k: *vk.GengarKernel, cap: *vk.GengarCapDesc): i32
+	allocations none
+	syscalls none
+	local st: *CustomKvState = cap.user_ctx as *CustomKvState
+	st.durable_val = 0
+	st.volatile_cache = 0
+	st.lease_owner = 0
+	st.lease_active = 0
+	st.crashed = 0
+	st.restarts = 0
+	st.events_handled = 0
+	st.puts_ok = 0
+	st.puts_failed = 0
+	return vt.VAPOR_OK
+end
+
+function format_u64_hex(val: u64, out: *u8)
+	allocations none
+	syscalls none
+	calls none
+	for i in 0 ..< 16 do
+		local shift: u64 = ((15 - i) as u64) * 4
+		local nib: u8 = ((val >> shift) & 0xF) as u8
+		if nib < 10 then
+			out[i] = ('0' as u8) + nib
+		else
+			out[i] = ('A' as u8) + (nib - 10)
+		end
+	end
+end
+
+export function run(cbs: *CustomKvCallbacks, reset_fn: u64, out_hex: *u8): i32
+	allocations none
+	syscalls none
+	cbs.reset_fn = reset_fn
+	local caps: [2]vk.GengarCapSlot
+	local ev_slots: [8]vk.GengarEventSlot
+	local ev_heap: [8]u32
+	local faults: [8]vk.GengarFaultScope
+	local k: vk.GengarKernel
+	vk.kernel_init(&k, &caps[0], 2, &ev_slots[0], &ev_heap[0], 8, &faults[0], 8)
+	vk.kernel_set_sim_version(&k, vt.SIM_VERSION_GENGAR_V2)
+
+	local hook_entries: [2]vhk.GengarHookEntry
+	local pols: [2]vhk.GengarPolicy
+	local hooks: vhk.GengarHookRegistry
+	vhk.hooks_init(&hooks, &hook_entries[0], 2, &pols[0], 2, 0xC057044B56000001)
+
+	local kv: CustomKvState
+	kv_init(&kv, &hooks, 0 as *vobs.GengarObserver)
+
+	local desc: vk.GengarCapDesc
+	vk.kernel_cap_desc_init(&desc)
+	desc.id = CUSTOM_KV_CAP_ID
+	desc.kind = vt.CAP_KIND_CUSTOM
+	desc.cap_version = 1
+	desc.user_ctx = &kv as u64
+	desc.ops_mask = vt.GENGAR_CAP_OP_RESET | vt.GENGAR_CAP_OP_ON_EVENT | vt.GENGAR_CAP_OP_ON_CRASH | vt.GENGAR_CAP_OP_ON_RESTART | vt.GENGAR_CAP_OP_CHECK_INV | vt.GENGAR_CAP_OP_SNAP_HASH
+	desc.reset_fn = cbs.reset_fn
+	desc.on_event_fn = cbs.on_event_fn
+	desc.on_crash_fn = cbs.on_crash_fn
+	desc.on_restart_fn = cbs.on_restart_fn
+	desc.check_inv_fn = cbs.check_inv_fn
+	desc.snap_hash_fn = cbs.snap_hash_fn
+	if vk.kernel_register_cap(&k, &desc) ~= vt.VAPOR_OK then
+		return 1
+	end
+	if vk.kernel_reset(&k, 0xC057044B56000001) ~= vt.VAPOR_OK then
+		return 2
+	end
+
+	// Perform custom hookable operation
+	if kv_put(&kv, 0, 0xCAFEBABE12345678, 0) ~= vt.VAPOR_OK then
+		return 3
+	end
+	// Schedule lease expiry event at 2ms
+	local ev: vt.VaporEvent
+	smem.zero(&ev as *u8, sizeof(vt.VaporEvent))
+	ev.deliver_at_ns = 2000000
+	ev.cap_id = CUSTOM_KV_CAP_ID
+	ev.kind = vt.EVENT_KIND_CUSTOM
+	ev.a0 = 1
+	local handle: u64 = 0
+	if vk.kernel_schedule_event(&k, 2000000, &ev, &handle) ~= vt.VAPOR_OK then
+		return 4
+	end
+	if vk.kernel_advance_to(&k, 3000000) ~= vt.VAPOR_OK then
+		return 5
+	end
+	if kv.events_handled ~= 1 or kv.lease_active ~= 0 then
+		return 6
+	end
+	// Simulate crash + restart: durable value survives, volatile cache restored
+	local _c: i32 = kv_on_crash(&k, &desc, 0)
+	if kv.volatile_cache ~= 0 or kv.durable_val ~= 0xCAFEBABE12345678 then
+		return 7
+	end
+	local _r: i32 = kv_on_restart(&k, &desc, 0)
+	if kv.volatile_cache ~= 0xCAFEBABE12345678 or kv.restarts ~= 1 then
+		return 8
+	end
+	local res: vt.VaporResult
+	if vk.kernel_finalize(&k, &res) ~= vt.VAPOR_OK or res.passed ~= 1 then
+		return 9
+	end
+	format_u64_hex(res.trace_hash, out_hex)
+	return 0
+end
+
+end

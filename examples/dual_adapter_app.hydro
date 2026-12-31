@@ -1,0 +1,172 @@
+// examples/dual_adapter_app.hydro — Single Application Running Unchanged on Normal & Simulated Adapters
+// Demonstrates Gengar M3 dependency injection: the exact same `run_replicated_kv_app` function
+// executes against `GengarNormalEnv` (normal adapter) and `GengarSimEnv` (simulated adapter),
+// producing identical results under no-fault execution, and surfacing crash/fault behavior under simulation.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/service.hydro" as vsvc
+import "src/process.hydro" as vproc
+import "src/net_v2.hydro" as vnet2
+import "src/storage_v2.hydro" as vst2
+import "src/clock_v2.hydro" as vclk2
+import "src/hooks.hydro" as vhk
+import "src/observe.hydro" as vobs
+
+export struct AppRunSummary
+	digest:       u64
+	acked_writes: u32
+	msgs_recvd:   u32
+	last_val:     u64
+end
+
+const assert(sizeof(AppRunSummary) == 24)
+
+region text
+
+// Unchanged application business logic: only uses `GengarService`!
+export function run_replicated_kv_app(svc_node0: *const vsvc.GengarService, svc_node1: *const vsvc.GengarService, out: *AppRunSummary): i32
+	allocations none
+	syscalls none
+	smem.zero(out as *u8, sizeof(AppRunSummary))
+
+	local h: u64 = 0x4150504449474553 // "APPDIGES"
+	for round in 0 ..< 4 do
+		local key: u64 = (round as u64) + 1
+		local rval: u64 = vsvc.svc_rng_u64(svc_node0)
+		local val: u64 = (rval & 0xFFFF) | (((round as u64) + 1) << 32)
+
+		// Node 0 writes and syncs locally
+		local wrc: i32 = vsvc.svc_storage_write(svc_node0, key, val, 8)
+		if wrc ~= vt.VAPOR_OK then
+			return wrc
+		end
+		local src: i32 = vsvc.svc_storage_sync(svc_node0)
+		if src ~= vt.VAPOR_OK then
+			return src
+		end
+
+		// Replicate 8-byte value from Node 0 -> Node 1
+		local pkt: [8]u8
+		for b in 0 ..< 8 do
+			pkt[b] = ((val >> ((b as u64) * 8)) & 0xFF) as u8
+		end
+		local nrc: i32 = vsvc.svc_net_send(svc_node0, 1, &pkt[0], 8)
+		if nrc ~= vt.VAPOR_OK then
+			return nrc
+		end
+
+		// Node 1 receives and applies to its local durable store
+		local rx_src: u32 = 0
+		local rx_len: u32 = 0
+		local rx_buf: [16]u8
+		local rrc: i32 = vsvc.svc_net_recv(svc_node1, &rx_src, &rx_buf[0], 16, &rx_len)
+		if rrc ~= vt.VAPOR_OK or rx_src ~= 0 or rx_len ~= 8 then
+			return vt.VAPOR_ERR_NOT_FOUND
+		end
+		local rx_val: u64 = 0
+		for b in 0 ..< 8 do
+			rx_val = rx_val | ((rx_buf[b] as u64) << ((b as u64) * 8))
+		end
+		local w1: i32 = vsvc.svc_storage_write(svc_node1, key, rx_val, 8)
+		if w1 ~= vt.VAPOR_OK then
+			return w1
+		end
+		local s1: i32 = vsvc.svc_storage_sync(svc_node1)
+		if s1 ~= vt.VAPOR_OK then
+			return s1
+		end
+
+		// Read back from Node 1 and mix into digest
+		local read_val: u64 = 0
+		local read_len: u32 = 0
+		local grc: i32 = vsvc.svc_storage_read(svc_node1, key, &read_val, &read_len)
+		if grc ~= vt.VAPOR_OK or read_val ~= val then
+			return vt.VAPOR_ERR_INVAL
+		end
+
+		out.acked_writes = out.acked_writes + 1
+		out.msgs_recvd = out.msgs_recvd + 1
+		out.last_val = read_val
+		h = vt.hash_mix_u64(h, read_val)
+	end
+
+	out.digest = h
+	return vt.VAPOR_OK
+end
+
+function format_u64_hex(val: u64, out: *u8)
+	allocations none
+	syscalls none
+	calls none
+	for i in 0 ..< 16 do
+		local shift: u64 = ((15 - i) as u64) * 4
+		local nib: u8 = ((val >> shift) & 0xF) as u8
+		if nib < 10 then
+			out[i] = ('0' as u8) + nib
+		else
+			out[i] = ('A' as u8) + (nib - 10)
+		end
+	end
+end
+
+// End-to-end verification entry point: runs the exact same app on Normal vs Simulated adapters
+// and verifies bit-for-bit identical output digests!
+export function run(out_hex: *u8): i32
+	allocations none
+	syscalls none
+	local seed: u64 = 0xD0A1AD497E400001
+
+	// 1. Run against Normal Adapter
+	local n_msgs: [8]vsvc.GengarNormalMsg
+	local n_kvs: [16]vsvc.GengarNormalKv
+	local n_env: vsvc.GengarNormalEnv
+	vsvc.normal_env_init(&n_env, &n_msgs[0], 8, &n_kvs[0], 16, seed)
+	local n_svc0: vsvc.GengarService
+	local n_svc1: vsvc.GengarService
+	vsvc.svc_init_normal(&n_svc0, &n_env, 0)
+	vsvc.svc_init_normal(&n_svc1, &n_env, 1)
+	local n_sum: AppRunSummary
+	local n_rc: i32 = run_replicated_kv_app(&n_svc0, &n_svc1, &n_sum)
+	if n_rc ~= vt.VAPOR_OK then
+		return 1
+	end
+
+	// 2. Run against Simulated Adapter (zero-latency, no faults)
+	local s_links: [4]vnet2.GengarNetLink
+	local s_pkts: [8]vnet2.GengarNetV2Pkt
+	local s_payload: [256]u8
+	local s_net: vnet2.GengarNetV2
+	vnet2.net_v2_init(&s_net, &s_links[0], 4, &s_pkts[0], 8, &s_payload[0], 256, 2, 1)
+
+	local s_entries: [16]vst2.GengarStorageV2Entry
+	local s_sto: vst2.GengarStorageV2
+	vst2.storage_v2_init(&s_sto, &s_entries[0], 16)
+
+	local s_env: vsvc.GengarSimEnv
+	vsvc.sim_env_init(&s_env, seed)
+	s_env.net = &s_net
+	s_env.storage = &s_sto
+
+	local s_svc0: vsvc.GengarService
+	local s_svc1: vsvc.GengarService
+	vsvc.svc_init_simulated(&s_svc0, &s_env, 0)
+	vsvc.svc_init_simulated(&s_svc1, &s_env, 1)
+	local s_sum: AppRunSummary
+	local s_rc: i32 = run_replicated_kv_app(&s_svc0, &s_svc1, &s_sum)
+	if s_rc ~= vt.VAPOR_OK then
+		return 2
+	end
+
+	// Verify bit-for-bit identical business logic outcome!
+	if n_sum.digest ~= s_sum.digest or n_sum.acked_writes ~= s_sum.acked_writes or n_sum.last_val ~= s_sum.last_val then
+		return 3
+	end
+
+	format_u64_hex(s_sum.digest, out_hex)
+	return 0
+end
+
+end
