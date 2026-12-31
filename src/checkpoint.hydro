@@ -1,0 +1,931 @@
+// M4 restorable checkpoints. The format never stores host pointers or padding.
+module_version 2, 0, 0
+
+import "src/types.hydro" as vt
+import "src/kernel.hydro" as vk
+import "src/service.hydro" as vs
+import "src/process.hydro" as vp
+import "src/net_v2.hydro" as vn
+import "src/storage_v2.hydro" as vst
+import "src/clock_v2.hydro" as vc
+import "src/hooks.hydro" as vh
+import "src/scheduler.hydro" as vsc
+import "src/resources.hydro" as vr
+import "src/discovery.hydro" as vd
+import "src/fs.hydro" as vf
+import "src/invariants.hydro" as vi
+import "src/coverage.hydro" as vco
+import "src/net.hydro" as vnet
+import "src/storage.hydro" as vsto
+import "src/clock.hydro" as vclk
+import "vapor/dispatch.asm" as disp
+
+export const GENGAR_CKPT_MAGIC: u32 = 0x504B4347
+export const GENGAR_CKPT_VERSION: u32 = 1
+export const GENGAR_CKPT_KIND_KERNEL: u32 = 1
+export const GENGAR_CKPT_KIND_SIM_ENV: u32 = 2
+const DOMAIN: u64 = 0x47434B5034310001
+const HEADER: usize = 48
+const SIZE: u32 = 0
+const SAVE: u32 = 1
+const LOAD: u32 = 2
+const VALID: u32 = 3
+
+struct Codec
+	data: *u8
+	pos: usize
+	limit: usize
+	mode: u32
+	rc: i32
+end
+
+region text
+
+function put32(p: *u8, x: u32)
+	allocations none
+	syscalls none
+	for i in 0 ..< 4 do p[i] = (x >> ((i * 8) as u32)) as u8 end
+end
+
+function get32(p: *const u8): u32
+	allocations none
+	syscalls none
+	local x: u32 = 0
+	for i in 0 ..< 4 do x = x | ((p[i] as u32) << ((i * 8) as u32)) end
+	return x
+end
+
+function put64(p: *u8, x: u64)
+	allocations none
+	syscalls none
+	for i in 0 ..< 8 do p[i] = (x >> ((i * 8) as u64)) as u8 end
+end
+
+function get64(p: *const u8): u64
+	allocations none
+	syscalls none
+	local x: u64 = 0
+	for i in 0 ..< 8 do x = x | ((p[i] as u64) << ((i * 8) as u64)) end
+	return x
+end
+
+function space(c: *Codec, n: usize): bool
+	allocations none
+	syscalls none
+	if n > 0xFFFFFFFFFFFFFFFF - c.pos then c.rc = vt.GENGAR_ERR_BUF_TOO_SMALL; return false end
+	if c.mode == SIZE then return true end
+	if n > c.limit - c.pos then
+		if c.mode == SAVE then c.rc = vt.GENGAR_ERR_BUF_TOO_SMALL else c.rc = vt.GENGAR_ERR_TRUNCATED end
+		return false
+	end
+	return true
+end
+
+function at(c: *Codec, off: usize): *u8
+	allocations none
+	syscalls none
+	return (c.data as usize + off) as *u8
+end
+
+function number(c: *Codec, n: u32, value: u64): u64
+	allocations none
+	syscalls none
+	if c.rc ~= 0 then return 0 end
+	if not space(c, n as usize) then return 0 end
+	local p: *u8 = at(c, c.pos)
+	if c.mode == SAVE then
+		if n == 4 then put32(p, value as u32) else put64(p, value) end
+	elseif c.mode == LOAD or c.mode == VALID then
+		if n == 4 then value = get32(p) as u64 else value = get64(p) end
+	end
+	c.pos += n as usize
+	return value
+end
+
+function expect(c: *Codec, value: u32): u32
+	allocations none
+	syscalls none
+	local n: u32 = number(c, 4, value as u64) as u32
+	if c.rc == 0 and (c.mode == LOAD or c.mode == VALID) and n ~= value then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end
+	return n
+end
+
+function u32_io(c: *Codec, value: u32): u32
+	allocations none
+	syscalls none
+	return number(c, 4, value as u64) as u32
+end
+
+function wide(c: *Codec, value: u64): u64
+	allocations none
+	syscalls none
+	return number(c, 8, value)
+end
+
+// The schema spells field widths; x/p/q skip pointers or host padding, never data.
+function layout(c: *Codec, base: *u8, schema: *const u8, n: usize)
+	allocations none
+	syscalls none
+	local off: usize = 0
+	local i: usize = 0
+	while schema[i] ~= 0 do
+		local ch: u8 = schema[i]
+		local width: usize = 0
+		local skip: bool = false
+		if ch == 49 then width = 1
+		elseif ch == 52 then width = 4
+		elseif ch == 56 then width = 8
+		elseif ch == 120 then width = 8; skip = true
+		elseif ch == 112 then width = 4; skip = true
+		elseif ch == 113 then width = 3; skip = true
+		elseif ch == 122 then width = 1; skip = true
+		end
+		if not skip then
+			if c.rc ~= 0 then return end
+			if not space(c, width) then return end
+			if c.mode == SAVE then
+				for j in 0 ..< width do at(c, c.pos + j)[0] = base[off + j] end
+			elseif c.mode == LOAD then
+				for j in 0 ..< width do base[off + j] = at(c, c.pos + j)[0] end
+			end
+			c.pos += width
+		end
+		off += width
+		i += 1
+	end
+end
+
+function bytes(c: *Codec, b: *u8, n: usize)
+	allocations none
+	syscalls none
+	if c.rc ~= 0 then return end
+	if not space(c, n) then return end
+	if c.mode == SAVE then
+		for i in 0 ..< n do at(c, c.pos + i)[0] = b[i] end
+	elseif c.mode == LOAD then
+		for i in 0 ..< n do b[i] = at(c, c.pos + i)[0] end
+	end
+	c.pos += n
+end
+
+function rng(c: *Codec, r: *vt.VaporRng)
+	allocations none
+	syscalls none
+	layout(c, r as *u8, "8888", 4)
+end
+
+function begin_section(c: *Codec, id: u32): usize
+	allocations none
+	syscalls none
+	local start: usize = c.pos
+	if c.rc ~= 0 then return start end
+	if c.mode == LOAD or c.mode == VALID then
+		if u32_io(c, 0) ~= id then c.rc = vt.GENGAR_ERR_CORRUPT end
+	else
+		local _id: u32 = u32_io(c, id)
+	end
+	local _len: u32 = u32_io(c, 0)
+	return start
+end
+
+function end_section(c: *Codec, start: usize)
+	allocations none
+	syscalls none
+	if c.rc ~= 0 then return end
+	local n: usize = c.pos - start - 8
+	if n > 0xFFFFFFFF then c.rc = vt.GENGAR_ERR_BUF_TOO_SMALL; return end
+	if c.mode == SAVE then put32(at(c, start + 4), n as u32)
+	elseif c.mode == LOAD or c.mode == VALID then
+		if get32(at(c, start + 4)) as usize ~= n then c.rc = vt.GENGAR_ERR_CORRUPT end
+	end
+end
+
+function digest(data: *const u8, len: usize): u64
+	allocations none
+	syscalls none
+	local h: u64 = vt.hash_mix_u64(DOMAIN, vt.hash_bytes(data, 32))
+	h = vt.hash_mix_u64(h, vt.hash_bytes((data as usize + 40) as *const u8, 8))
+	return vt.hash_mix_u64(h, vt.hash_bytes((data as usize + HEADER) as *const u8, len - HEADER))
+end
+
+function header(c: *Codec, kind: u32, sections: u32, sim: u32, step: u32, phase: u32)
+	allocations none
+	syscalls none
+	local _m: u32 = u32_io(c, GENGAR_CKPT_MAGIC)
+	local _v: u32 = u32_io(c, GENGAR_CKPT_VERSION)
+	local _k: u32 = u32_io(c, kind)
+	local _f: u32 = u32_io(c, 0)
+	local _l: u32 = u32_io(c, 0)
+	local _s: u32 = u32_io(c, sections)
+	local _sim: u32 = u32_io(c, sim)
+	local _r: u32 = u32_io(c, 0)
+	local _h: u64 = wide(c, 0)
+	local _step: u32 = u32_io(c, step)
+	local _phase: u32 = u32_io(c, phase)
+end
+
+function finish(c: *Codec): i32
+	allocations none
+	syscalls none
+	if c.rc ~= 0 then return c.rc end
+	if c.pos > 0xFFFFFFFF + HEADER then return vt.GENGAR_ERR_BUF_TOO_SMALL end
+	put32(at(c, 16), (c.pos - HEADER) as u32)
+	put64(at(c, 32), digest(c.data, c.pos))
+	return vt.VAPOR_OK
+end
+
+function check(data: *const u8, len: usize, kind: u32, sections: u32, sim: u32): i32
+	allocations none
+	syscalls none
+	if (data as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	if len < HEADER then return vt.GENGAR_ERR_TRUNCATED end
+	if get32(data) ~= GENGAR_CKPT_MAGIC then return vt.GENGAR_ERR_CORRUPT end
+	if get32((data as usize + 4) as *const u8) ~= GENGAR_CKPT_VERSION then return vt.GENGAR_ERR_UNSUPPORTED_VERSION end
+	if get32((data as usize + 8) as *const u8) ~= kind then return vt.GENGAR_ERR_INCOMPATIBLE end
+	if get32((data as usize + 12) as *const u8) ~= 0 or get32((data as usize + 28) as *const u8) ~= 0 then return vt.GENGAR_ERR_CORRUPT end
+	if get32((data as usize + 20) as *const u8) ~= sections then return vt.GENGAR_ERR_CORRUPT end
+	if get32((data as usize + 24) as *const u8) ~= sim then return vt.GENGAR_ERR_INCOMPATIBLE end
+	local payload: usize = get32((data as usize + 16) as *const u8) as usize
+	if payload > len - HEADER then return vt.GENGAR_ERR_TRUNCATED end
+	if payload ~= len - HEADER then return vt.GENGAR_ERR_CORRUPT end
+	if get64((data as usize + 32) as *const u8) ~= digest(data, len) then return vt.GENGAR_ERR_CORRUPT end
+	return vt.VAPOR_OK
+end
+
+function init(c: *Codec, data: *u8, limit: usize, mode: u32)
+	allocations none
+	syscalls none
+	c.data = data; c.pos = HEADER; c.limit = limit; c.mode = mode; c.rc = vt.VAPOR_OK
+end
+
+function ptr(p: *u8): bool
+	allocations none
+	syscalls none
+	return (p as u64) ~= 0
+end
+
+function capacity(c: *Codec, n: u32): u32
+	allocations none
+	syscalls none
+	return expect(c, n)
+end
+
+function present(c: *Codec, value: bool): bool
+	allocations none
+	syscalls none
+	local n: u32 = 0
+	if value then n = 1 end
+	if c.mode == LOAD or c.mode == VALID then
+		local saved: u32 = u32_io(c, 0)
+		if saved > 1 then c.rc = vt.GENGAR_ERR_CORRUPT end
+		return saved ~= 0
+	end
+	local _w: u32 = u32_io(c, n)
+	return value
+end
+
+function match_u32(c: *Codec, value: u32, actual: u32)
+	allocations none
+	syscalls none
+	if c.mode == SAVE or c.mode == SIZE then local _w: u32 = u32_io(c, value)
+	else
+		local saved: u32 = u32_io(c, 0)
+		if saved ~= actual then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end
+	end
+end
+
+function find_cap(k: *const vk.GengarKernel, id: u32): u32
+	allocations none
+	syscalls none
+	for i in 0 ..< k.cap_count do if k.caps[i].desc.id == id then return i end end
+	return 0xFFFFFFFF
+end
+
+function cap_desc(c: *Codec, d: *vk.GengarCapDesc)
+	allocations none
+	syscalls none
+	if c.mode == LOAD or c.mode == VALID then
+		if u32_io(c, 0) ~= d.id then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end
+		if u32_io(c, 0) ~= d.kind then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end
+		if u32_io(c, 0) ~= d.cap_version then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end
+		if u32_io(c, 0) ~= d.abi_version then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end
+	else
+		local _i: u32 = u32_io(c, d.id); local _k: u32 = u32_io(c, d.kind)
+		local _v: u32 = u32_io(c, d.cap_version); local _a: u32 = u32_io(c, d.abi_version)
+	end
+	layout(c, d as *u8, "4pppp44488", 10)
+end
+
+function event(c: *Codec, e: *vt.VaporEvent)
+	allocations none
+	syscalls none
+	layout(c, e as *u8, "8844448888", 10)
+end
+
+function fault(c: *Codec, f: *vk.GengarFaultScope)
+	allocations none
+	syscalls none
+	layout(c, f as *u8, "444488", 6)
+end
+
+function event_slot(c: *Codec, s: *vk.GengarEventSlot)
+	allocations none
+	syscalls none
+	event(c, &s.ev)
+	layout(c, (s as usize + 64) as *u8, "444p8", 5)
+end
+
+function coverage(c: *Codec, cov: *vco.VaporCoverage)
+	allocations none
+	syscalls none
+	local sw: u32 = cov.state_words; local tw: u32 = cov.trans_words
+	if c.mode == LOAD or c.mode == VALID then
+		sw = u32_io(c, 0); tw = u32_io(c, 0)
+		if sw > cov.state_words or tw > cov.trans_words then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end
+	else
+		local _s: u32 = u32_io(c, sw); local _t: u32 = u32_io(c, tw)
+	end
+	layout(c, cov as *u8, "xx888pp4p", 9)
+	for i in 0 ..< sw do
+		local x: u64 = 0
+		if c.mode == SAVE then x = cov.state_bits[i] end
+		x = wide(c, x)
+		if c.mode == LOAD then cov.state_bits[i] = x end
+	end
+	for i in 0 ..< tw do
+		local x: u64 = 0
+		if c.mode == SAVE then x = cov.trans_bits[i] end
+		x = wide(c, x)
+		if c.mode == LOAD then cov.trans_bits[i] = x end
+	end
+end
+
+function kernel_fixed(c: *Codec, k: *vk.GengarKernel, decision: u64)
+	allocations none
+	syscalls none
+	local _dec: u64 = wide(c, decision)
+	layout(c, k as *u8, "xxxxxxxpp8888888888888888", 25)
+	local _cc: u32 = capacity(c, k.cap_cap)
+	local _ec: u32 = capacity(c, k.event_cap)
+	local _fc: u32 = capacity(c, k.fault_cap)
+	local _cn: u32 = capacity(c, k.cap_count)
+	local _en: u32 = u32_io(c, k.event_count)
+	if c.mode ~= SAVE and c.mode ~= SIZE then if _en > k.event_cap then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end end
+	local _fh: u32 = u32_io(c, k.free_event_head)
+	local _sim: u32 = capacity(c, k.sim_version)
+	local _st: u32 = u32_io(c, k.state)
+	local _ph: u32 = u32_io(c, k.phase)
+	local _step: u32 = u32_io(c, k.cur_step)
+	local _sd: u32 = u32_io(c, k.steps_done)
+	local _lm: u32 = u32_io(c, k.last_move_kind)
+	local _fk: u32 = u32_io(c, k.fail_kind)
+	local _fci: u32 = u32_io(c, k.fail_cap_id)
+	local _fic: u32 = u32_io(c, k.fail_inv_code as u32)
+	local _fs: u32 = u32_io(c, k.fail_step)
+	local _fin: u32 = u32_io(c, k.finalized)
+	local _ed: u32 = u32_io(c, k.event_driven)
+	local _max: u32 = u32_io(c, k.max_events_per_drain)
+	local _same: u32 = u32_io(c, k.same_time_limit)
+	local _sc: u32 = u32_io(c, k.same_time_count)
+	local _mc: u32 = capacity(c, k.sched.move_count)
+	local _cur: u32 = u32_io(c, k.sched.cursor)
+	if c.mode == LOAD then
+		k.event_count = _en; k.free_event_head = _fh; k.state = _st; k.phase = _ph; k.cur_step = _step; k.steps_done = _sd
+		k.last_move_kind = _lm; k.fail_kind = _fk; k.fail_cap_id = _fci; k.fail_inv_code = _fic as i32; k.fail_step = _fs
+		k.finalized = _fin; k.event_driven = _ed; k.max_events_per_drain = _max; k.same_time_limit = _same; k.same_time_count = _sc
+		k.sched.cursor = _cur
+	end
+	if c.mode == LOAD or c.mode == VALID then
+		if _cur > k.sched.move_count or _fh >= k.event_cap and _fh ~= 0xFFFFFFFF then c.rc = vt.GENGAR_ERR_CORRUPT end
+	end
+	for i in 0 ..< k.sched.move_count do
+		local x: u32 = 0
+		if c.mode == SAVE then x = k.sched.order_buf[i] end
+		x = u32_io(c, x)
+		if c.mode == LOAD then k.sched.order_buf[i] = x end
+		if c.mode ~= SIZE and x >= k.sched.move_count then c.rc = vt.GENGAR_ERR_CORRUPT end
+	end
+	for i in 0 ..< k.cap_count do
+		local idx: u32 = i
+		if c.mode == LOAD or c.mode == VALID then
+			if not space(c, 4) then return end
+			local id: u32 = get32(at(c, c.pos))
+			idx = find_cap(k, id)
+			if idx == 0xFFFFFFFF then c.rc = vt.GENGAR_ERR_INCOMPATIBLE; return end
+		end
+		local slot: *vk.GengarCapSlot = &k.caps[idx]
+		cap_desc(c, &slot.desc); rng(c, &slot.rng)
+		layout(c, (slot as usize + 184) as *u8, "8", 1)
+	end
+	for i in 0 ..< k.event_cap do event_slot(c, &k.event_slots[i]) end
+	for i in 0 ..< _en do
+		local x: u32 = 0
+		if c.mode == SAVE then x = k.event_heap[i] end
+		x = u32_io(c, x)
+		if c.mode == LOAD then k.event_heap[i] = x end
+		if c.mode ~= SIZE and x >= k.event_cap then c.rc = vt.GENGAR_ERR_CORRUPT end
+	end
+	for i in 0 ..< k.fault_cap do fault(c, &k.faults[i]) end
+	local cp: bool = present(c, ptr(k.cov as *u8))
+	if c.mode == LOAD or c.mode == VALID then
+		if cp ~= ptr(k.cov as *u8) then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end
+	end
+	if cp and ptr(k.cov as *u8) then coverage(c, k.cov) end
+end
+
+function net1(c: *Codec, n: *vnet.VaporNet)
+	allocations none
+	syscalls none
+	local nc: u32 = capacity(c, n.node_cap); local pc: u32 = capacity(c, n.pkt_cap); local bc: u32 = capacity(c, n.payload_cap)
+	layout(c, n as *u8, "xxxxx8888888888888pp4pp44444444444", 35)
+	for i in 0 ..< nc do layout(c, &n.nodes[i] as *u8, "111z484444", 10) end
+	for i in 0 ..< pc do layout(c, &n.pkts[i] as *u8, "8844444p", 8) end
+	local used: u32 = u32_io(c, n.payload_used)
+	if c.mode == LOAD then n.payload_used = used end
+	if used > bc then c.rc = vt.GENGAR_ERR_CORRUPT end
+	if ptr(n.payload_buf) then bytes(c, n.payload_buf, used as usize) end
+end
+
+function storage1(c: *Codec, s: *vsto.VaporStorage)
+	allocations none
+	syscalls none
+	local ec: u32 = capacity(c, s.entry_cap); local dc: u32 = capacity(c, s.data_cap)
+	layout(c, s as *u8, "xx8888888p4pp44444444884p", 25)
+	for i in 0 ..< ec do layout(c, &s.entries[i] as *u8, "4484444888x", 11) end
+	local used: u32 = u32_io(c, s.data_used)
+	if c.mode == LOAD then s.data_used = used end
+	if used > dc then c.rc = vt.GENGAR_ERR_CORRUPT end
+	if ptr(s.data_buf) then bytes(c, s.data_buf, used as usize) end
+end
+
+function clock1(c: *Codec, x: *vclk.VaporClock)
+	allocations none
+	syscalls none
+	local nc: u32 = capacity(c, x.node_cap)
+	layout(c, x as *u8, "x888p44p", 8)
+	for i in 0 ..< nc do layout(c, &x.nodes[i] as *u8, "881q4x", 6) end
+end
+
+function cap_state(c: *Codec, k: *vk.GengarKernel, d: *vk.GengarCapDesc, budget: u32)
+	allocations none
+	syscalls none
+	local start: usize = c.pos
+	local _id: u32 = u32_io(c, d.id)
+	if c.mode == LOAD or c.mode == VALID then
+		if _id ~= d.id then c.rc = vt.GENGAR_ERR_INCOMPATIBLE; return end
+	end
+	local n: u32 = 0
+	if c.mode == LOAD or c.mode == VALID then n = u32_io(c, 0) else local _n: u32 = u32_io(c, 0) end
+	if c.rc ~= 0 then return end
+	if d.kind == vt.CAP_KIND_NET or d.kind == vt.CAP_KIND_STORAGE or d.kind == vt.CAP_KIND_CLOCK then
+		if d.user_ctx == 0 then c.rc = vt.GENGAR_ERR_INCOMPATIBLE; return end
+		if d.kind == vt.CAP_KIND_NET then net1(c, d.user_ctx as *vnet.VaporNet)
+		elseif d.kind == vt.CAP_KIND_STORAGE then storage1(c, d.user_ctx as *vsto.VaporStorage)
+		else clock1(c, d.user_ctx as *vclk.VaporClock) end
+		if c.mode == LOAD or c.mode == VALID then
+			if n as usize ~= c.pos - start - 8 then c.rc = vt.GENGAR_ERR_CORRUPT end
+		elseif c.mode == SAVE then put32(at(c, start + 4), (c.pos - start - 8) as u32)
+		end
+		return
+	end
+	if c.mode == SIZE then return end
+	if c.mode == SAVE then
+		if (d.ops_mask & vt.GENGAR_CAP_OP_SAVE_STATE) == 0 or d.save_state_fn == 0 then return end
+		if c.pos > c.limit then c.rc = vt.GENGAR_ERR_BUF_TOO_SMALL; return end
+		local available: usize = c.limit - c.pos
+		if available > 0xFFFFFFFF then available = 0xFFFFFFFF end
+		local out: u32 = 0
+		local rc: i32 = disp.call_save_state(d.save_state_fn, k as *u8, d as *u8, at(c, c.pos), available as u32, &out)
+		if rc ~= 0 then c.rc = rc; return end
+		if out as usize > available then c.rc = vt.GENGAR_ERR_BUF_TOO_SMALL; return end
+		put32(at(c, start + 4), out); c.pos += out as usize
+		return
+	end
+	if n as usize > c.limit - c.pos then c.rc = vt.GENGAR_ERR_TRUNCATED; return end
+	if n > 0 then
+		if (d.ops_mask & vt.GENGAR_CAP_OP_LOAD_STATE) == 0 or d.load_state_fn == 0 then c.rc = vt.GENGAR_ERR_INCOMPATIBLE; return end
+		if c.mode == LOAD then
+			local rc: i32 = disp.call_load_state(d.load_state_fn, k as *u8, d as *u8, at(c, c.pos), n)
+			if rc ~= 0 then c.rc = rc; return end
+		end
+	end
+	c.pos += n as usize
+end
+
+function kernel_payload(c: *Codec, k: *vk.GengarKernel, decision: u64, budget: u32): u64
+	allocations none
+	syscalls none
+	local start: usize = begin_section(c, 1)
+	local dpos: usize = c.pos
+	kernel_fixed(c, k, decision)
+	local cursor: u64 = decision
+	if c.mode == LOAD or c.mode == VALID then cursor = get64(at(c, dpos)) end
+	for i in 0 ..< k.cap_count do
+		local idx: u32 = i
+		if c.mode == LOAD or c.mode == VALID then
+			if not space(c, 4) then return cursor end
+			local id: u32 = get32(at(c, c.pos))
+			idx = find_cap(k, id)
+			if idx == 0xFFFFFFFF then c.rc = vt.GENGAR_ERR_INCOMPATIBLE; return cursor end
+		end
+		local b: u32 = 0
+		if i == 0 then b = budget end
+		cap_state(c, k, &k.caps[idx].desc, b)
+	end
+	if c.mode == SIZE then c.pos += budget as usize end
+	end_section(c, start)
+	return cursor
+end
+
+function kernel_ready(k: *const vk.GengarKernel): i32
+	allocations none
+	syscalls none
+	if (k as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	if k.in_dispatch ~= 0 then return vt.GENGAR_ERR_BUSY end
+	if k.cap_count > k.cap_cap or k.event_count > k.event_cap then return vt.GENGAR_ERR_INCOMPATIBLE end
+	if k.cap_cap > 0 and not ptr(k.caps as *u8) then return vt.VAPOR_ERR_INVAL end
+	if k.event_cap > 0 and (not ptr(k.event_slots as *u8) or not ptr(k.event_heap as *u8)) then return vt.VAPOR_ERR_INVAL end
+	if k.fault_cap > 0 and not ptr(k.faults as *u8) then return vt.VAPOR_ERR_INVAL end
+	if k.sched.move_count > 0 and (not ptr(k.sched.moves as *u8) or not ptr(k.sched.order_buf as *u8)) then return vt.VAPOR_ERR_INVAL end
+	return vt.VAPOR_OK
+end
+
+export function ckpt_kernel_size(k: *const vk.GengarKernel, cap_state_budget: u32, out_bytes: *usize): i32
+	allocations none
+	syscalls none
+	if (out_bytes as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	out_bytes[0] = 0
+	local rc: i32 = kernel_ready(k)
+	if rc ~= 0 then return rc end
+	local c: Codec; init(&c, 0 as *u8, 0, SIZE)
+	local _cursor: u64 = kernel_payload(&c, k as *vk.GengarKernel, 0, cap_state_budget)
+	if c.rc ~= 0 then return c.rc end
+	out_bytes[0] = c.pos
+	return vt.VAPOR_OK
+end
+
+export function ckpt_kernel_save(k: *const vk.GengarKernel, decision_cursor: u64, dst: *u8, cap: usize, out_len: *usize): i32
+	allocations none
+	syscalls none
+	if (out_len as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	out_len[0] = 0
+	local rc: i32 = kernel_ready(k)
+	if rc ~= 0 then return rc end
+	if not ptr(dst) then return vt.VAPOR_ERR_INVAL end
+	if cap < HEADER then return vt.GENGAR_ERR_BUF_TOO_SMALL end
+	local c: Codec; init(&c, dst, cap, SAVE)
+	local _cursor: u64 = kernel_payload(&c, k as *vk.GengarKernel, decision_cursor, 0)
+	if c.rc ~= 0 then return c.rc end
+	local n: usize = c.pos
+	c.pos = 0
+	header(&c, GENGAR_CKPT_KIND_KERNEL, 1, k.sim_version, k.cur_step, k.phase)
+	c.pos = n
+	rc = finish(&c)
+	if rc ~= 0 then return rc end
+	out_len[0] = n
+	return vt.VAPOR_OK
+end
+
+export function ckpt_kernel_validate(k: *const vk.GengarKernel, src: *const u8, len: usize): i32
+	allocations none
+	syscalls none
+	local rc: i32 = kernel_ready(k)
+	if rc ~= 0 then return rc end
+	rc = check(src, len, GENGAR_CKPT_KIND_KERNEL, 1, k.sim_version)
+	if rc ~= 0 then return rc end
+	local c: Codec; init(&c, src as *u8, len, VALID)
+	local _cursor: u64 = kernel_payload(&c, k as *vk.GengarKernel, 0, 0)
+	if c.rc ~= 0 then return c.rc end
+	if c.pos ~= len then return vt.GENGAR_ERR_CORRUPT end
+	return vt.VAPOR_OK
+end
+
+export function ckpt_kernel_load(k: *vk.GengarKernel, src: *const u8, len: usize, out_decision_cursor: *u64): i32
+	allocations none
+	syscalls none
+	if (out_decision_cursor as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	local rc: i32 = ckpt_kernel_validate(k, src, len)
+	if rc ~= 0 then return rc end
+	local c: Codec; init(&c, src as *u8, len, LOAD)
+	local cursor: u64 = kernel_payload(&c, k, 0, 0)
+	if c.rc ~= 0 then return c.rc end
+	out_decision_cursor[0] = cursor
+	return vt.VAPOR_OK
+end
+
+export function ckpt_kernel_fork(src: *const vk.GengarKernel, dst: *vk.GengarKernel, scratch: *u8, scratch_cap: usize): i32
+	allocations none
+	syscalls none
+	local rc: i32 = kernel_ready(dst)
+	if rc ~= 0 then return rc end
+	local n: usize = 0
+	rc = ckpt_kernel_save(src, 0, scratch, scratch_cap, &n)
+	if rc ~= 0 then return rc end
+	local cursor: u64 = 0
+	return ckpt_kernel_load(dst, scratch, n, &cursor)
+end
+
+function find_listener(p: *vp.GengarProcess, id: u32): u32
+	allocations none
+	syscalls none
+	for i in 0 ..< p.listener_count do if p.listeners[i].listener_id == id then return i end end
+	return 0xFFFFFFFF
+end
+
+function find_hook(h: *vh.GengarHookRegistry, id: u32): u32
+	allocations none
+	syscalls none
+	for i in 0 ..< h.hook_count do if h.hooks[i].hook_id == id then return i end end
+	return 0xFFFFFFFF
+end
+
+function find_policy(h: *vh.GengarHookRegistry, id: u32): u32
+	allocations none
+	syscalls none
+	for i in 0 ..< h.policy_count do if h.policies[i].policy_id == id then return i end end
+	return 0xFFFFFFFF
+end
+
+function find_task(s: *vsc.GengarScheduler, id: u32): u32
+	allocations none
+	syscalls none
+	for i in 0 ..< s.task_cap do if s.tasks[i].task_id == id and s.tasks[i].state ~= vsc.TASK_FREE then return i end end
+	return 0xFFFFFFFF
+end
+
+function find_timer(x: *vc.GengarClockV2, id: u32): u32
+	allocations none
+	syscalls none
+	for i in 0 ..< x.timer_cap do if x.timers[i].timer_id == id and x.timers[i].active ~= 0 then return i end end
+	return 0xFFFFFFFF
+end
+
+function proc_section(c: *Codec, p: *vp.GengarProcess)
+	allocations none
+	syscalls none
+	local st: usize = begin_section(c, 2)
+	local yes: bool = present(c, ptr(p as *u8))
+	if c.mode == LOAD or c.mode == VALID then if yes ~= ptr(p as *u8) then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end end
+	if yes and ptr(p as *u8) then
+		local nc: u32 = capacity(c, p.node_cap); local lc: u32 = capacity(c, p.listener_cap)
+		layout(c, p as *u8, "xxxxpp4444888", 13)
+		for i in 0 ..< nc do layout(c, &p.nodes[i] as *u8, "44888888", 8) end
+		for i in 0 ..< p.listener_count do
+			local idx: u32 = i
+			if c.mode == LOAD or c.mode == VALID then
+				if not space(c, 4) then return end
+				idx = find_listener(p, get32(at(c, c.pos)))
+				if idx == 0xFFFFFFFF then c.rc = vt.GENGAR_ERR_INCOMPATIBLE; return end
+			end
+			layout(c, &p.listeners[idx] as *u8, "4444", 4)
+		end
+	end
+	end_section(c, st)
+end
+
+function net_section(c: *Codec, n: *vn.GengarNetV2)
+	allocations none
+	syscalls none
+	local st: usize = begin_section(c, 3)
+	local yes: bool = present(c, ptr(n as *u8))
+	if c.mode == LOAD or c.mode == VALID then if yes ~= ptr(n as *u8) then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end end
+	if yes and ptr(n as *u8) then
+		local lc: u32 = capacity(c, n.link_cap); local pc: u32 = capacity(c, n.pkt_cap); local bc: u32 = capacity(c, n.payload_cap)
+		layout(c, n as *u8, "xxxxxxxp4444444448888888888", 27)
+		for i in 0 ..< n.link_count do layout(c, &n.links[i] as *u8, "444444448888", 12) end
+		for i in 0 ..< pc do layout(c, &n.pkts[i] as *u8, "888844444p", 10) end
+		local used: u32 = u32_io(c, n.payload_used)
+		if c.mode == LOAD then n.payload_used = used end
+		if used > bc then c.rc = vt.GENGAR_ERR_CORRUPT end
+		if ptr(n.payload_buf) then bytes(c, n.payload_buf, used as usize) end
+	end
+	end_section(c, st)
+end
+
+function storage_section(c: *Codec, s: *vst.GengarStorageV2)
+	allocations none
+	syscalls none
+	local st: usize = begin_section(c, 4)
+	local yes: bool = present(c, ptr(s as *u8))
+	if c.mode == LOAD or c.mode == VALID then if yes ~= ptr(s as *u8) then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end end
+	if yes and ptr(s as *u8) then
+		local ec: u32 = capacity(c, s.entry_cap)
+		layout(c, s as *u8, "xxxp444444488888888", 19)
+		for i in 0 ..< s.entry_count do layout(c, &s.entries[i] as *u8, "4488844448", 10) end
+	end
+	end_section(c, st)
+end
+
+function clock_section(c: *Codec, x: *vc.GengarClockV2)
+	allocations none
+	syscalls none
+	local st: usize = begin_section(c, 5)
+	local yes: bool = present(c, ptr(x as *u8))
+	if c.mode == LOAD or c.mode == VALID then if yes ~= ptr(x as *u8) then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end end
+	if yes and ptr(x as *u8) then
+		local nc: u32 = capacity(c, x.node_cap); local tc: u32 = capacity(c, x.timer_cap)
+		layout(c, x as *u8, "xxxx8pp44", 9)
+		for i in 0 ..< nc do layout(c, &x.nodes[i] as *u8, "88888844pp", 10) end
+		for i in 0 ..< tc do
+			layout(c, &x.timers[i] as *u8, "444484p", 7)
+		end
+	end
+	end_section(c, st)
+end
+
+function hook_section(c: *Codec, h: *vh.GengarHookRegistry)
+	allocations none
+	syscalls none
+	local st: usize = begin_section(c, 6)
+	local yes: bool = present(c, ptr(h as *u8))
+	if c.mode == LOAD or c.mode == VALID then if yes ~= ptr(h as *u8) then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end end
+	if yes and ptr(h as *u8) then
+		local hc: u32 = capacity(c, h.hook_cap); local pc: u32 = capacity(c, h.policy_cap)
+		layout(c, h as *u8, "xxxp444p44444p8888", 19)
+		for i in 0 ..< h.hook_count do
+			local idx: u32 = i
+			if c.mode == LOAD or c.mode == VALID then
+				if not space(c, 4) then return end
+				idx = find_hook(h, get32(at(c, c.pos)))
+				if idx == 0xFFFFFFFF then c.rc = vt.GENGAR_ERR_INCOMPATIBLE; return end
+			end
+			layout(c, &h.hooks[idx] as *u8, "4444444pxx8888", 14)
+		end
+		for i in 0 ..< h.policy_count do
+			local idx: u32 = i
+			if c.mode == LOAD or c.mode == VALID then
+				if not space(c, 4) then return end
+				idx = find_policy(h, get32(at(c, c.pos)))
+				if idx == 0xFFFFFFFF then c.rc = vt.GENGAR_ERR_INCOMPATIBLE; return end
+			end
+			layout(c, &h.policies[idx] as *u8, "44444444444444444444p88888", 26)
+		end
+	end
+	end_section(c, st)
+end
+
+function sched_section(c: *Codec, s: *vsc.GengarScheduler)
+	allocations none
+	syscalls none
+	local st: usize = begin_section(c, 7)
+	local yes: bool = present(c, ptr(s as *u8))
+	if c.mode == LOAD or c.mode == VALID then if yes ~= ptr(s as *u8) then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end end
+	if yes and ptr(s as *u8) then
+		local tc: u32 = capacity(c, s.task_cap)
+		layout(c, s as *u8, "xxxp444p8888", 12)
+		for i in 0 ..< tc do layout(c, &s.tasks[i] as *u8, "4444888x", 8) end
+	end
+	end_section(c, st)
+end
+
+function res_section(c: *Codec, r: *vr.GengarResources)
+	allocations none
+	syscalls none
+	local st: usize = begin_section(c, 8)
+	local yes: bool = present(c, ptr(r as *u8))
+	if c.mode == LOAD or c.mode == VALID then if yes ~= ptr(r as *u8) then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end end
+	if yes and ptr(r as *u8) then
+		local nc: u32 = capacity(c, r.node_cap); local ac: u32 = capacity(c, r.alloc_cap)
+		layout(c, r as *u8, "xxxxpp4488", 10)
+		for i in 0 ..< nc do layout(c, &r.nodes[i] as *u8, "8884444448888", 13) end
+		for i in 0 ..< ac do layout(c, &r.allocs[i] as *u8, "8844", 4) end
+	end
+	end_section(c, st)
+end
+
+function disc_section(c: *Codec, d: *vd.GengarDiscovery)
+	allocations none
+	syscalls none
+	local st: usize = begin_section(c, 9)
+	local yes: bool = present(c, ptr(d as *u8))
+	if c.mode == LOAD or c.mode == VALID then if yes ~= ptr(d as *u8) then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end end
+	if yes and ptr(d as *u8) then
+		local rc: u32 = capacity(c, d.record_cap); local cc: u32 = capacity(c, d.cache_cap)
+		layout(c, d as *u8, "xxxxpp44888888", 14)
+		for i in 0 ..< rc do layout(c, &d.records[i] as *u8, "4444888", 7) end
+		for i in 0 ..< cc do layout(c, &d.cache[i] as *u8, "44444p888", 9) end
+	end
+	end_section(c, st)
+end
+
+function fs_section(c: *Codec, f: *vf.GengarFs)
+	allocations none
+	syscalls none
+	local st: usize = begin_section(c, 10)
+	local yes: bool = present(c, ptr(f as *u8))
+	if c.mode == LOAD or c.mode == VALID then if yes ~= ptr(f as *u8) then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end end
+	if yes and ptr(f as *u8) then
+		local ic: u32 = capacity(c, f.inode_cap)
+		layout(c, f as *u8, "xxxxp4448", 9)
+		for i in 0 ..< ic do layout(c, &f.inodes[i] as *u8, "444484448484p", 13) end
+	end
+	end_section(c, st)
+end
+
+function inv_section(c: *Codec, x: *vi.GengarInvTracker)
+	allocations none
+	syscalls none
+	local st: usize = begin_section(c, 11)
+	local yes: bool = present(c, ptr(x as *u8))
+	if c.mode == LOAD or c.mode == VALID then if yes ~= ptr(x as *u8) then c.rc = vt.GENGAR_ERR_INCOMPATIBLE end end
+	if yes and ptr(x as *u8) then
+		local wc: u32 = capacity(c, x.watch_cap)
+		layout(c, x as *u8, "xxp4444444888", 13)
+		for i in 0 ..< x.watch_count do layout(c, &x.watches[i] as *u8, "44448844", 8) end
+	end
+	end_section(c, st)
+end
+
+function env_ready(env: *const vs.GengarSimEnv): i32
+	allocations none
+	syscalls none
+	if (env as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	if ptr(env.hooks as *u8) and env.hooks.in_eval ~= 0 then return vt.GENGAR_ERR_BUSY end
+	if ptr(env.net as *u8) and env.net.in_deliver ~= 0 then return vt.GENGAR_ERR_BUSY end
+	return vt.VAPOR_OK
+end
+
+function env_payload(c: *Codec, env: *vs.GengarSimEnv)
+	allocations none
+	syscalls none
+	local st: usize = begin_section(c, 1)
+	layout(c, env as *u8, "xxxxxxxxxxx888884p", 18)
+	local active: u32 = 0
+	if ptr(env.proc as *u8) then active = env.proc.node_cap elseif ptr(env.net as *u8) then active = env.net.node_cap end
+	local _active: u32 = expect(c, active)
+	end_section(c, st)
+	proc_section(c, env.proc); net_section(c, env.net); storage_section(c, env.storage); clock_section(c, env.clock)
+	hook_section(c, env.hooks); sched_section(c, env.sched); res_section(c, env.res); disc_section(c, env.disc)
+	fs_section(c, env.fs); inv_section(c, env.inv)
+end
+
+export function ckpt_env_size(env: *const vs.GengarSimEnv, out_bytes: *usize): i32
+	allocations none
+	syscalls none
+	if (out_bytes as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	out_bytes[0] = 0
+	local rc: i32 = env_ready(env)
+	if rc ~= 0 then return rc end
+	local c: Codec; init(&c, 0 as *u8, 0, SIZE)
+	env_payload(&c, env as *vs.GengarSimEnv)
+	if c.rc ~= 0 then return c.rc end
+	out_bytes[0] = c.pos
+	return vt.VAPOR_OK
+end
+
+export function ckpt_env_save(env: *const vs.GengarSimEnv, dst: *u8, cap: usize, out_len: *usize): i32
+	allocations none
+	syscalls none
+	if (out_len as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	out_len[0] = 0
+	local rc: i32 = env_ready(env)
+	if rc ~= 0 then return rc end
+	if not ptr(dst) then return vt.VAPOR_ERR_INVAL end
+	if cap < HEADER then return vt.GENGAR_ERR_BUF_TOO_SMALL end
+	local c: Codec; init(&c, dst, cap, SAVE)
+	env_payload(&c, env as *vs.GengarSimEnv)
+	if c.rc ~= 0 then return c.rc end
+	local n: usize = c.pos
+	c.pos = 0; header(&c, GENGAR_CKPT_KIND_SIM_ENV, 11, vt.SIM_VERSION_GENGAR_V2, env.cur_step, 0); c.pos = n
+	rc = finish(&c)
+	if rc ~= 0 then return rc end
+	out_len[0] = n
+	return vt.VAPOR_OK
+end
+
+export function ckpt_env_validate(env: *const vs.GengarSimEnv, src: *const u8, len: usize): i32
+	allocations none
+	syscalls none
+	local rc: i32 = env_ready(env)
+	if rc ~= 0 then return rc end
+	rc = check(src, len, GENGAR_CKPT_KIND_SIM_ENV, 11, vt.SIM_VERSION_GENGAR_V2)
+	if rc ~= 0 then return rc end
+	local c: Codec; init(&c, src as *u8, len, VALID)
+	env_payload(&c, env as *vs.GengarSimEnv)
+	if c.rc ~= 0 then return c.rc end
+	if c.pos ~= len then return vt.GENGAR_ERR_CORRUPT end
+	return vt.VAPOR_OK
+end
+
+export function ckpt_env_load(env: *vs.GengarSimEnv, src: *const u8, len: usize): i32
+	allocations none
+	syscalls none
+	local rc: i32 = ckpt_env_validate(env, src, len)
+	if rc ~= 0 then return rc end
+	local c: Codec; init(&c, src as *u8, len, LOAD)
+	env_payload(&c, env)
+	return c.rc
+end
+
+export function ckpt_env_fork(src: *const vs.GengarSimEnv, dst: *vs.GengarSimEnv, scratch: *u8, scratch_cap: usize): i32
+	allocations none
+	syscalls none
+	local rc: i32 = env_ready(dst)
+	if rc ~= 0 then return rc end
+	local n: usize = 0
+	rc = ckpt_env_save(src, scratch, scratch_cap, &n)
+	if rc ~= 0 then return rc end
+	return ckpt_env_load(dst, scratch, n)
+end
+
+end

@@ -1,0 +1,1780 @@
+// src/replay.hydro — Gengar M4 Versioned .ggr Replay, Diagnostic Trace & Explain Module
+// Zero heap, zero libc, zero float/SIMD, explicit little-endian wire encoding,
+// zero pointers/padding/host-timestamps on wire, 100% deterministic across x86_64 and aarch64.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "vapor/dispatch.asm" as disp
+
+// ============================================================================
+// .ggr Format Constants, Artifact Kinds, Feature Flags & Section Tags
+// ============================================================================
+
+export const GGR_MAGIC:        u32 = 0x00524747 // "GGR\0" little-endian
+export const GGR_FORMAT_MAJOR: u16 = 1
+export const GGR_FORMAT_MINOR: u16 = 0
+
+// Three distinct .ggr artifact classes
+export const GGR_ARTIFACT_REPLAY:         u32 = 1 // Required inputs + decision stream for faithful replay
+export const GGR_ARTIFACT_TRACE:          u32 = 2 // Optional diagnostic timeline with causal seq/parent IDs
+export const GGR_ARTIFACT_COUNTEREXAMPLE: u32 = 3 // Minimized standalone counterexample (TOML + optional decisions)
+
+// Feature flags (optional informational flags in feature_flags; mandatory reader support in req_flags)
+export const GGR_FEAT_DECISIONS:       u32 = 1 << 0
+export const GGR_FEAT_TRACE:           u32 = 1 << 1
+export const GGR_FEAT_SCENARIO:        u32 = 1 << 2
+export const GGR_FEAT_CAP_MANIFEST:    u32 = 1 << 3
+export const GGR_FEAT_CHECKSUM:        u32 = 1 << 4
+export const GGR_FEAT_TRUNCATED:       u32 = 1 << 5
+export const GGR_FEAT_EXTERNAL_INPUTS: u32 = 1 << 6
+export const GGR_KNOWN_REQ_FLAGS:      u32 = 0x7F
+
+// Tagged section types (sec_type: u32 LE, sec_len: u32 LE, payload[sec_len])
+export const GGR_SEC_SCENARIO:     u32 = 1
+export const GGR_SEC_CAP_MANIFEST: u32 = 2
+export const GGR_SEC_DECISIONS:    u32 = 3
+export const GGR_SEC_TRACE:        u32 = 4
+export const GGR_SEC_RESULT:       u32 = 5
+
+// Record kinds for causal decision/trace records
+export const GGR_REC_NONE:        u32 = 0
+export const GGR_REC_MOVE:        u32 = 1
+export const GGR_REC_EVENT:       u32 = 2
+export const GGR_REC_OP_DECISION: u32 = 3
+export const GGR_REC_EXT_INPUT:   u32 = 4
+export const GGR_REC_LIFECYCLE:   u32 = 5
+export const GGR_REC_CHECKPOINT:  u32 = 6
+export const GGR_REC_FAILURE:     u32 = 7
+
+// Exact wire sizes (explicit LE, no host padding)
+export const GGR_HEADER_WIRE_SIZE:    usize = 64
+export const GGR_SEC_HDR_WIRE_SIZE:   usize = 8
+export const GGR_CAP_ENTRY_WIRE_SIZE: usize = 24
+export const GGR_RECORD_WIRE_SIZE:    usize = 72
+export const GGR_RESULT_WIRE_SIZE:    usize = 56
+
+// Replay divergence classifications
+export const GGR_DIV_NONE:             u32 = 0
+export const GGR_DIV_MISSING_DECISION: u32 = 1
+export const GGR_DIV_EXTRA_DECISION:   u32 = 2
+export const GGR_DIV_ORDER_MISMATCH:   u32 = 3
+export const GGR_DIV_ACTION_MISMATCH:  u32 = 4
+export const GGR_DIV_DIGEST_MISMATCH:  u32 = 5
+export const GGR_DIV_INCOMPATIBLE_CAP: u32 = 6
+export const GGR_DIV_TRUNCATED:        u32 = 7
+export const GGR_DIV_RESULT_MISMATCH:  u32 = 8
+
+const GGR_HASH_DOMAIN: u64 = 0x4747523148415348 // "GGR1HASH"
+
+// ============================================================================
+// Core POD Structs
+// ============================================================================
+
+export struct GgrHeader
+	magic:          u32 // +0x00 GGR_MAGIC
+	format_major:   u16 // +0x04
+	format_minor:   u16 // +0x06
+	artifact_kind:  u32 // +0x08 GGR_ARTIFACT_*
+	feature_flags:  u32 // +0x0C optional feature bits
+	req_flags:      u32 // +0x10 required feature bits (unknown rejected)
+	sim_version:    u32 // +0x14 SIM_VERSION_*
+	seed:           u64 // +0x18
+	steps:          u32 // +0x20
+	time_flags:     u32 // +0x24 bit0 = event_driven
+	step_dt_ns:     u64 // +0x28
+	payload_len:    u32 // +0x30 total bytes of tagged sections following header
+	section_count:  u32 // +0x34 number of tagged sections
+	integrity_hash: u64 // +0x38 deterministic 64-bit hash over header[0..56] + payload
+end
+
+const assert(sizeof(GgrHeader) == 64)
+const assert(offsetof(GgrHeader, seed) == 24)
+const assert(offsetof(GgrHeader, step_dt_ns) == 40)
+const assert(offsetof(GgrHeader, integrity_hash) == 56)
+
+export struct GgrCapEntry
+	cap_id:      u32 // +0x00
+	kind:        u32 // +0x04 CAP_KIND_*
+	cap_version: u32 // +0x08
+	abi_version: u32 // +0x0C
+	name_hash:   u64 // +0x10
+end
+
+const assert(sizeof(GgrCapEntry) == 24)
+const assert(offsetof(GgrCapEntry, name_hash) == 16)
+
+export struct GgrRecord
+	seq:              u64 // +0x00 1-based monotonic sequence ID
+	parent_seq:       u64 // +0x08 causal parent sequence ID (0 = root)
+	now_ns:           u64 // +0x10 virtual causal time
+	step:             u32 // +0x18 simulation step
+	rec_kind:         u32 // +0x1C GGR_REC_*
+	cap_id:           u32 // +0x20 capability ID
+	node_id:          u32 // +0x24 node ID or NODE_ALL
+	op_kind:          u32 // +0x28 operation kind, move kind, or invariant code
+	action_or_status: i32 // +0x2C hook decision action or status/error code
+	arg0:             u64 // +0x30 op_id / fault_token / target / detail0
+	arg1:             u64 // +0x38 rng_draw / delay_ns / detail1
+	digest:           u64 // +0x40 digest / hash checkpoint (no raw payload by default)
+end
+
+const assert(sizeof(GgrRecord) == 72)
+const assert(offsetof(GgrRecord, parent_seq) == 8)
+const assert(offsetof(GgrRecord, now_ns) == 16)
+const assert(offsetof(GgrRecord, op_kind) == 40)
+const assert(offsetof(GgrRecord, digest) == 64)
+
+export struct GgrResultRecord
+	passed:           u32 // +0x00
+	fail_kind:        u32 // +0x04
+	fail_cap_id:      u32 // +0x08
+	fail_inv_code:    i32 // +0x0C
+	fail_step:        u32 // +0x10
+	steps_done:       u32 // +0x14
+	trace_hash:       u64 // +0x18
+	events_processed: u64 // +0x20
+	moves_applied:    u64 // +0x28
+	faults_injected:  u64 // +0x30
+end
+
+const assert(sizeof(GgrResultRecord) == 56)
+const assert(offsetof(GgrResultRecord, trace_hash) == 24)
+
+export struct GgrBundle
+	hdr:            GgrHeader         // +0x00 (64 bytes)
+	scenario_ptr:   *const u8         // +0x40
+	caps_ptr:       *const GgrCapEntry // +0x48
+	decisions_ptr:  *const GgrRecord  // +0x50
+	trace_ptr:      *const GgrRecord  // +0x58
+	scenario_len:   u32               // +0x60
+	cap_count:      u32               // +0x64
+	decision_count: u32               // +0x68
+	trace_count:    u32               // +0x6C
+	has_result:     u32               // +0x70
+	_pad:           u32               // +0x74
+	result:         GgrResultRecord   // +0x78 (56 bytes)
+end
+
+const assert(sizeof(GgrBundle) == 176)
+
+export struct GgrDecodeOut
+	hdr:            GgrHeader       // +0x00 (64 bytes)
+	scenario_buf:   *u8             // +0x40
+	caps_buf:       *GgrCapEntry    // +0x48
+	decisions_buf:  *GgrRecord      // +0x50
+	trace_buf:      *GgrRecord      // +0x58
+	scenario_cap:   u32             // +0x60
+	scenario_len:   u32             // +0x64
+	cap_cap:        u32             // +0x68
+	cap_count:      u32             // +0x6C
+	decision_cap:   u32             // +0x70
+	decision_count: u32             // +0x74
+	trace_cap:      u32             // +0x78
+	trace_count:    u32             // +0x7C
+	has_result:     u32             // +0x80
+	err_offset:     u32             // +0x84 byte offset of first decode error
+	err_record_idx: u32             // +0x88 record index of first decode error
+	_pad:           u32             // +0x8C
+	result:         GgrResultRecord // +0x90 (56 bytes)
+end
+
+const assert(sizeof(GgrDecodeOut) == 200)
+
+// ============================================================================
+// Streaming Buffers, Causal Recorder, Replayer & Divergence Structs
+// ============================================================================
+
+export struct GgrStreamWriter
+	buf:           *u8   // +0x00
+	cap:           usize // +0x08
+	pos:           usize // +0x10
+	total_written: u64   // +0x18
+	flush_fn:      u64   // +0x20 i64(ctx, *u8, usize)
+	flush_ctx:     u64   // +0x28
+	failed:        u32   // +0x30
+	_pad:          u32   // +0x34
+end
+
+const assert(sizeof(GgrStreamWriter) == 56)
+
+export struct GgrStreamReader
+	buf:        *u8   // +0x00
+	cap:        usize // +0x08
+	pos:        usize // +0x10
+	avail:      usize // +0x18
+	total_read: u64   // +0x20
+	fill_fn:    u64   // +0x28 i64(ctx, *u8, usize)
+	fill_ctx:   u64   // +0x30
+	eof:        u32   // +0x38
+	failed:     u32   // +0x3C
+end
+
+const assert(sizeof(GgrStreamReader) == 64)
+
+export struct GgrRecorder
+	buf:            *GgrRecord // +0x00
+	cap:            u32        // +0x08
+	count:          u32        // +0x0C
+	next_seq:       u64        // +0x10
+	cur_parent_seq: u64        // +0x18
+	dropped_count:  u64        // +0x20
+	truncated:      u32        // +0x28
+	_pad:           u32        // +0x2C
+end
+
+const assert(sizeof(GgrRecorder) == 48)
+
+export struct GgrDivergence
+	kind:             u32 // +0x00 GGR_DIV_*
+	record_idx:       u32 // +0x04 0-based index of first affected record
+	expected_seq:     u64 // +0x08
+	actual_seq:       u64 // +0x10
+	expected_time_ns: u64 // +0x18
+	actual_time_ns:   u64 // +0x20
+	expected_step:    u32 // +0x28
+	actual_step:      u32 // +0x2C
+	expected_cap_id:  u32 // +0x30
+	actual_cap_id:    u32 // +0x34
+	expected_op:      u32 // +0x38
+	actual_op:        u32 // +0x3C
+	expected_action:  i32 // +0x40
+	actual_action:    i32 // +0x44
+	expected_digest:  u64 // +0x48
+	actual_digest:    u64 // +0x50
+end
+
+const assert(sizeof(GgrDivergence) == 88)
+
+export struct GgrReplayer
+	expected: *const GgrRecord // +0x00
+	count:    u32              // +0x08
+	cursor:   u32              // +0x0C
+	diverged: u32              // +0x10
+	_pad:     u32              // +0x14
+	div:      GgrDivergence    // +0x18 (88 bytes)
+end
+
+const assert(sizeof(GgrReplayer) == 112)
+
+region text
+
+// ============================================================================
+// Explicit Little-Endian Wire Helpers
+// ============================================================================
+
+function le_put_u16(dst: *u8, v: u16)
+	allocations none
+	syscalls none
+	calls none
+	dst[0] = (v & 0xFF) as u8
+	dst[1] = ((v >> 8) & 0xFF) as u8
+end
+
+function le_put_u32(dst: *u8, v: u32)
+	allocations none
+	syscalls none
+	calls none
+	dst[0] = (v & 0xFF) as u8
+	dst[1] = ((v >> 8) & 0xFF) as u8
+	dst[2] = ((v >> 16) & 0xFF) as u8
+	dst[3] = ((v >> 24) & 0xFF) as u8
+end
+
+function le_put_u64(dst: *u8, v: u64)
+	allocations none
+	syscalls none
+	calls none
+	dst[0] = (v & 0xFF) as u8
+	dst[1] = ((v >> 8) & 0xFF) as u8
+	dst[2] = ((v >> 16) & 0xFF) as u8
+	dst[3] = ((v >> 24) & 0xFF) as u8
+	dst[4] = ((v >> 32) & 0xFF) as u8
+	dst[5] = ((v >> 40) & 0xFF) as u8
+	dst[6] = ((v >> 48) & 0xFF) as u8
+	dst[7] = ((v >> 56) & 0xFF) as u8
+end
+
+function le_get_u16(src: *const u8): u16
+	allocations none
+	syscalls none
+	calls none
+	return (src[0] as u16) | ((src[1] as u16) << 8)
+end
+
+function le_get_u32(src: *const u8): u32
+	allocations none
+	syscalls none
+	calls none
+	return (src[0] as u32)
+		| ((src[1] as u32) << 8)
+		| ((src[2] as u32) << 16)
+		| ((src[3] as u32) << 24)
+end
+
+function le_get_u64(src: *const u8): u64
+	allocations none
+	syscalls none
+	calls none
+	return (src[0] as u64)
+		| ((src[1] as u64) << 8)
+		| ((src[2] as u64) << 16)
+		| ((src[3] as u64) << 24)
+		| ((src[4] as u64) << 32)
+		| ((src[5] as u64) << 40)
+		| ((src[6] as u64) << 48)
+		| ((src[7] as u64) << 56)
+end
+
+// ============================================================================
+// Wire Encoders / Decoders for Header, CapEntry, Record & Result
+// ============================================================================
+
+function encode_header_le(dst: *u8, h: *const GgrHeader)
+	allocations none
+	syscalls none
+	le_put_u32(&dst[0], h.magic)
+	le_put_u16(&dst[4], h.format_major)
+	le_put_u16(&dst[6], h.format_minor)
+	le_put_u32(&dst[8], h.artifact_kind)
+	le_put_u32(&dst[12], h.feature_flags)
+	le_put_u32(&dst[16], h.req_flags)
+	le_put_u32(&dst[20], h.sim_version)
+	le_put_u64(&dst[24], h.seed)
+	le_put_u32(&dst[32], h.steps)
+	le_put_u32(&dst[36], h.time_flags)
+	le_put_u64(&dst[40], h.step_dt_ns)
+	le_put_u32(&dst[48], h.payload_len)
+	le_put_u32(&dst[52], h.section_count)
+	le_put_u64(&dst[56], h.integrity_hash)
+end
+
+function decode_header_le(src: *const u8, h: *GgrHeader)
+	allocations none
+	syscalls none
+	h.magic = le_get_u32(&src[0])
+	h.format_major = le_get_u16(&src[4])
+	h.format_minor = le_get_u16(&src[6])
+	h.artifact_kind = le_get_u32(&src[8])
+	h.feature_flags = le_get_u32(&src[12])
+	h.req_flags = le_get_u32(&src[16])
+	h.sim_version = le_get_u32(&src[20])
+	h.seed = le_get_u64(&src[24])
+	h.steps = le_get_u32(&src[32])
+	h.time_flags = le_get_u32(&src[36])
+	h.step_dt_ns = le_get_u64(&src[40])
+	h.payload_len = le_get_u32(&src[48])
+	h.section_count = le_get_u32(&src[52])
+	h.integrity_hash = le_get_u64(&src[56])
+end
+
+function encode_cap_le(dst: *u8, c: *const GgrCapEntry)
+	allocations none
+	syscalls none
+	le_put_u32(&dst[0], c.cap_id)
+	le_put_u32(&dst[4], c.kind)
+	le_put_u32(&dst[8], c.cap_version)
+	le_put_u32(&dst[12], c.abi_version)
+	le_put_u64(&dst[16], c.name_hash)
+end
+
+function decode_cap_le(src: *const u8, c: *GgrCapEntry)
+	allocations none
+	syscalls none
+	c.cap_id = le_get_u32(&src[0])
+	c.kind = le_get_u32(&src[4])
+	c.cap_version = le_get_u32(&src[8])
+	c.abi_version = le_get_u32(&src[12])
+	c.name_hash = le_get_u64(&src[16])
+end
+
+function encode_record_le(dst: *u8, r: *const GgrRecord)
+	allocations none
+	syscalls none
+	le_put_u64(&dst[0], r.seq)
+	le_put_u64(&dst[8], r.parent_seq)
+	le_put_u64(&dst[16], r.now_ns)
+	le_put_u32(&dst[24], r.step)
+	le_put_u32(&dst[28], r.rec_kind)
+	le_put_u32(&dst[32], r.cap_id)
+	le_put_u32(&dst[36], r.node_id)
+	le_put_u32(&dst[40], r.op_kind)
+	le_put_u32(&dst[44], r.action_or_status as u32)
+	le_put_u64(&dst[48], r.arg0)
+	le_put_u64(&dst[56], r.arg1)
+	le_put_u64(&dst[64], r.digest)
+end
+
+function decode_record_le(src: *const u8, r: *GgrRecord)
+	allocations none
+	syscalls none
+	r.seq = le_get_u64(&src[0])
+	r.parent_seq = le_get_u64(&src[8])
+	r.now_ns = le_get_u64(&src[16])
+	r.step = le_get_u32(&src[24])
+	r.rec_kind = le_get_u32(&src[28])
+	r.cap_id = le_get_u32(&src[32])
+	r.node_id = le_get_u32(&src[36])
+	r.op_kind = le_get_u32(&src[40])
+	r.action_or_status = le_get_u32(&src[44]) as i32
+	r.arg0 = le_get_u64(&src[48])
+	r.arg1 = le_get_u64(&src[56])
+	r.digest = le_get_u64(&src[64])
+end
+
+function encode_result_le(dst: *u8, r: *const GgrResultRecord)
+	allocations none
+	syscalls none
+	le_put_u32(&dst[0], r.passed)
+	le_put_u32(&dst[4], r.fail_kind)
+	le_put_u32(&dst[8], r.fail_cap_id)
+	le_put_u32(&dst[12], r.fail_inv_code as u32)
+	le_put_u32(&dst[16], r.fail_step)
+	le_put_u32(&dst[20], r.steps_done)
+	le_put_u64(&dst[24], r.trace_hash)
+	le_put_u64(&dst[32], r.events_processed)
+	le_put_u64(&dst[40], r.moves_applied)
+	le_put_u64(&dst[48], r.faults_injected)
+end
+
+function decode_result_le(src: *const u8, r: *GgrResultRecord)
+	allocations none
+	syscalls none
+	r.passed = le_get_u32(&src[0])
+	r.fail_kind = le_get_u32(&src[4])
+	r.fail_cap_id = le_get_u32(&src[8])
+	r.fail_inv_code = le_get_u32(&src[12]) as i32
+	r.fail_step = le_get_u32(&src[16])
+	r.steps_done = le_get_u32(&src[20])
+	r.trace_hash = le_get_u64(&src[24])
+	r.events_processed = le_get_u64(&src[32])
+	r.moves_applied = le_get_u64(&src[40])
+	r.faults_injected = le_get_u64(&src[48])
+end
+
+// ============================================================================
+// Streaming Writer & Reader (Caller-Owned Buffer + Optional I/O Callbacks)
+// ============================================================================
+
+export function ggr_stream_writer_init(
+	w: *GgrStreamWriter,
+	buf: *u8,
+	cap: usize,
+	flush_fn: u64,
+	flush_ctx: u64
+): i32
+	allocations none
+	syscalls none
+	if (w as u64) == 0 or (buf as u64) == 0 or cap == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	w.buf = buf
+	w.cap = cap
+	w.pos = 0
+	w.total_written = 0
+	w.flush_fn = flush_fn
+	w.flush_ctx = flush_ctx
+	w.failed = 0
+	w._pad = 0
+	return vt.VAPOR_OK
+end
+
+export function ggr_stream_flush(w: *GgrStreamWriter): i32
+	allocations none
+	syscalls none
+	if (w as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if w.failed ~= 0 then
+		return vt.GENGAR_ERR_BUF_TOO_SMALL
+	end
+	if w.pos == 0 then
+		return vt.VAPOR_OK
+	end
+	if w.flush_fn == 0 then
+		return vt.VAPOR_OK
+	end
+	local wr: i64 = disp.call_stream_io(w.flush_fn, w.flush_ctx, w.buf, w.pos)
+	if wr < 0 or (wr as usize) ~= w.pos then
+		w.failed = 1
+		return vt.GENGAR_ERR_BUF_TOO_SMALL
+	end
+	w.total_written += w.pos as u64
+	w.pos = 0
+	return vt.VAPOR_OK
+end
+
+export function ggr_stream_write(w: *GgrStreamWriter, src: *const u8, len: usize): i32
+	allocations none
+	syscalls none
+	if (w as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if len == 0 then
+		return vt.VAPOR_OK
+	end
+	if (src as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if w.failed ~= 0 then
+		return vt.GENGAR_ERR_BUF_TOO_SMALL
+	end
+	local off: usize = 0
+	while off < len do
+		local rem: usize = len - off
+		local space: usize = w.cap - w.pos
+		if space == 0 then
+			if w.flush_fn == 0 then
+				w.failed = 1
+				return vt.GENGAR_ERR_BUF_TOO_SMALL
+			end
+			local frc: i32 = ggr_stream_flush(w)
+			if frc ~= vt.VAPOR_OK then
+				return frc
+			end
+			space = w.cap - w.pos
+		end
+		local chunk: usize = rem
+		if chunk > space then chunk = space end
+		smem.copy(&w.buf[w.pos], &src[off], chunk)
+		w.pos += chunk
+		off += chunk
+	end
+	return vt.VAPOR_OK
+end
+
+export function ggr_stream_reader_init(
+	r: *GgrStreamReader,
+	buf: *u8,
+	cap: usize,
+	initial_avail: usize,
+	fill_fn: u64,
+	fill_ctx: u64
+): i32
+	allocations none
+	syscalls none
+	if (r as u64) == 0 or (buf as u64) == 0 or cap == 0 or initial_avail > cap then
+		return vt.VAPOR_ERR_INVAL
+	end
+	r.buf = buf
+	r.cap = cap
+	r.pos = 0
+	r.avail = initial_avail
+	r.total_read = 0
+	r.fill_fn = fill_fn
+	r.fill_ctx = fill_ctx
+	r.eof = 0
+	r.failed = 0
+	return vt.VAPOR_OK
+end
+
+export function ggr_stream_read_exact(r: *GgrStreamReader, dst: *u8, len: usize): i32
+	allocations none
+	syscalls none
+	if (r as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if len == 0 then
+		return vt.VAPOR_OK
+	end
+	if (dst as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if r.failed ~= 0 then
+		return vt.GENGAR_ERR_TRUNCATED
+	end
+	local off: usize = 0
+	while off < len do
+		local have: usize = r.avail - r.pos
+		if have == 0 then
+			if r.fill_fn == 0 or r.eof ~= 0 then
+				r.eof = 1
+				return vt.GENGAR_ERR_TRUNCATED
+			end
+			local rd: i64 = disp.call_stream_io(r.fill_fn, r.fill_ctx, r.buf, r.cap)
+			if rd <= 0 then
+				r.eof = 1
+				if rd < 0 then r.failed = 1 end
+				return vt.GENGAR_ERR_TRUNCATED
+			end
+			if (rd as usize) > r.cap then
+				r.failed = 1
+				return vt.GENGAR_ERR_CORRUPT
+			end
+			r.pos = 0
+			r.avail = rd as usize
+			have = r.avail
+		end
+		local need: usize = len - off
+		local take: usize = need
+		if take > have then take = have end
+		smem.copy(&dst[off], &r.buf[r.pos], take)
+		r.pos += take
+		r.total_read += take as u64
+		off += take
+	end
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// Bundle Sizing, Integrity Hashing, Encode & Strict Decode
+// ============================================================================
+
+function compute_bundle_layout(
+	b: *const GgrBundle,
+	out_payload_len: *u32,
+	out_sec_count: *u32,
+	out_feats: *u32
+): i32
+	allocations none
+	syscalls none
+	local plen: u64 = 0
+	local sc: u32 = 0
+	local feats: u32 = b.hdr.feature_flags | GGR_FEAT_CHECKSUM
+
+	if b.scenario_len > 0 then
+		if (b.scenario_ptr as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+		plen += (GGR_SEC_HDR_WIRE_SIZE as u64) + (b.scenario_len as u64)
+		sc += 1
+		feats = feats | GGR_FEAT_SCENARIO
+	end
+	if b.cap_count > 0 then
+		if (b.caps_ptr as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+		local cbytes: u64 = (b.cap_count as u64) * (GGR_CAP_ENTRY_WIRE_SIZE as u64)
+		if cbytes > 0x7FFFFFFF then return vt.VAPOR_ERR_INVAL end
+		plen += (GGR_SEC_HDR_WIRE_SIZE as u64) + cbytes
+		sc += 1
+		feats = feats | GGR_FEAT_CAP_MANIFEST
+	end
+	if b.decision_count > 0 then
+		if (b.decisions_ptr as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+		local dbytes: u64 = (b.decision_count as u64) * (GGR_RECORD_WIRE_SIZE as u64)
+		if dbytes > 0x7FFFFFFF then return vt.VAPOR_ERR_INVAL end
+		plen += (GGR_SEC_HDR_WIRE_SIZE as u64) + dbytes
+		sc += 1
+		feats = feats | GGR_FEAT_DECISIONS
+	end
+	if b.trace_count > 0 then
+		if (b.trace_ptr as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+		local tbytes: u64 = (b.trace_count as u64) * (GGR_RECORD_WIRE_SIZE as u64)
+		if tbytes > 0x7FFFFFFF then return vt.VAPOR_ERR_INVAL end
+		plen += (GGR_SEC_HDR_WIRE_SIZE as u64) + tbytes
+		sc += 1
+		feats = feats | GGR_FEAT_TRACE
+	end
+	if b.has_result ~= 0 then
+		plen += (GGR_SEC_HDR_WIRE_SIZE as u64) + (GGR_RESULT_WIRE_SIZE as u64)
+		sc += 1
+	end
+	if plen > 0x7FFFFFFF then
+		return vt.VAPOR_ERR_INVAL
+	end
+	out_payload_len[0] = plen as u32
+	out_sec_count[0] = sc
+	out_feats[0] = feats
+	return vt.VAPOR_OK
+end
+
+function compute_wire_integrity(hdr56: *const u8, payload: *const u8, payload_len: usize): u64
+	allocations none
+	syscalls none
+	local h: u64 = vt.hash_mix_u64(GGR_HASH_DOMAIN, vt.hash_bytes(hdr56, 56))
+	h = vt.hash_mix_u64(h, payload_len as u64)
+	if payload_len > 0 and (payload as u64) ~= 0 then
+		h = vt.hash_mix_u64(h, vt.hash_bytes(payload, payload_len))
+	end
+	return h
+end
+
+export function ggr_encoded_size(b: *const GgrBundle): usize
+	allocations none
+	syscalls none
+	if (b as u64) == 0 then
+		return 0
+	end
+	local plen: u32 = 0
+	local sc: u32 = 0
+	local feats: u32 = 0
+	if compute_bundle_layout(b, &plen, &sc, &feats) ~= vt.VAPOR_OK then
+		return 0
+	end
+	return GGR_HEADER_WIRE_SIZE + (plen as usize)
+end
+
+export function ggr_encode(b: *const GgrBundle, dst: *u8, cap: usize, out_len: *usize): i32
+	allocations none
+	syscalls none
+	if (b as u64) == 0 or (dst as u64) == 0 or (out_len as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if b.hdr.artifact_kind < GGR_ARTIFACT_REPLAY or b.hdr.artifact_kind > GGR_ARTIFACT_COUNTEREXAMPLE then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local plen: u32 = 0
+	local sc: u32 = 0
+	local feats: u32 = 0
+	local lrc: i32 = compute_bundle_layout(b, &plen, &sc, &feats)
+	if lrc ~= vt.VAPOR_OK then
+		return lrc
+	end
+	local total: usize = GGR_HEADER_WIRE_SIZE + (plen as usize)
+	if cap < total then
+		out_len[0] = total
+		return vt.GENGAR_ERR_BUF_TOO_SMALL
+	end
+
+	local h: GgrHeader = b.hdr
+	h.magic = GGR_MAGIC
+	h.format_major = GGR_FORMAT_MAJOR
+	h.format_minor = GGR_FORMAT_MINOR
+	h.feature_flags = feats
+	h.payload_len = plen
+	h.section_count = sc
+	h.integrity_hash = 0
+	encode_header_le(dst, &h)
+
+	local off: usize = GGR_HEADER_WIRE_SIZE
+	if b.scenario_len > 0 then
+		le_put_u32(&dst[off], GGR_SEC_SCENARIO)
+		le_put_u32(&dst[off + 4], b.scenario_len)
+		off += GGR_SEC_HDR_WIRE_SIZE
+		smem.copy(&dst[off], b.scenario_ptr, b.scenario_len as usize)
+		off += b.scenario_len as usize
+	end
+	if b.cap_count > 0 then
+		local cbytes: u32 = b.cap_count * (GGR_CAP_ENTRY_WIRE_SIZE as u32)
+		le_put_u32(&dst[off], GGR_SEC_CAP_MANIFEST)
+		le_put_u32(&dst[off + 4], cbytes)
+		off += GGR_SEC_HDR_WIRE_SIZE
+		local i: u32 = 0
+		while i < b.cap_count do
+			encode_cap_le(&dst[off], &b.caps_ptr[i])
+			off += GGR_CAP_ENTRY_WIRE_SIZE
+			i += 1
+		end
+	end
+	if b.decision_count > 0 then
+		local dbytes: u32 = b.decision_count * (GGR_RECORD_WIRE_SIZE as u32)
+		le_put_u32(&dst[off], GGR_SEC_DECISIONS)
+		le_put_u32(&dst[off + 4], dbytes)
+		off += GGR_SEC_HDR_WIRE_SIZE
+		local i: u32 = 0
+		while i < b.decision_count do
+			encode_record_le(&dst[off], &b.decisions_ptr[i])
+			off += GGR_RECORD_WIRE_SIZE
+			i += 1
+		end
+	end
+	if b.trace_count > 0 then
+		local tbytes: u32 = b.trace_count * (GGR_RECORD_WIRE_SIZE as u32)
+		le_put_u32(&dst[off], GGR_SEC_TRACE)
+		le_put_u32(&dst[off + 4], tbytes)
+		off += GGR_SEC_HDR_WIRE_SIZE
+		local i: u32 = 0
+		while i < b.trace_count do
+			encode_record_le(&dst[off], &b.trace_ptr[i])
+			off += GGR_RECORD_WIRE_SIZE
+			i += 1
+		end
+	end
+	if b.has_result ~= 0 then
+		le_put_u32(&dst[off], GGR_SEC_RESULT)
+		le_put_u32(&dst[off + 4], GGR_RESULT_WIRE_SIZE as u32)
+		off += GGR_SEC_HDR_WIRE_SIZE
+		encode_result_le(&dst[off], &b.result)
+		off += GGR_RESULT_WIRE_SIZE
+	end
+
+	local ih: u64 = compute_wire_integrity(&dst[0] as *const u8, &dst[GGR_HEADER_WIRE_SIZE] as *const u8, plen as usize)
+	le_put_u64(&dst[56], ih)
+	out_len[0] = off
+	return vt.VAPOR_OK
+end
+
+export function ggr_encode_stream(b: *const GgrBundle, w: *GgrStreamWriter): i32
+	allocations none
+	syscalls none
+	if (b as u64) == 0 or (w as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if b.hdr.artifact_kind < GGR_ARTIFACT_REPLAY or b.hdr.artifact_kind > GGR_ARTIFACT_COUNTEREXAMPLE then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local plen: u32 = 0
+	local sc: u32 = 0
+	local feats: u32 = 0
+	local lrc: i32 = compute_bundle_layout(b, &plen, &sc, &feats)
+	if lrc ~= vt.VAPOR_OK then
+		return lrc
+	end
+
+	// Pass 1: compute deterministic FNV-1a payload hash without allocating a whole buffer
+	local h: GgrHeader = b.hdr
+	h.magic = GGR_MAGIC
+	h.format_major = GGR_FORMAT_MAJOR
+	h.format_minor = GGR_FORMAT_MINOR
+	h.feature_flags = feats
+	h.payload_len = plen
+	h.section_count = sc
+	h.integrity_hash = 0
+
+	local hbuf: [64]u8
+	encode_header_le(&hbuf[0], &h)
+
+	local fnv: u64 = 0xCBF29CE484222325
+	local sec_hdr: [8]u8
+	local rec_buf: [72]u8
+	local cap_buf: [24]u8
+	local res_buf: [56]u8
+
+	if b.scenario_len > 0 then
+		le_put_u32(&sec_hdr[0], GGR_SEC_SCENARIO)
+		le_put_u32(&sec_hdr[4], b.scenario_len)
+		local j: usize = 0
+		while j < 8 do
+			fnv = (fnv ^ (sec_hdr[j] as u64)) * 0x100000001B3
+			j += 1
+		end
+		j = 0
+		while j < (b.scenario_len as usize) do
+			fnv = (fnv ^ (b.scenario_ptr[j] as u64)) * 0x100000001B3
+			j += 1
+		end
+	end
+	if b.cap_count > 0 then
+		local cbytes: u32 = b.cap_count * (GGR_CAP_ENTRY_WIRE_SIZE as u32)
+		le_put_u32(&sec_hdr[0], GGR_SEC_CAP_MANIFEST)
+		le_put_u32(&sec_hdr[4], cbytes)
+		local j: usize = 0
+		while j < 8 do
+			fnv = (fnv ^ (sec_hdr[j] as u64)) * 0x100000001B3
+			j += 1
+		end
+		local i: u32 = 0
+		while i < b.cap_count do
+			encode_cap_le(&cap_buf[0], &b.caps_ptr[i])
+			j = 0
+			while j < GGR_CAP_ENTRY_WIRE_SIZE do
+				fnv = (fnv ^ (cap_buf[j] as u64)) * 0x100000001B3
+				j += 1
+			end
+			i += 1
+		end
+	end
+	if b.decision_count > 0 then
+		local dbytes: u32 = b.decision_count * (GGR_RECORD_WIRE_SIZE as u32)
+		le_put_u32(&sec_hdr[0], GGR_SEC_DECISIONS)
+		le_put_u32(&sec_hdr[4], dbytes)
+		local j: usize = 0
+		while j < 8 do
+			fnv = (fnv ^ (sec_hdr[j] as u64)) * 0x100000001B3
+			j += 1
+		end
+		local i: u32 = 0
+		while i < b.decision_count do
+			encode_record_le(&rec_buf[0], &b.decisions_ptr[i])
+			j = 0
+			while j < GGR_RECORD_WIRE_SIZE do
+				fnv = (fnv ^ (rec_buf[j] as u64)) * 0x100000001B3
+				j += 1
+			end
+			i += 1
+		end
+	end
+	if b.trace_count > 0 then
+		local tbytes: u32 = b.trace_count * (GGR_RECORD_WIRE_SIZE as u32)
+		le_put_u32(&sec_hdr[0], GGR_SEC_TRACE)
+		le_put_u32(&sec_hdr[4], tbytes)
+		local j: usize = 0
+		while j < 8 do
+			fnv = (fnv ^ (sec_hdr[j] as u64)) * 0x100000001B3
+			j += 1
+		end
+		local i: u32 = 0
+		while i < b.trace_count do
+			encode_record_le(&rec_buf[0], &b.trace_ptr[i])
+			j = 0
+			while j < GGR_RECORD_WIRE_SIZE do
+				fnv = (fnv ^ (rec_buf[j] as u64)) * 0x100000001B3
+				j += 1
+			end
+			i += 1
+		end
+	end
+	if b.has_result ~= 0 then
+		le_put_u32(&sec_hdr[0], GGR_SEC_RESULT)
+		le_put_u32(&sec_hdr[4], GGR_RESULT_WIRE_SIZE as u32)
+		local j: usize = 0
+		while j < 8 do
+			fnv = (fnv ^ (sec_hdr[j] as u64)) * 0x100000001B3
+			j += 1
+		end
+		encode_result_le(&res_buf[0], &b.result)
+		j = 0
+		while j < GGR_RESULT_WIRE_SIZE do
+			fnv = (fnv ^ (res_buf[j] as u64)) * 0x100000001B3
+			j += 1
+		end
+	end
+
+	local ih: u64 = vt.hash_mix_u64(GGR_HASH_DOMAIN, vt.hash_bytes(&hbuf[0] as *const u8, 56))
+	ih = vt.hash_mix_u64(ih, plen as u64)
+	if plen > 0 then
+		ih = vt.hash_mix_u64(ih, vt.splitmix64_mix(fnv ^ (plen as u64)))
+	end
+	le_put_u64(&hbuf[56], ih)
+
+	// Pass 2: stream bytes
+	local rc: i32 = ggr_stream_write(w, &hbuf[0] as *const u8, GGR_HEADER_WIRE_SIZE)
+	if rc ~= vt.VAPOR_OK then return rc end
+
+	if b.scenario_len > 0 then
+		le_put_u32(&sec_hdr[0], GGR_SEC_SCENARIO)
+		le_put_u32(&sec_hdr[4], b.scenario_len)
+		rc = ggr_stream_write(w, &sec_hdr[0] as *const u8, GGR_SEC_HDR_WIRE_SIZE)
+		if rc ~= vt.VAPOR_OK then return rc end
+		rc = ggr_stream_write(w, b.scenario_ptr, b.scenario_len as usize)
+		if rc ~= vt.VAPOR_OK then return rc end
+	end
+	if b.cap_count > 0 then
+		local cbytes: u32 = b.cap_count * (GGR_CAP_ENTRY_WIRE_SIZE as u32)
+		le_put_u32(&sec_hdr[0], GGR_SEC_CAP_MANIFEST)
+		le_put_u32(&sec_hdr[4], cbytes)
+		rc = ggr_stream_write(w, &sec_hdr[0] as *const u8, GGR_SEC_HDR_WIRE_SIZE)
+		if rc ~= vt.VAPOR_OK then return rc end
+		local i: u32 = 0
+		while i < b.cap_count do
+			encode_cap_le(&cap_buf[0], &b.caps_ptr[i])
+			rc = ggr_stream_write(w, &cap_buf[0] as *const u8, GGR_CAP_ENTRY_WIRE_SIZE)
+			if rc ~= vt.VAPOR_OK then return rc end
+			i += 1
+		end
+	end
+	if b.decision_count > 0 then
+		local dbytes: u32 = b.decision_count * (GGR_RECORD_WIRE_SIZE as u32)
+		le_put_u32(&sec_hdr[0], GGR_SEC_DECISIONS)
+		le_put_u32(&sec_hdr[4], dbytes)
+		rc = ggr_stream_write(w, &sec_hdr[0] as *const u8, GGR_SEC_HDR_WIRE_SIZE)
+		if rc ~= vt.VAPOR_OK then return rc end
+		local i: u32 = 0
+		while i < b.decision_count do
+			encode_record_le(&rec_buf[0], &b.decisions_ptr[i])
+			rc = ggr_stream_write(w, &rec_buf[0] as *const u8, GGR_RECORD_WIRE_SIZE)
+			if rc ~= vt.VAPOR_OK then return rc end
+			i += 1
+		end
+	end
+	if b.trace_count > 0 then
+		local tbytes: u32 = b.trace_count * (GGR_RECORD_WIRE_SIZE as u32)
+		le_put_u32(&sec_hdr[0], GGR_SEC_TRACE)
+		le_put_u32(&sec_hdr[4], tbytes)
+		rc = ggr_stream_write(w, &sec_hdr[0] as *const u8, GGR_SEC_HDR_WIRE_SIZE)
+		if rc ~= vt.VAPOR_OK then return rc end
+		local i: u32 = 0
+		while i < b.trace_count do
+			encode_record_le(&rec_buf[0], &b.trace_ptr[i])
+			rc = ggr_stream_write(w, &rec_buf[0] as *const u8, GGR_RECORD_WIRE_SIZE)
+			if rc ~= vt.VAPOR_OK then return rc end
+			i += 1
+		end
+	end
+	if b.has_result ~= 0 then
+		le_put_u32(&sec_hdr[0], GGR_SEC_RESULT)
+		le_put_u32(&sec_hdr[4], GGR_RESULT_WIRE_SIZE as u32)
+		rc = ggr_stream_write(w, &sec_hdr[0] as *const u8, GGR_SEC_HDR_WIRE_SIZE)
+		if rc ~= vt.VAPOR_OK then return rc end
+		encode_result_le(&res_buf[0], &b.result)
+		rc = ggr_stream_write(w, &res_buf[0] as *const u8, GGR_RESULT_WIRE_SIZE)
+		if rc ~= vt.VAPOR_OK then return rc end
+	end
+	return ggr_stream_flush(w)
+end
+
+export function ggr_decode(src: *const u8, len: usize, out: *GgrDecodeOut): i32
+	allocations none
+	syscalls none
+	if (src as u64) == 0 or (out as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	out.scenario_len = 0
+	out.cap_count = 0
+	out.decision_count = 0
+	out.trace_count = 0
+	out.has_result = 0
+	out.err_offset = 0
+	out.err_record_idx = 0
+
+	if len < GGR_HEADER_WIRE_SIZE then
+		out.err_offset = len as u32
+		return vt.GENGAR_ERR_TRUNCATED
+	end
+
+	decode_header_le(src, &out.hdr)
+	if out.hdr.magic ~= GGR_MAGIC then
+		out.err_offset = 0
+		return vt.GENGAR_ERR_CORRUPT
+	end
+	if out.hdr.format_major ~= GGR_FORMAT_MAJOR then
+		out.err_offset = 4
+		return vt.GENGAR_ERR_UNSUPPORTED_VERSION
+	end
+	if out.hdr.artifact_kind < GGR_ARTIFACT_REPLAY or out.hdr.artifact_kind > GGR_ARTIFACT_COUNTEREXAMPLE then
+		out.err_offset = 8
+		return vt.GENGAR_ERR_CORRUPT
+	end
+	if (out.hdr.req_flags & (~GGR_KNOWN_REQ_FLAGS)) ~= 0 then
+		out.err_offset = 16
+		return vt.GENGAR_ERR_UNSUPPORTED_VERSION
+	end
+	if out.hdr.sim_version ~= vt.SIM_VERSION_VAPOR_V1 and out.hdr.sim_version ~= vt.SIM_VERSION_GENGAR_V2 then
+		out.err_offset = 20
+		return vt.GENGAR_ERR_UNSUPPORTED_VERSION
+	end
+
+	local expected_total: usize = GGR_HEADER_WIRE_SIZE + (out.hdr.payload_len as usize)
+	if len < expected_total then
+		out.err_offset = len as u32
+		return vt.GENGAR_ERR_TRUNCATED
+	end
+	if len > expected_total then
+		out.err_offset = expected_total as u32
+		return vt.GENGAR_ERR_CORRUPT
+	end
+
+	if (out.hdr.feature_flags & GGR_FEAT_CHECKSUM) ~= 0 then
+		local calc: u64 = compute_wire_integrity(src, &src[GGR_HEADER_WIRE_SIZE], out.hdr.payload_len as usize)
+		if calc ~= out.hdr.integrity_hash then
+			out.err_offset = 56
+			return vt.GENGAR_ERR_CORRUPT
+		end
+	end
+
+	local off: usize = GGR_HEADER_WIRE_SIZE
+	local sec_idx: u32 = 0
+	while sec_idx < out.hdr.section_count do
+		if off + GGR_SEC_HDR_WIRE_SIZE > expected_total then
+			out.err_offset = off as u32
+			return vt.GENGAR_ERR_TRUNCATED
+		end
+		local sec_type: u32 = le_get_u32(&src[off])
+		local sec_len: u32 = le_get_u32(&src[off + 4])
+		off += GGR_SEC_HDR_WIRE_SIZE
+		if (sec_len as usize) > expected_total - off then
+			out.err_offset = off as u32
+			return vt.GENGAR_ERR_TRUNCATED
+		end
+
+		if sec_type == GGR_SEC_SCENARIO then
+			if (out.scenario_buf as u64) ~= 0 then
+				if sec_len > out.scenario_cap then
+					out.err_offset = off as u32
+					return vt.GENGAR_ERR_BUF_TOO_SMALL
+				end
+				if sec_len > 0 then
+					smem.copy(out.scenario_buf, &src[off], sec_len as usize)
+				end
+			end
+			out.scenario_len = sec_len
+		elseif sec_type == GGR_SEC_CAP_MANIFEST then
+			if ((sec_len as usize) % GGR_CAP_ENTRY_WIRE_SIZE) ~= 0 then
+				out.err_offset = off as u32
+				return vt.GENGAR_ERR_CORRUPT
+			end
+			local cnt: u32 = ((sec_len as usize) / GGR_CAP_ENTRY_WIRE_SIZE) as u32
+			if (out.caps_buf as u64) ~= 0 then
+				if cnt > out.cap_cap then
+					out.err_offset = off as u32
+					return vt.GENGAR_ERR_BUF_TOO_SMALL
+				end
+				local i: u32 = 0
+				while i < cnt do
+					decode_cap_le(&src[off + (i as usize) * GGR_CAP_ENTRY_WIRE_SIZE], &out.caps_buf[i])
+					i += 1
+				end
+			end
+			out.cap_count = cnt
+		elseif sec_type == GGR_SEC_DECISIONS then
+			if ((sec_len as usize) % GGR_RECORD_WIRE_SIZE) ~= 0 then
+				out.err_offset = off as u32
+				out.err_record_idx = ((sec_len as usize) / GGR_RECORD_WIRE_SIZE) as u32
+				return vt.GENGAR_ERR_CORRUPT
+			end
+			local cnt: u32 = ((sec_len as usize) / GGR_RECORD_WIRE_SIZE) as u32
+			if (out.decisions_buf as u64) ~= 0 then
+				if cnt > out.decision_cap then
+					out.err_offset = off as u32
+					return vt.GENGAR_ERR_BUF_TOO_SMALL
+				end
+				local i: u32 = 0
+				while i < cnt do
+					decode_record_le(&src[off + (i as usize) * GGR_RECORD_WIRE_SIZE], &out.decisions_buf[i])
+					i += 1
+				end
+			end
+			out.decision_count = cnt
+		elseif sec_type == GGR_SEC_TRACE then
+			if ((sec_len as usize) % GGR_RECORD_WIRE_SIZE) ~= 0 then
+				out.err_offset = off as u32
+				out.err_record_idx = ((sec_len as usize) / GGR_RECORD_WIRE_SIZE) as u32
+				return vt.GENGAR_ERR_CORRUPT
+			end
+			local cnt: u32 = ((sec_len as usize) / GGR_RECORD_WIRE_SIZE) as u32
+			if (out.trace_buf as u64) ~= 0 then
+				if cnt > out.trace_cap then
+					out.err_offset = off as u32
+					return vt.GENGAR_ERR_BUF_TOO_SMALL
+				end
+				local i: u32 = 0
+				while i < cnt do
+					decode_record_le(&src[off + (i as usize) * GGR_RECORD_WIRE_SIZE], &out.trace_buf[i])
+					i += 1
+				end
+			end
+			out.trace_count = cnt
+		elseif sec_type == GGR_SEC_RESULT then
+			if (sec_len as usize) ~= GGR_RESULT_WIRE_SIZE then
+				out.err_offset = off as u32
+				return vt.GENGAR_ERR_CORRUPT
+			end
+			decode_result_le(&src[off], &out.result)
+			out.has_result = 1
+		end
+		// Unknown optional sections are skipped safely using sec_len
+		off += sec_len as usize
+		sec_idx += 1
+	end
+
+	if off ~= expected_total then
+		out.err_offset = off as u32
+		return vt.GENGAR_ERR_CORRUPT
+	end
+	if (out.hdr.feature_flags & GGR_FEAT_TRUNCATED) ~= 0 then
+		out.err_offset = off as u32
+		return vt.GENGAR_ERR_TRUNCATED
+	end
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// Causal Recorder (Stable Sequence & Parent IDs)
+// ============================================================================
+
+export function ggr_recorder_init(rec: *GgrRecorder, buf: *GgrRecord, cap: u32)
+	allocations none
+	syscalls none
+	if (rec as u64) == 0 then
+		return
+	end
+	rec.buf = buf
+	if (buf as u64) == 0 then
+		rec.cap = 0
+	else
+		rec.cap = cap
+	end
+	rec.count = 0
+	rec.next_seq = 1
+	rec.cur_parent_seq = 0
+	rec.dropped_count = 0
+	rec.truncated = 0
+	rec._pad = 0
+end
+
+export function ggr_recorder_set_parent(rec: *GgrRecorder, parent_seq: u64): u64
+	allocations none
+	syscalls none
+	calls none
+	if (rec as u64) == 0 then
+		return 0
+	end
+	local prev: u64 = rec.cur_parent_seq
+	rec.cur_parent_seq = parent_seq
+	return prev
+end
+
+export function ggr_recorder_emit(
+	rec: *GgrRecorder,
+	now_ns: u64,
+	step: u32,
+	rec_kind: u32,
+	cap_id: u32,
+	node_id: u32,
+	op_kind: u32,
+	action_or_status: i32,
+	arg0: u64,
+	arg1: u64,
+	digest: u64
+): u64
+	allocations none
+	syscalls none
+	calls none
+	if (rec as u64) == 0 then
+		return 0
+	end
+	local seq: u64 = rec.next_seq
+	rec.next_seq += 1
+	if rec.count < rec.cap and (rec.buf as u64) ~= 0 then
+		local dst: *GgrRecord = &rec.buf[rec.count]
+		dst.seq = seq
+		dst.parent_seq = rec.cur_parent_seq
+		dst.now_ns = now_ns
+		dst.step = step
+		dst.rec_kind = rec_kind
+		dst.cap_id = cap_id
+		dst.node_id = node_id
+		dst.op_kind = op_kind
+		dst.action_or_status = action_or_status
+		dst.arg0 = arg0
+		dst.arg1 = arg1
+		dst.digest = digest
+		rec.count += 1
+	else
+		rec.truncated = 1
+		rec.dropped_count += 1
+	end
+	return seq
+end
+
+// ============================================================================
+// Strict Replayer & First-Divergence Comparator
+// ============================================================================
+
+export function ggr_replayer_init(rep: *GgrReplayer, expected: *const GgrRecord, count: u32)
+	allocations none
+	syscalls none
+	if (rep as u64) == 0 then
+		return
+	end
+	smem.zero(rep as *u8, sizeof(GgrReplayer))
+	rep.expected = expected
+	rep.count = count
+end
+
+export function ggr_replayer_check_caps(
+	rep: *GgrReplayer,
+	exp_caps: *const GgrCapEntry,
+	exp_count: u32,
+	act_caps: *const GgrCapEntry,
+	act_count: u32
+): i32
+	allocations none
+	syscalls none
+	if (rep as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if exp_count == 0 then
+		return vt.VAPOR_OK
+	end
+	if (exp_caps as u64) == 0 or (act_caps as u64) == 0 then
+		rep.diverged = 1
+		rep.div.kind = GGR_DIV_INCOMPATIBLE_CAP
+		rep.div.record_idx = 0
+		return vt.GENGAR_ERR_INCOMPATIBLE
+	end
+	local i: u32 = 0
+	while i < exp_count do
+		local found: bool = false
+		local j: u32 = 0
+		while j < act_count do
+			if act_caps[j].cap_id == exp_caps[i].cap_id then
+				if act_caps[j].kind ~= exp_caps[i].kind
+					or act_caps[j].cap_version ~= exp_caps[i].cap_version
+					or act_caps[j].abi_version ~= exp_caps[i].abi_version then
+					rep.diverged = 1
+					rep.div.kind = GGR_DIV_INCOMPATIBLE_CAP
+					rep.div.record_idx = i
+					rep.div.expected_cap_id = exp_caps[i].cap_id
+					rep.div.actual_cap_id = act_caps[j].cap_id
+					rep.div.expected_op = exp_caps[i].cap_version
+					rep.div.actual_op = act_caps[j].cap_version
+					return vt.GENGAR_ERR_INCOMPATIBLE
+				end
+				found = true
+				break
+			end
+			j += 1
+		end
+		if not found then
+			rep.diverged = 1
+			rep.div.kind = GGR_DIV_INCOMPATIBLE_CAP
+			rep.div.record_idx = i
+			rep.div.expected_cap_id = exp_caps[i].cap_id
+			rep.div.actual_cap_id = 0
+			return vt.GENGAR_ERR_INCOMPATIBLE
+		end
+		i += 1
+	end
+	return vt.VAPOR_OK
+end
+
+function record_mismatch_kind(e: *const GgrRecord, a: *const GgrRecord): u32
+	allocations none
+	syscalls none
+	calls none
+	if e.seq ~= a.seq or e.parent_seq ~= a.parent_seq or e.step ~= a.step
+		or e.now_ns ~= a.now_ns or e.rec_kind ~= a.rec_kind
+		or e.cap_id ~= a.cap_id or e.node_id ~= a.node_id or e.op_kind ~= a.op_kind then
+		return GGR_DIV_ORDER_MISMATCH
+	end
+	if e.action_or_status ~= a.action_or_status or e.arg0 ~= a.arg0 or e.arg1 ~= a.arg1 then
+		return GGR_DIV_ACTION_MISMATCH
+	end
+	if e.digest ~= a.digest then
+		return GGR_DIV_DIGEST_MISMATCH
+	end
+	return GGR_DIV_NONE
+end
+
+function fill_divergence(d: *GgrDivergence, kind: u32, idx: u32, e: *const GgrRecord, a: *const GgrRecord)
+	allocations none
+	syscalls none
+	smem.zero(d as *u8, sizeof(GgrDivergence))
+	d.kind = kind
+	d.record_idx = idx
+	if (e as u64) ~= 0 then
+		d.expected_seq = e.seq
+		d.expected_time_ns = e.now_ns
+		d.expected_step = e.step
+		d.expected_cap_id = e.cap_id
+		d.expected_op = e.op_kind
+		d.expected_action = e.action_or_status
+		d.expected_digest = e.digest
+	end
+	if (a as u64) ~= 0 then
+		d.actual_seq = a.seq
+		d.actual_time_ns = a.now_ns
+		d.actual_step = a.step
+		d.actual_cap_id = a.cap_id
+		d.actual_op = a.op_kind
+		d.actual_action = a.action_or_status
+		d.actual_digest = a.digest
+	end
+end
+
+export function ggr_replayer_consume(rep: *GgrReplayer, actual: *const GgrRecord): i32
+	allocations none
+	syscalls none
+	if (rep as u64) == 0 or (actual as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if rep.diverged ~= 0 then
+		return vt.GENGAR_ERR_DIVERGENCE
+	end
+	if rep.cursor >= rep.count or (rep.expected as u64) == 0 then
+		rep.diverged = 1
+		fill_divergence(&rep.div, GGR_DIV_MISSING_DECISION, rep.cursor, 0 as *const GgrRecord, actual)
+		return vt.GENGAR_ERR_DIVERGENCE
+	end
+	local exp: *const GgrRecord = &rep.expected[rep.cursor]
+	local mk: u32 = record_mismatch_kind(exp, actual)
+	if mk ~= GGR_DIV_NONE then
+		rep.diverged = 1
+		fill_divergence(&rep.div, mk, rep.cursor, exp, actual)
+		return vt.GENGAR_ERR_DIVERGENCE
+	end
+	rep.cursor += 1
+	return vt.VAPOR_OK
+end
+
+export function ggr_replayer_finish(
+	rep: *GgrReplayer,
+	exp_res: *const GgrResultRecord,
+	act_res: *const GgrResultRecord
+): i32
+	allocations none
+	syscalls none
+	if (rep as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if rep.diverged ~= 0 then
+		return vt.GENGAR_ERR_DIVERGENCE
+	end
+	if rep.cursor < rep.count then
+		rep.diverged = 1
+		fill_divergence(&rep.div, GGR_DIV_EXTRA_DECISION, rep.cursor, &rep.expected[rep.cursor], 0 as *const GgrRecord)
+		return vt.GENGAR_ERR_DIVERGENCE
+	end
+	if (exp_res as u64) ~= 0 and (act_res as u64) ~= 0 then
+		if exp_res.passed ~= act_res.passed
+			or exp_res.fail_kind ~= act_res.fail_kind
+			or exp_res.fail_cap_id ~= act_res.fail_cap_id
+			or exp_res.fail_inv_code ~= act_res.fail_inv_code
+			or exp_res.fail_step ~= act_res.fail_step then
+			rep.diverged = 1
+			smem.zero(&rep.div as *u8, sizeof(GgrDivergence))
+			rep.div.kind = GGR_DIV_RESULT_MISMATCH
+			rep.div.record_idx = rep.cursor
+			rep.div.expected_step = exp_res.fail_step
+			rep.div.actual_step = act_res.fail_step
+			rep.div.expected_cap_id = exp_res.fail_cap_id
+			rep.div.actual_cap_id = act_res.fail_cap_id
+			rep.div.expected_action = exp_res.fail_inv_code
+			rep.div.actual_action = act_res.fail_inv_code
+			rep.div.expected_digest = exp_res.trace_hash
+			rep.div.actual_digest = act_res.trace_hash
+			return vt.GENGAR_ERR_DIVERGENCE
+		end
+		if exp_res.trace_hash ~= act_res.trace_hash then
+			rep.diverged = 1
+			smem.zero(&rep.div as *u8, sizeof(GgrDivergence))
+			rep.div.kind = GGR_DIV_DIGEST_MISMATCH
+			rep.div.record_idx = rep.cursor
+			rep.div.expected_step = exp_res.steps_done
+			rep.div.actual_step = act_res.steps_done
+			rep.div.expected_digest = exp_res.trace_hash
+			rep.div.actual_digest = act_res.trace_hash
+			return vt.GENGAR_ERR_DIVERGENCE
+		end
+	end
+	return vt.VAPOR_OK
+end
+
+export function ggr_compare_traces(
+	exp: *const GgrRecord,
+	exp_count: u32,
+	act: *const GgrRecord,
+	act_count: u32,
+	out_div: *GgrDivergence
+): i32
+	allocations none
+	syscalls none
+	if (out_div as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	smem.zero(out_div as *u8, sizeof(GgrDivergence))
+	local common: u32 = exp_count
+	if act_count < common then common = act_count end
+	local i: u32 = 0
+	while i < common do
+		local mk: u32 = record_mismatch_kind(&exp[i], &act[i])
+		if mk ~= GGR_DIV_NONE then
+			fill_divergence(out_div, mk, i, &exp[i], &act[i])
+			return vt.GENGAR_ERR_DIVERGENCE
+		end
+		i += 1
+	end
+	if exp_count > act_count then
+		fill_divergence(out_div, GGR_DIV_EXTRA_DECISION, common, &exp[common], 0 as *const GgrRecord)
+		return vt.GENGAR_ERR_DIVERGENCE
+	end
+	if act_count > exp_count then
+		fill_divergence(out_div, GGR_DIV_MISSING_DECISION, common, 0 as *const GgrRecord, &act[common])
+		return vt.GENGAR_ERR_DIVERGENCE
+	end
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// Explain Formatter (Human-Readable Text & Machine-Readable JSON)
+// ============================================================================
+
+struct ExFmt
+	dst:      *u8
+	cap:      usize
+	pos:      usize
+	overflow: bool
+end
+
+function ef_init(f: *ExFmt, dst: *u8, cap: usize)
+	allocations none
+	syscalls none
+	calls none
+	f.dst = dst
+	f.cap = cap
+	f.pos = 0
+	f.overflow = false
+end
+
+function ef_bytes(f: *ExFmt, s: *const u8, len: usize)
+	allocations none
+	syscalls none
+	if f.overflow or len == 0 then return end
+	if f.pos + len > f.cap then
+		f.overflow = true
+		return
+	end
+	smem.copy(&f.dst[f.pos], s, len)
+	f.pos += len
+end
+
+function ef_u64(f: *ExFmt, v: u64)
+	allocations none
+	syscalls none
+	local tmp: [24]u8
+	local n: usize = 0
+	local cur: u64 = v
+	if cur == 0 then
+		tmp[0] = 48
+		n = 1
+	else
+		while cur > 0 do
+			tmp[n] = (48 + (cur % 10)) as u8
+			cur /= 10
+			n += 1
+		end
+	end
+	local rev: [24]u8
+	local i: usize = 0
+	while i < n do
+		rev[i] = tmp[n - 1 - i]
+		i += 1
+	end
+	ef_bytes(f, &rev[0] as *const u8, n)
+end
+
+function ef_i64(f: *ExFmt, v: i64)
+	allocations none
+	syscalls none
+	if v < 0 then
+		ef_bytes(f, "-", 1)
+		local mag: u64 = (0 as u64) - (v as u64)
+		ef_u64(f, mag)
+	else
+		ef_u64(f, v as u64)
+	end
+end
+
+function ef_hex64(f: *ExFmt, v: u64)
+	allocations none
+	syscalls none
+	local hex: *const u8 = "0123456789ABCDEF"
+	local out: [18]u8
+	out[0] = 48
+	out[1] = 120
+	local i: usize = 0
+	while i < 16 do
+		local shift: u64 = (60 - (i * 4)) as u64
+		local nib: usize = ((v >> shift) & 0xF) as usize
+		out[2 + i] = hex[nib]
+		i += 1
+	end
+	ef_bytes(f, &out[0] as *const u8, 18)
+end
+
+function ef_div_kind_name(f: *ExFmt, kind: u32)
+	allocations none
+	syscalls none
+	if kind == GGR_DIV_NONE then ef_bytes(f, "none", 4)
+	elseif kind == GGR_DIV_MISSING_DECISION then ef_bytes(f, "missing_decision", 16)
+	elseif kind == GGR_DIV_EXTRA_DECISION then ef_bytes(f, "extra_decision", 14)
+	elseif kind == GGR_DIV_ORDER_MISMATCH then ef_bytes(f, "order_mismatch", 14)
+	elseif kind == GGR_DIV_ACTION_MISMATCH then ef_bytes(f, "action_mismatch", 15)
+	elseif kind == GGR_DIV_DIGEST_MISMATCH then ef_bytes(f, "digest_mismatch", 15)
+	elseif kind == GGR_DIV_INCOMPATIBLE_CAP then ef_bytes(f, "incompatible_cap", 16)
+	elseif kind == GGR_DIV_TRUNCATED then ef_bytes(f, "truncated", 9)
+	elseif kind == GGR_DIV_RESULT_MISMATCH then ef_bytes(f, "result_mismatch", 15)
+	else ef_bytes(f, "unknown", 7)
+	end
+end
+
+function ef_rec_kind_name(f: *ExFmt, kind: u32)
+	allocations none
+	syscalls none
+	if kind == GGR_REC_MOVE then ef_bytes(f, "move", 4)
+	elseif kind == GGR_REC_EVENT then ef_bytes(f, "event", 5)
+	elseif kind == GGR_REC_OP_DECISION then ef_bytes(f, "op_decision", 11)
+	elseif kind == GGR_REC_EXT_INPUT then ef_bytes(f, "ext_input", 9)
+	elseif kind == GGR_REC_LIFECYCLE then ef_bytes(f, "lifecycle", 9)
+	elseif kind == GGR_REC_CHECKPOINT then ef_bytes(f, "checkpoint", 10)
+	elseif kind == GGR_REC_FAILURE then ef_bytes(f, "failure", 7)
+	else ef_bytes(f, "none", 4)
+	end
+end
+
+export function ggr_explain_divergence(
+	div: *const GgrDivergence,
+	json_mode: u32,
+	dst: *u8,
+	cap: usize
+): usize
+	allocations none
+	syscalls none
+	if (div as u64) == 0 or (dst as u64) == 0 or cap == 0 then
+		return 0
+	end
+	local f: ExFmt
+	ef_init(&f, dst, cap)
+	if json_mode ~= 0 then
+		ef_bytes(&f, "{\"divergence\":\"", 15)
+		ef_div_kind_name(&f, div.kind)
+		ef_bytes(&f, "\",\"record_idx\":", 15)
+		ef_u64(&f, div.record_idx as u64)
+		ef_bytes(&f, ",\"expected\":{\"seq\":", 19)
+		ef_u64(&f, div.expected_seq)
+		ef_bytes(&f, ",\"time_ns\":", 11)
+		ef_u64(&f, div.expected_time_ns)
+		ef_bytes(&f, ",\"step\":", 8)
+		ef_u64(&f, div.expected_step as u64)
+		ef_bytes(&f, ",\"cap_id\":", 10)
+		ef_u64(&f, div.expected_cap_id as u64)
+		ef_bytes(&f, ",\"op\":", 6)
+		ef_u64(&f, div.expected_op as u64)
+		ef_bytes(&f, ",\"action\":", 10)
+		ef_i64(&f, div.expected_action as i64)
+		ef_bytes(&f, ",\"digest\":\"", 11)
+		ef_hex64(&f, div.expected_digest)
+		ef_bytes(&f, "\"},\"actual\":{\"seq\":", 19)
+		ef_u64(&f, div.actual_seq)
+		ef_bytes(&f, ",\"time_ns\":", 11)
+		ef_u64(&f, div.actual_time_ns)
+		ef_bytes(&f, ",\"step\":", 8)
+		ef_u64(&f, div.actual_step as u64)
+		ef_bytes(&f, ",\"cap_id\":", 10)
+		ef_u64(&f, div.actual_cap_id as u64)
+		ef_bytes(&f, ",\"op\":", 6)
+		ef_u64(&f, div.actual_op as u64)
+		ef_bytes(&f, ",\"action\":", 10)
+		ef_i64(&f, div.actual_action as i64)
+		ef_bytes(&f, ",\"digest\":\"", 11)
+		ef_hex64(&f, div.actual_digest)
+		ef_bytes(&f, "\"}}\n", 4)
+	else
+		ef_bytes(&f, "DIVERGENCE ", 11)
+		ef_div_kind_name(&f, div.kind)
+		ef_bytes(&f, " at record=", 11)
+		ef_u64(&f, div.record_idx as u64)
+		ef_bytes(&f, "\n  expected: seq=", 17)
+		ef_u64(&f, div.expected_seq)
+		ef_bytes(&f, " time_ns=", 9)
+		ef_u64(&f, div.expected_time_ns)
+		ef_bytes(&f, " step=", 6)
+		ef_u64(&f, div.expected_step as u64)
+		ef_bytes(&f, " cap=", 5)
+		ef_u64(&f, div.expected_cap_id as u64)
+		ef_bytes(&f, " op=", 4)
+		ef_u64(&f, div.expected_op as u64)
+		ef_bytes(&f, " action=", 8)
+		ef_i64(&f, div.expected_action as i64)
+		ef_bytes(&f, " digest=", 8)
+		ef_hex64(&f, div.expected_digest)
+		ef_bytes(&f, "\n  actual:   seq=", 17)
+		ef_u64(&f, div.actual_seq)
+		ef_bytes(&f, " time_ns=", 9)
+		ef_u64(&f, div.actual_time_ns)
+		ef_bytes(&f, " step=", 6)
+		ef_u64(&f, div.actual_step as u64)
+		ef_bytes(&f, " cap=", 5)
+		ef_u64(&f, div.actual_cap_id as u64)
+		ef_bytes(&f, " op=", 4)
+		ef_u64(&f, div.actual_op as u64)
+		ef_bytes(&f, " action=", 8)
+		ef_i64(&f, div.actual_action as i64)
+		ef_bytes(&f, " digest=", 8)
+		ef_hex64(&f, div.actual_digest)
+		ef_bytes(&f, "\n", 1)
+	end
+	if f.overflow then return 0 end
+	return f.pos
+end
+
+export function ggr_explain_timeline(
+	records: *const GgrRecord,
+	count: u32,
+	res: *const GgrResultRecord,
+	json_mode: u32,
+	dst: *u8,
+	cap: usize
+): usize
+	allocations none
+	syscalls none
+	if (dst as u64) == 0 or cap == 0 then
+		return 0
+	end
+	local f: ExFmt
+	ef_init(&f, dst, cap)
+
+	if json_mode ~= 0 then
+		ef_bytes(&f, "{\"records\":[", 12)
+		local i: u32 = 0
+		while i < count and (records as u64) ~= 0 and not f.overflow do
+			if i > 0 then ef_bytes(&f, ",", 1) end
+			local r: *const GgrRecord = &records[i]
+			ef_bytes(&f, "{\"seq\":", 7)
+			ef_u64(&f, r.seq)
+			ef_bytes(&f, ",\"parent\":", 10)
+			ef_u64(&f, r.parent_seq)
+			ef_bytes(&f, ",\"time_ns\":", 11)
+			ef_u64(&f, r.now_ns)
+			ef_bytes(&f, ",\"step\":", 8)
+			ef_u64(&f, r.step as u64)
+			ef_bytes(&f, ",\"kind\":\"", 9)
+			ef_rec_kind_name(&f, r.rec_kind)
+			ef_bytes(&f, "\",\"cap_id\":", 11)
+			ef_u64(&f, r.cap_id as u64)
+			ef_bytes(&f, ",\"node_id\":", 11)
+			ef_u64(&f, r.node_id as u64)
+			ef_bytes(&f, ",\"op\":", 6)
+			ef_u64(&f, r.op_kind as u64)
+			ef_bytes(&f, ",\"action\":", 10)
+			ef_i64(&f, r.action_or_status as i64)
+			ef_bytes(&f, ",\"digest\":\"", 11)
+			ef_hex64(&f, r.digest)
+			ef_bytes(&f, "\"}", 2)
+			i += 1
+		end
+		ef_bytes(&f, "]", 1)
+		if (res as u64) ~= 0 then
+			ef_bytes(&f, ",\"result\":{\"passed\":", 20)
+			ef_u64(&f, res.passed as u64)
+			ef_bytes(&f, ",\"fail_kind\":", 13)
+			ef_u64(&f, res.fail_kind as u64)
+			ef_bytes(&f, ",\"fail_cap_id\":", 15)
+			ef_u64(&f, res.fail_cap_id as u64)
+			ef_bytes(&f, ",\"fail_inv_code\":", 17)
+			ef_i64(&f, res.fail_inv_code as i64)
+			ef_bytes(&f, ",\"fail_step\":", 13)
+			ef_u64(&f, res.fail_step as u64)
+			ef_bytes(&f, ",\"trace_hash\":\"", 15)
+			ef_hex64(&f, res.trace_hash)
+			ef_bytes(&f, "\"}", 2)
+		end
+		ef_bytes(&f, "}\n", 2)
+	else
+		ef_bytes(&f, "TIMELINE records=", 17)
+		ef_u64(&f, count as u64)
+		ef_bytes(&f, "\n", 1)
+		local i: u32 = 0
+		while i < count and (records as u64) ~= 0 and not f.overflow do
+			local r: *const GgrRecord = &records[i]
+			ef_bytes(&f, "  #", 3)
+			ef_u64(&f, r.seq)
+			ef_bytes(&f, " (parent=#", 10)
+			ef_u64(&f, r.parent_seq)
+			ef_bytes(&f, ") t=", 4)
+			ef_u64(&f, r.now_ns)
+			ef_bytes(&f, " step=", 6)
+			ef_u64(&f, r.step as u64)
+			ef_bytes(&f, " ", 1)
+			ef_rec_kind_name(&f, r.rec_kind)
+			ef_bytes(&f, " cap=", 5)
+			ef_u64(&f, r.cap_id as u64)
+			ef_bytes(&f, " op=", 4)
+			ef_u64(&f, r.op_kind as u64)
+			ef_bytes(&f, " action=", 8)
+			ef_i64(&f, r.action_or_status as i64)
+			ef_bytes(&f, " digest=", 8)
+			ef_hex64(&f, r.digest)
+			ef_bytes(&f, "\n", 1)
+			i += 1
+		end
+		if (res as u64) ~= 0 then
+			ef_bytes(&f, "RESULT passed=", 14)
+			ef_u64(&f, res.passed as u64)
+			ef_bytes(&f, " fail_kind=", 11)
+			ef_u64(&f, res.fail_kind as u64)
+			ef_bytes(&f, " fail_cap=", 10)
+			ef_u64(&f, res.fail_cap_id as u64)
+			ef_bytes(&f, " fail_code=", 11)
+			ef_i64(&f, res.fail_inv_code as i64)
+			ef_bytes(&f, " fail_step=", 11)
+			ef_u64(&f, res.fail_step as u64)
+			ef_bytes(&f, " trace_hash=", 12)
+			ef_hex64(&f, res.trace_hash)
+			ef_bytes(&f, "\n", 1)
+		end
+	end
+	if f.overflow then return 0 end
+	return f.pos
+end
+
+end

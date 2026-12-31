@@ -1,0 +1,515 @@
+// M4 counterexample reduction. All variable-size storage belongs to the caller.
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/catalog.hydro" as vcat
+import "src/kernel.hydro" as vkern
+import "src/scenario.hydro" as vscn
+import "vapor/dispatch.asm" as disp
+
+export const SHRINK_STAGE_DELETION:   u32 = 1 << 0
+export const SHRINK_STAGE_HORIZON:    u32 = 1 << 1
+export const SHRINK_STAGE_TARGETS:    u32 = 1 << 2
+export const SHRINK_STAGE_PARAMS:     u32 = 1 << 3
+export const SHRINK_STAGE_DECISIONS:  u32 = 1 << 4
+export const SHRINK_STAGE_APP_INPUTS: u32 = 1 << 5
+export const SHRINK_FLAG_VERIFY_TWICE:    u32 = 1 << 0
+export const SHRINK_FLAG_USE_CKPT_PREFIX: u32 = 1 << 1
+
+export struct GengarShrinkDecision
+	seq: u64
+	step: u32
+	cap_id: u32
+	op_kind: u32
+	action: i32
+	arg0: u64
+end
+const assert(sizeof(GengarShrinkDecision) == 32)
+
+// Move buffers and order_buf hold in_count entries; scratch must be distinct.
+// Evaluators/hooks read out_decisions[0..out_decision_count) through user_ctx.
+export struct GengarShrinkPlan
+	orig_cfg: *const vscn.VaporScenarioConfig
+	out_cfg: *vscn.VaporScenarioConfig
+	in_moves: *const vt.VaporMove
+	out_moves: *vt.VaporMove
+	scratch_moves: *vt.VaporMove
+	order_buf: *u32
+	in_decisions: *const GengarShrinkDecision
+	out_decisions: *GengarShrinkDecision
+	scratch_decisions: *GengarShrinkDecision
+	in_count: u32
+	out_count: u32
+	in_decision_count: u32
+	out_decision_count: u32
+	max_evals: u32
+	stages_mask: u32
+	max_node_id: u32
+	flags: u32
+	user_ctx: u64
+	eval_fn: u64
+	match_fn: u64
+	validate_fn: u64
+	app_reduce_fn: u64
+	ckpt_prefix_fn: u64
+end
+const assert(sizeof(GengarShrinkPlan) == 152)
+
+export struct GengarShrinkReport
+	orig_move_count: u32
+	final_move_count: u32
+	orig_steps: u32
+	final_steps: u32
+	orig_decision_count: u32
+	final_decision_count: u32
+	attempted_reductions: u32
+	accepted_reductions: u32
+	passing_candidates: u32
+	invalid_candidates: u32
+	other_fail_candidates: u32
+	remaining_work: u32
+	budget_exhausted: u32
+	checkpoint_hits: u32
+	fresh_verifications: u32
+	verified_twice: u32
+	needs_decision_stream: u32
+	final_trace_hash: u64
+	orig_result: vt.VaporResult
+	final_result: vt.VaporResult
+end
+const assert(sizeof(GengarShrinkReport) == 208)
+
+struct Search
+	k: *vkern.GengarKernel
+	p: *GengarShrinkPlan
+	r: *GengarShrinkReport
+	left: u32
+	cached_prefix_len: u32
+	rc: i32
+end
+
+region text
+
+function copy_moves(dst: *vt.VaporMove, src: *const vt.VaporMove, n: u32)
+	if n > 0 then smem.move(dst as *u8, src as *const u8, (n as usize) * sizeof(vt.VaporMove)) end
+end
+
+function shrink_oracle_matches(p: *const GengarShrinkPlan, orig: *const vt.VaporResult, cand: *const vt.VaporResult): bool
+	if cand.passed ~= 0 or cand.fail_kind ~= orig.fail_kind or cand.fail_cap_id ~= orig.fail_cap_id or cand.fail_inv_code ~= orig.fail_inv_code then
+		return false
+	end
+	return p.match_fn == 0 or disp.call_shrink_match(p.match_fn, p.user_ctx, orig as *const u8, cand as *const u8) ~= 0
+end
+
+function fresh(k: *vkern.GengarKernel, p: *const GengarShrinkPlan, cfg: *const vscn.VaporScenarioConfig, moves: *const vt.VaporMove, res: *vt.VaporResult): i32
+	if p.eval_fn ~= 0 then
+		smem.zero(res as *u8, sizeof(vt.VaporResult))
+		return disp.call_shrink_eval(p.eval_fn, p.user_ctx, cfg as *const u8, moves as *const u8, cfg.move_count, res as *u8)
+	end
+	if (k as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	vkern.kernel_set_step_dt(k, (cfg.step_ms as u64) * 1000000)
+	return vkern.kernel_run_steps(k, cfg.seed, cfg.steps, moves, cfg.move_count, p.order_buf, p.in_count, res)
+end
+
+function valid(p: *const GengarShrinkPlan, cfg: *const vscn.VaporScenarioConfig, moves: *const vt.VaporMove): bool
+	local i: u32 = 0
+	while i < cfg.move_count do
+		if moves[i].at_step > cfg.steps or moves[i].intensity_pct > 100 or not vcat.catalog_move_is_valid(moves[i].kind) then return false end
+		i += 1
+	end
+	return p.validate_fn == 0 or disp.call_shrink_validate(p.validate_fn, p.user_ctx, cfg as *const u8, moves as *const u8, cfg.move_count) == 0
+end
+
+function spend(s: *Search)
+	s.left -= 1
+	if s.left == 0 then
+		s.r.budget_exhausted = 1
+		s.r.remaining_work = 1
+	end
+end
+
+function active(s: *Search): bool
+	return s.left > 0 and s.rc == vt.VAPOR_OK
+end
+
+function matches(s: *Search, res: *const vt.VaporResult): bool
+	if s.rc == vt.GENGAR_ERR_INVALID_CANDIDATE then
+		s.r.invalid_candidates += 1
+		s.rc = vt.VAPOR_OK
+	elseif s.rc == vt.VAPOR_OK then
+		if shrink_oracle_matches(s.p, &s.r.orig_result, res) then return true end
+		if res.passed ~= 0 then s.r.passing_candidates += 1 else s.r.other_fail_candidates += 1 end
+	end
+	return false
+end
+
+// prefix is the number of untouched leading moves, not a hash. The checkpoint
+// callback owns the original prefix snapshot and must check schedule ordering.
+function trial(s: *Search, n: u32, steps: u32, prefix: u32): bool
+	if not active(s) then return false end
+	local p: *GengarShrinkPlan = s.p
+	local r: *GengarShrinkReport = s.r
+	local cfg: vscn.VaporScenarioConfig
+	smem.copy(&cfg as *u8, p.out_cfg as *const u8, sizeof(vscn.VaporScenarioConfig))
+	cfg.steps = steps
+	cfg.move_count = n
+	r.attempted_reductions += 1
+	// Charge invalid attempts too, so a rejecting validator cannot bypass the bound.
+	spend(s)
+	if not valid(p, &cfg, p.scratch_moves) then
+		r.invalid_candidates += 1
+		return false
+	end
+	local res: vt.VaporResult
+	local shared: u32 = s.cached_prefix_len
+	if prefix < shared then shared = prefix end
+	if n ~= r.orig_move_count or steps ~= r.orig_steps then shared = 0 end
+	if shared > 0 and s.left > 0 then
+		r.checkpoint_hits += 1
+		smem.zero(&res as *u8, sizeof(vt.VaporResult))
+		s.rc = disp.call_shrink_eval(p.ckpt_prefix_fn, p.user_ctx, &cfg as *const u8, p.scratch_moves as *const u8, n, &res as *u8)
+		if not matches(s, &res) then return false end
+		spend(s)
+		r.fresh_verifications += 1
+	end
+	s.rc = fresh(s.k, p, &cfg, p.scratch_moves, &res)
+	if not matches(s, &res) then return false end
+	s.cached_prefix_len = shared
+	copy_moves(p.out_moves, p.scratch_moves, n)
+	p.out_count = n
+	p.out_cfg.move_count = n
+	p.out_cfg.steps = steps
+	smem.copy(&r.final_result as *u8, &res as *const u8, sizeof(vt.VaporResult))
+	r.accepted_reductions += 1
+	return true
+end
+
+// Remove [lo, hi) and optionally one more move at j (n means none).
+function remove_range(s: *Search, lo: u32, hi: u32, j: u32): bool
+	local p: *GengarShrinkPlan = s.p
+	copy_moves(p.scratch_moves, p.out_moves, lo)
+	local n: u32 = lo
+	local i: u32 = hi
+	while i < p.out_count do
+		if i ~= j then
+			smem.copy(&p.scratch_moves[n] as *u8, &p.out_moves[i] as *const u8, sizeof(vt.VaporMove))
+			n += 1
+		end
+		i += 1
+	end
+	return trial(s, n, p.out_cfg.steps, lo)
+end
+
+function deletion(s: *Search)
+	local p: *GengarShrinkPlan = s.p
+	if p.out_count == 0 or trial(s, 0, p.out_cfg.steps, 0) then return end
+	local parts: u32 = 2
+	while active(s) and p.out_count > 1 do
+		local n: u32 = p.out_count
+		local pass: u32 = 0
+		while pass < 2 and active(s) and n == p.out_count do
+			local chunk: u32 = 0
+			local lo: u32 = 0
+			while chunk < parts and active(s) and n == p.out_count do
+				chunk += 1
+				local hi: u32 = (((chunk as u64) * (n as u64)) / (parts as u64)) as u32
+				if pass == 0 then
+					copy_moves(p.scratch_moves, &p.out_moves[lo], hi - lo)
+					trial(s, hi - lo, p.out_cfg.steps, 0)
+				else
+					remove_range(s, lo, hi, n)
+				end
+				lo = hi
+			end
+			pass += 1
+		end
+		if n ~= p.out_count then
+			parts = 2
+		elseif parts == n then
+			break
+		elseif parts > n / 2 then
+			parts = n
+		else
+			parts *= 2
+		end
+	end
+	local i: u32 = 0
+	while i < p.out_count and active(s) do
+		if not remove_range(s, i, i + 1, p.out_count) then i += 1 end
+	end
+	i = 0
+	while i < p.out_count and active(s) do
+		local n: u32 = p.out_count
+		local j: u32 = i + 1
+		while j < n and active(s) do
+			if remove_range(s, i, i + 1, j) then break end
+			j += 1
+		end
+		if n == p.out_count then i += 1 else i = 0 end
+	end
+end
+
+function horizon(s: *Search)
+	local p: *GengarShrinkPlan = s.p
+	local lo: u32 = 0
+	local i: u32 = 0
+	while i < p.out_count do
+		if p.out_moves[i].at_step > lo then lo = p.out_moves[i].at_step end
+		i += 1
+	end
+	local fail: u32 = s.r.final_result.fail_step
+	if fail < p.out_cfg.steps and fail + 1 < p.out_cfg.steps then trial(s, p.out_count, fail + 1, 0) end
+	if fail < p.out_cfg.steps then trial(s, p.out_count, fail, 0) end
+	while lo < p.out_cfg.steps and active(s) do
+		local mid: u32 = lo + (p.out_cfg.steps - lo) / 2
+		if not trial(s, p.out_count, mid, 0) then lo = mid + 1 end
+	end
+end
+
+// Outside deletion scratch mirrors the best schedule between probes.
+function edit_move(s: *Search, i: u32): bool
+	local p: *GengarShrinkPlan = s.p
+	if trial(s, p.out_count, p.out_cfg.steps, i) then return true end
+	smem.copy(&p.scratch_moves[i] as *u8, &p.out_moves[i] as *const u8, sizeof(vt.VaporMove))
+	return false
+end
+
+function targets(s: *Search)
+	local p: *GengarShrinkPlan = s.p
+	local limit: u32 = p.max_node_id
+	if limit == 0 then limit = 4 end
+	local cap: u32 = s.r.orig_result.fail_cap_id
+	local i: u32 = 0
+	while i < p.out_count and active(s) do
+		local mv: *vt.VaporMove = &p.scratch_moves[i]
+		if mv.target_node == vt.NODE_ALL then
+			if cap ~= vt.NODE_ALL then
+				mv.target_node = cap
+				edit_move(s, i)
+			end
+			local node: u32 = 0
+			while node < limit and mv.target_node == vt.NODE_ALL and active(s) do
+				if node ~= cap then
+					mv.target_node = node
+					edit_move(s, i)
+				end
+				node += 1
+			end
+		end
+		if mv.kind == vt.MOVE_WHIRLPOOL then
+			local bits: u64 = mv.param_i64 as u64
+			while bits ~= 0 and active(s) do
+				local bit: u64 = bits & (0 - bits)
+				bits = bits - bit
+				mv.param_i64 = ((mv.param_i64 as u64) & (~bit)) as i64
+				edit_move(s, i)
+			end
+		end
+		i += 1
+	end
+end
+
+function probe(s: *Search, i: u32, field: u32, negative: bool, value: u64): bool
+	local mv: *vt.VaporMove = &s.p.scratch_moves[i]
+	if field == 0 then mv.intensity_pct = value as u32
+	elseif field == 1 then mv.duration_steps = value as u32
+	elseif field == 2 then
+		if negative then mv.param_i64 = (0 - value) as i64 else mv.param_i64 = value as i64 end
+	else mv.param_u32 = value as u32 end
+	return edit_move(s, i)
+end
+
+function reduce_field(s: *Search, i: u32, field: u32, cur: u64, negative: bool)
+	if cur == 0 then return end
+	local probes: [6]u64
+	probes[0] = 0
+	probes[1] = 1
+	probes[2] = cur / 2
+	probes[3] = cur / 4
+	probes[4] = (cur / 4) * 3 + ((cur % 4) * 3) / 4
+	probes[5] = cur - 1
+	local best: u64 = cur
+	local j: u32 = 0
+	while j < 6 and best > 0 and active(s) do
+		local v: u64 = probes[j]
+		local prev: u32 = 0
+		while prev < j and probes[prev] ~= v do prev += 1 end
+		if prev == j and v < best and probe(s, i, field, negative, v) then best = v end
+		j += 1
+	end
+	// Refine a surviving interval without relying on monotonicity for acceptance.
+	local lo: u64 = 2
+	while lo < best and active(s) do
+		local mid: u64 = lo + (best - lo) / 2
+		if probe(s, i, field, negative, mid) then best = mid else lo = mid + 1 end
+	end
+end
+
+function params(s: *Search)
+	local i: u32 = 0
+	while i < s.p.out_count and active(s) do
+		local mv: *vt.VaporMove = &s.p.out_moves[i]
+		reduce_field(s, i, 0, mv.intensity_pct as u64, false)
+		reduce_field(s, i, 1, mv.duration_steps as u64, false)
+		local mag: u64 = mv.param_i64 as u64
+		if mv.param_i64 < 0 then mag = 0 - mag end
+		reduce_field(s, i, 2, mag, mv.param_i64 < 0)
+		reduce_field(s, i, 3, mv.param_u32 as u64, false)
+		i += 1
+	end
+end
+
+function decisions(s: *Search)
+	local p: *GengarShrinkPlan = s.p
+	local i: u32 = 0
+	while i < p.out_decision_count and active(s) do
+		local action: i32 = p.out_decisions[i].action
+		if action ~= 0 then
+			p.out_decisions[i].action = 0
+			if not trial(s, p.out_count, p.out_cfg.steps, 0) then p.out_decisions[i].action = action end
+		end
+		i += 1
+	end
+	local old: u32 = p.out_decision_count
+	while p.out_decision_count > 0 and p.out_decisions[p.out_decision_count - 1].action == 0 do
+		p.out_decision_count -= 1
+	end
+	if old ~= p.out_decision_count and not trial(s, p.out_count, p.out_cfg.steps, 0) then p.out_decision_count = old end
+end
+
+// App state is opaque: stage each change in user_ctx and commit only when
+// accepted_reductions advances. There is no rollback callback in this ABI.
+function app_inputs(s: *Search)
+	local p: *GengarShrinkPlan = s.p
+	local round: u32 = 0
+	while active(s) do
+		local changed: u32 = 0
+		s.rc = disp.call_shrink_app_reduce(p.app_reduce_fn, p.user_ctx, round, &changed)
+		if s.rc ~= vt.VAPOR_OK or changed == 0 then break end
+		trial(s, p.out_count, p.out_cfg.steps, 0)
+		round += 1
+	end
+end
+
+function verify_pair(k: *vkern.GengarKernel, p: *const GengarShrinkPlan, cfg: *const vscn.VaporScenarioConfig, moves: *const vt.VaporMove, r: *GengarShrinkReport): i32
+	local first: vt.VaporResult
+	local second: vt.VaporResult
+	r.fresh_verifications += 1
+	local rc: i32 = fresh(k, p, cfg, moves, &first)
+	if rc ~= vt.VAPOR_OK then return rc end
+	r.fresh_verifications += 1
+	rc = fresh(k, p, cfg, moves, &second)
+	if rc ~= vt.VAPOR_OK then return rc end
+	if not shrink_oracle_matches(p, &r.orig_result, &first) or not shrink_oracle_matches(p, &r.orig_result, &second) or first.trace_hash ~= second.trace_hash then
+		return vt.GENGAR_ERR_DIVERGENCE
+	end
+	r.verified_twice = 1
+	r.final_trace_hash = first.trace_hash
+	smem.copy(&r.final_result as *u8, &first as *const u8, sizeof(vt.VaporResult))
+	return vt.VAPOR_OK
+end
+
+function buffers_valid(p: *const GengarShrinkPlan, n: u32): bool
+	if (p.out_cfg as u64) == 0 or n > p.in_count then return false end
+	if n == 0 then return true end
+	return (p.out_moves as u64) ~= 0 and (p.scratch_moves as u64) ~= 0 and (p.out_moves as u64) ~= (p.scratch_moves as u64)
+		and (p.eval_fn ~= 0 or (p.order_buf as u64) ~= 0)
+end
+
+export function shrink_v2(k: *vkern.GengarKernel, plan: *GengarShrinkPlan, report: *GengarShrinkReport): i32
+	allocations none
+	syscalls none
+	if (plan as u64) == 0 or (report as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	if (plan.orig_cfg as u64) == 0 or not buffers_valid(plan, plan.in_count) then return vt.VAPOR_ERR_INVAL end
+	if plan.in_count > 0 and (plan.in_moves as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	if plan.in_decision_count > 0 and ((plan.in_decisions as u64) == 0 or (plan.out_decisions as u64) == 0) then return vt.VAPOR_ERR_INVAL end
+	smem.zero(report as *u8, sizeof(GengarShrinkReport))
+	smem.move(plan.out_cfg as *u8, plan.orig_cfg as *const u8, sizeof(vscn.VaporScenarioConfig))
+	plan.out_count = plan.in_count
+	plan.out_cfg.move_count = plan.in_count
+	copy_moves(plan.out_moves, plan.in_moves, plan.in_count)
+	plan.out_decision_count = plan.in_decision_count
+	if plan.in_decision_count > 0 then
+		smem.move(plan.out_decisions as *u8, plan.in_decisions as *const u8, (plan.in_decision_count as usize) * sizeof(GengarShrinkDecision))
+	end
+	report.orig_move_count = plan.in_count
+	report.orig_steps = plan.out_cfg.steps
+	report.orig_decision_count = plan.in_decision_count
+	local s: Search
+	s.p = plan
+	s.k = k
+	s.r = report
+	s.left = plan.max_evals
+	if s.left == 0 then s.left = 4096 end
+	s.cached_prefix_len = 0
+	if plan.ckpt_prefix_fn ~= 0 and (plan.flags & SHRINK_FLAG_USE_CKPT_PREFIX) ~= 0 then
+		s.cached_prefix_len = plan.in_count
+	end
+	spend(&s)
+	s.rc = fresh(k, plan, plan.out_cfg, plan.out_moves, &report.orig_result)
+	if s.rc ~= vt.VAPOR_OK then return s.rc end
+	smem.copy(&report.final_result as *u8, &report.orig_result as *const u8, sizeof(vt.VaporResult))
+	if report.orig_result.passed == 0 then
+		local mask: u32 = plan.stages_mask
+		if mask == 0 then mask = 0xFFFFFFFF end
+		if (mask & SHRINK_STAGE_DELETION) ~= 0 then deletion(&s) end
+		copy_moves(plan.scratch_moves, plan.out_moves, plan.out_count)
+		if (mask & SHRINK_STAGE_HORIZON) ~= 0 then horizon(&s) end
+		if (mask & SHRINK_STAGE_TARGETS) ~= 0 then targets(&s) end
+		if (mask & SHRINK_STAGE_PARAMS) ~= 0 then params(&s) end
+		if (mask & SHRINK_STAGE_DECISIONS) ~= 0 then decisions(&s) end
+		if (mask & SHRINK_STAGE_APP_INPUTS) ~= 0 and plan.app_reduce_fn ~= 0 then app_inputs(&s) end
+	end
+	report.final_move_count = plan.out_count
+	report.final_steps = plan.out_cfg.steps
+	report.final_decision_count = plan.out_decision_count
+	if plan.out_decision_count > 0 then report.needs_decision_stream = 1 end
+	report.final_trace_hash = report.final_result.trace_hash
+	if s.rc ~= vt.VAPOR_OK then return s.rc end
+	if report.orig_result.passed == 0 and (plan.flags & SHRINK_FLAG_VERIFY_TWICE) ~= 0 then
+		if s.left < 2 then
+			report.budget_exhausted = 1
+			report.remaining_work = 2 - s.left
+		else
+			spend(&s)
+			spend(&s)
+			return verify_pair(k, plan, plan.out_cfg, plan.out_moves, report)
+		end
+	end
+	return vt.VAPOR_OK
+end
+
+export function shrink_verify_standalone(
+	k: *vkern.GengarKernel, plan: *const GengarShrinkPlan, toml_buf: *u8,
+	toml_cap: usize, out_toml_len: *usize, report: *GengarShrinkReport
+): i32
+	allocations none
+	syscalls none
+	if (plan as u64) == 0 or (report as u64) == 0 or (toml_buf as u64) == 0 or (out_toml_len as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	report.verified_twice = 0
+	out_toml_len[0] = 0
+	if not buffers_valid(plan, plan.out_count) then return vt.VAPOR_ERR_INVAL end
+	local cfg: vscn.VaporScenarioConfig
+	local meta: vscn.GengarScenarioMeta
+	vscn.scenario_meta_init(&meta)
+	meta.schema_version = vt.SCENARIO_VERSION_V2
+	meta.sim_version = vt.SIM_VERSION_GENGAR_V2
+	if plan.eval_fn == 0 and (k as u64) ~= 0 then meta.sim_version = k.sim_version end
+	// Pin retained seeds even when the input was a multi-seed swarm.
+	copy_moves(plan.scratch_moves, plan.out_moves, plan.out_count)
+	local i: u32 = 0
+	while i < plan.out_count do
+		plan.scratch_moves[i].flags = plan.scratch_moves[i].flags & (~vt.MOVE_FLAG_AUTO_SEED)
+		i += 1
+	end
+	local len: usize = vscn.scenario_format_toml_v2(plan.out_cfg, &meta, plan.scratch_moves, plan.out_count, toml_buf, toml_cap)
+	if len == 0 then return vt.GENGAR_ERR_BUF_TOO_SMALL end
+	out_toml_len[0] = len
+	local rc: i32 = vscn.scenario_parse_toml_v2(toml_buf, len, &cfg, &meta, plan.scratch_moves, plan.out_count)
+	if rc ~= vt.VAPOR_OK then return rc end
+	if cfg.move_count ~= plan.out_count then return vt.GENGAR_ERR_DIVERGENCE end
+	return verify_pair(k, plan, &cfg, plan.scratch_moves, report)
+end
+
+end

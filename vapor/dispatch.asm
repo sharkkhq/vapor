@@ -143,6 +143,46 @@ contract cb_svc_op
 	stack_net 0
 end
 
+contract cb_stream_io
+	callback
+	inputs    abi.arg0, abi.arg1, abi.arg2
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+contract cb_shrink_match
+	callback
+	inputs    abi.arg0, abi.arg1, abi.arg2
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+contract cb_shrink_validate
+	callback
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+contract cb_shrink_eval
+	callback
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+contract cb_shrink_app_reduce
+	callback
+	inputs    abi.arg0, abi.arg1, abi.arg2
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
 // ============================================================================
 // Exported Trampoline Contracts & Hydro FFI Declarations
 // ============================================================================
@@ -286,6 +326,46 @@ end
 // hydro: function call_svc_op(fn_ptr: u64, svc_ctx: u64, node_id: u32, a0: u64, a1: u64, a2: u64): i64
 contract call_svc_op
 	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+// hydro: function call_stream_io(fn_ptr: u64, ctx: u64, buf: *u8, len: usize): i64
+contract call_stream_io
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+// hydro: function call_shrink_match(fn_ptr: u64, ctx: u64, orig_res: *const u8, cand_res: *const u8): i32
+contract call_shrink_match
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+// hydro: function call_shrink_validate(fn_ptr: u64, ctx: u64, cfg: *const u8, moves: *const u8, count: u32): i32
+contract call_shrink_validate
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+// hydro: function call_shrink_eval(fn_ptr: u64, ctx: u64, cfg: *const u8, moves: *const u8, count: u32, out_res: *u8): i32
+contract call_shrink_eval
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+// hydro: function call_shrink_app_reduce(fn_ptr: u64, ctx: u64, round_idx: u32, out_changed: *u32): i32
+contract call_shrink_app_reduce
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
 	outputs   abi.ret0
 	clobbers  abi.volatile, flags
 	stack_net 0
@@ -654,6 +734,109 @@ call_svc_op:
 			a3 := a4
 			a4 := a5
 			invoke_ind @fn // advise:contract cb_svc_op
+			.done:
+		end
+		ret
+	end
+
+align 4
+call_stream_io:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		let r0 @ abi.ret0, fn @ abi.t0
+		frame save abi.lr, align 16
+			if a0 == 0 then
+				r0 = -1
+				goto .done
+			end
+			fn := a0
+			a0 := a1
+			a1 := a2
+			a2 := a3
+			invoke_ind @fn // advise:contract cb_stream_io
+			.done:
+		end
+		ret
+	end
+
+align 4
+call_shrink_match:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		let r0 @ abi.ret0, fn @ abi.t0
+		frame save abi.lr, align 16
+			if a0 == 0 then
+				r0 = 1
+				goto .done
+			end
+			fn := a0
+			a0 := a1
+			a1 := a2
+			a2 := a3
+			invoke_ind @fn // advise:contract cb_shrink_match
+			.done:
+		end
+		ret
+	end
+
+align 4
+call_shrink_validate:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+		let r0 @ abi.ret0, fn @ abi.t0
+		frame save abi.lr, align 16
+			if a0 == 0 then
+				r0 = 0
+				goto .done
+			end
+			fn := a0
+			a0 := a1
+			a1 := a2
+			a2 := a3
+			a3 := a4
+			invoke_ind @fn // advise:contract cb_shrink_validate
+			.done:
+		end
+		ret
+	end
+
+align 4
+call_shrink_eval:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+		let r0 @ abi.ret0, fn @ abi.t0
+		frame save abi.lr, align 16
+			if a0 == 0 then
+				r0 = -1
+				goto .done
+			end
+			fn := a0
+			a0 := a1
+			a1 := a2
+			a2 := a3
+			a3 := a4
+			a4 := a5
+			invoke_ind @fn // advise:contract cb_shrink_eval
+			.done:
+		end
+		ret
+	end
+
+align 4
+call_shrink_app_reduce:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		let r0 @ abi.ret0, fn @ abi.t0
+		frame save abi.lr, align 16
+			if a0 == 0 then
+				r0 = 0
+				goto .done
+			end
+			fn := a0
+			a0 := a1
+			a1 := a2
+			a2 := a3
+			invoke_ind @fn // advise:contract cb_shrink_app_reduce
 			.done:
 		end
 		ret

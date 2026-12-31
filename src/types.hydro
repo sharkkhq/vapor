@@ -91,6 +91,14 @@ export const GENGAR_ERR_CLOSED:               i32 = -29
 export const GENGAR_ERR_STALE:                i32 = -30
 export const GENGAR_ERR_TIMEOUT:              i32 = -31
 
+// Gengar M4 Replay, Checkpoint & Shrink Error Codes
+export const GENGAR_ERR_TRUNCATED:            i32 = -32
+export const GENGAR_ERR_CORRUPT:              i32 = -33
+export const GENGAR_ERR_DIVERGENCE:           i32 = -34
+export const GENGAR_ERR_INCOMPATIBLE:         i32 = -35
+export const GENGAR_ERR_BUF_TOO_SMALL:        i32 = -36
+export const GENGAR_ERR_INVALID_CANDIDATE:    i32 = -37
+
 // Explicit Simulation & Scenario Version Constants
 export const SIM_VERSION_VAPOR_V1:  u32 = 1
 export const SIM_VERSION_GENGAR_V2: u32 = 2
