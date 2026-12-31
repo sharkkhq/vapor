@@ -423,8 +423,11 @@ static void malformed(enum format fmt, const uint8_t *wire, size_t len) {
             n += extra;
             if (fmt == REPLAY) {
                 uint32_t payload = n - header;
+                uint32_t cnt = 0;
                 memcpy(bad + 48, &payload, sizeof(payload));
-                bad[52] *= 2;
+                memcpy(&cnt, bad + 52, sizeof(cnt));
+                cnt *= 2;
+                memcpy(bad + 52, &cnt, sizeof(cnt));
                 rehash_ggr(bad, n);
             }
             break;
@@ -462,6 +465,9 @@ static void state_formats(void) {
     malformed(KERNEL, buf, n);
     OK(load(KERNEL, &dst, buf, n));
     CHECK(dst.cursor == src.cursor);
+    CHECK(dst.kernel.trace_hash == src.kernel.trace_hash);
+    CHECK(dst.kernel.now_ns == src.kernel.now_ns);
+    CHECK(dst.kernel.cur_step == src.kernel.cur_step);
     free(buf);
 
     OK(gengar_ckpt_env_size(&src.env, &cap));

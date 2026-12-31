@@ -37,11 +37,13 @@ DEPFILES := \
 	$(BUILD_DIR)/custom_timer_x64.d \
 	$(BUILD_DIR)/custom_timer_arm64.d \
 	$(BUILD_DIR)/vapor_smoke_x64.d \
-	$(BUILD_DIR)/vapor_smoke_arm64.d
+	$(BUILD_DIR)/vapor_smoke_arm64.d \
+	$(BUILD_DIR)/dogfood_hydro_x64.d \
+	$(BUILD_DIR)/dogfood_hydro_arm64.d
 
-.PHONY: all check test lib test-c test-gengar test-m3 test-m4 test-m5 cli test-cli test-examples test-ruby-exe1 test-integrations test-baseline test-multiwire exe bench bench-m2 bench-m3 bench-m5 verify-release clean
+.PHONY: all check test lib test-c test-gengar test-m3 test-m4 test-m5 cli test-cli test-examples test-ruby-exe1 test-integrations test-baseline test-multiwire test-dogfood test-dogfood-corpus exe bench bench-m2 bench-m3 bench-m5 verify-release clean
 
-all: check test lib test-c test-gengar test-m3 test-m4 test-m5 cli test-cli test-examples test-ruby-exe1 test-baseline test-multiwire exe
+all: check test lib test-c test-gengar test-m3 test-m4 test-m5 cli test-cli test-examples test-ruby-exe1 test-baseline test-multiwire test-dogfood test-dogfood-corpus exe
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -60,6 +62,7 @@ check:
 	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only examples/interleaving_host.asm
 	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only examples/hydro_pkg_host.asm
 	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only tests/ruby_exe1_host.asm
+	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only tests/dogfood/dogfood_host.asm
 
 # Native + cross-arch host verification suites (depfile-tracked)
 $(BUILD_DIR)/vapor_test_x64: tests/host_test.asm | $(BUILD_DIR)
@@ -348,6 +351,42 @@ test-multiwire: | $(BUILD_DIR)
 		fi; \
 		echo "[SKIP] ../multiwire not present; standalone core/C/CLI suites verified"; \
 	fi
+
+# Gengar-on-Gengar dogfooding regression suite (Hydro H1-H4 + C ABI H5-H6/Canary + Corpus)
+DOGFOOD_BUDGET ?= fast
+
+$(BUILD_DIR)/dogfood_hydro_x64: tests/dogfood/dogfood_host.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target sysv_x64 --deps $(BUILD_DIR)/dogfood_hydro_x64.d -o $@ $<
+	@chmod +x $@
+
+$(BUILD_DIR)/dogfood_hydro_arm64: tests/dogfood/dogfood_host.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target aapcs64 --deps $(BUILD_DIR)/dogfood_hydro_arm64.d -o $@ $<
+	@chmod +x $@
+
+test-dogfood: lib $(BUILD_DIR)/dogfood_hydro_x64 $(BUILD_DIR)/dogfood_hydro_arm64
+	@HYDRO_FLAG=""; \
+	if [ "$(DOGFOOD_BUDGET)" = "deep" ]; then HYDRO_FLAG="--deep"; fi; \
+	if [ "$(HOST_ABI)" = "aapcs64" ]; then \
+		A64="$$(./$(BUILD_DIR)/dogfood_hydro_arm64 $$HYDRO_FLAG)" && \
+		X64="$$($${QEMU_X64:-qemu-x86_64} ./$(BUILD_DIR)/dogfood_hydro_x64 $$HYDRO_FLAG)"; \
+	else \
+		X64="$$(./$(BUILD_DIR)/dogfood_hydro_x64 $$HYDRO_FLAG)" && \
+		A64="$$($${QEMU_A64:-qemu-aarch64} ./$(BUILD_DIR)/dogfood_hydro_arm64 $$HYDRO_FLAG)"; \
+	fi && \
+	printf '%s\n' "$$A64" && \
+	printf '%s\n' "$$A64" | grep -Fq "DOGFOOD_HYDRO_OK" && \
+	printf '%s\n' "$$A64" | grep -Eq "^DOGFOOD_HYDRO_HASH=0x[0-9A-F]{16}$$" && \
+	test "$$A64" = "$$X64" && \
+	echo "[PASS] Gengar-on-Gengar Hydro meta-harness cross-arch parity (budget=$(DOGFOOD_BUDGET))"
+	@if [ "$(HOST_OS)" = "Linux" ]; then \
+		$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I include tests/dogfood/gengar_dogfood_test.c $(BUILD_DIR)/libgengar.a -o $(BUILD_DIR)/gengar_dogfood_static && \
+		DOGFOOD_BUDGET=$(DOGFOOD_BUDGET) ./$(BUILD_DIR)/gengar_dogfood_static && \
+		$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I include tests/dogfood/gengar_dogfood_test.c -L$(BUILD_DIR) -Wl,-rpath,$(abspath $(BUILD_DIR)) -lgengar -o $(BUILD_DIR)/gengar_dogfood_shared && \
+		DOGFOOD_BUDGET=$(DOGFOOD_BUDGET) ./$(BUILD_DIR)/gengar_dogfood_shared; \
+	fi
+
+test-dogfood-corpus: cli
+	./tests/dogfood/verify_dogfood_corpus.sh "$(BUILD_DIR)" tests/dogfood/corpus
 
 # Dual-arch freestanding EXE1 smoke builds
 $(BUILD_DIR)/vapor_smoke_x64.exe: tests/exe_smoke.asm | $(BUILD_DIR)

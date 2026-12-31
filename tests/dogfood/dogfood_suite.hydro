@@ -1,0 +1,960 @@
+// Gengar-on-Gengar metamorphic regression suite. All storage is caller-owned.
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/kernel.hydro" as vk
+import "src/net_v2.hydro" as vn
+import "src/storage_v2.hydro" as st
+import "src/fs.hydro" as vfs
+import "src/clock_v2.hydro" as clk
+import "src/scheduler.hydro" as sc
+import "src/process.hydro" as pr
+import "src/resources.hydro" as rs
+import "src/hooks.hydro" as hk
+import "src/observe.hydro" as ob
+import "src/invariants.hydro" as inv
+import "src/service.hydro" as sv
+import "src/checkpoint.hydro" as ck
+import "src/coverage.hydro" as cov
+import "src/choice.hydro" as choice
+import "src/explore.hydro" as exp
+
+export struct Callbacks
+	hook: u64
+	observer: u64
+	step: u64
+	snap: u64
+	wake: u64
+	deliver: u64
+end
+
+struct World
+	env: sv.GengarSimEnv
+	kernel: vk.GengarKernel
+	caps: [1]vk.GengarCapSlot
+	events: [64]vk.GengarEventSlot
+	heap: [64]u32
+	faults: [8]vk.GengarFaultScope
+	proc: pr.GengarProcess
+	pnodes: [4]pr.GengarProcNode
+	listeners: [1]pr.GengarProcListener
+	net: vn.GengarNetV2
+	links: [4]vn.GengarNetLink
+	pkts: [64]vn.GengarNetV2Pkt
+	payload: [1024]u8
+	storage: st.GengarStorageV2
+	entries: [64]st.GengarStorageV2Entry
+	fs: vfs.GengarFs
+	inodes: [32]vfs.GengarFsNode
+	clock: clk.GengarClockV2
+	cnodes: [4]clk.GengarClockV2Node
+	timers: [16]clk.GengarClockTimer
+	sched: sc.GengarScheduler
+	tasks: [8]sc.GengarTask
+	res: rs.GengarResources
+	rnodes: [4]rs.GengarResNode
+	allocs: [32]rs.GengarResAlloc
+	hooks: hk.GengarHookRegistry
+	hook_entries: [8]hk.GengarHookEntry
+	policies: [8]hk.GengarPolicy
+	obs: ob.GengarObserver
+	records: [2]ob.GengarObsRecord
+	inv: inv.GengarInvTracker
+	watches: [4]inv.GengarLivenessWatch
+	cov: cov.GengarCoverageV2
+	covcfg: cov.GengarCovV2Config
+	bits: [16]u64
+	cbs: Callbacks
+	app: u64
+	seed: u64
+	fault_mode: u32
+	obs_mode: u32
+	cov_mode: u32
+	cov_seen: u32
+	reenter: u32
+	obs_reenter: u32
+	bad: u32
+	delivered: u32
+	push: u32
+	order: u64
+	last_at: u64
+	last_link: u64
+	last_pkt: u64
+	hook_calls: u32
+	obs_calls: u32
+	cb_delivered: u32
+	idle_mode: u32
+end
+
+struct Suite
+	worlds: [4]World
+	blobs: [3][32768]u8
+	digest: u64
+end
+
+region text
+
+function check(ok: bool, code: i32): i32
+	allocations none
+	syscalls none
+	if ok then return 0 end
+	return code
+end
+
+function mix(h: u64, v: u64): u64
+	allocations none
+	syscalls none
+	return vt.hash_mix_u64(h, v)
+end
+
+function clear(w: *World)
+	allocations none
+	syscalls none
+	smem.zero(w as *u8, sizeof(World))
+end
+
+function setup(w: *World, seed: u64, cb: *const Callbacks, fault: u32, obs: u32, coverage: u32)
+	allocations none
+	syscalls none
+	clear(w)
+	w.cbs = cb[0]
+	w.seed = seed
+	w.fault_mode = fault
+	w.obs_mode = obs
+	w.cov_mode = coverage
+	vk.kernel_init(&w.kernel, &w.caps[0], 1, &w.events[0], &w.heap[0], 64, &w.faults[0], 8)
+	vk.kernel_set_step_dt(&w.kernel, 100)
+	pr.proc_init(&w.proc, &w.pnodes[0], 4, &w.listeners[0], 1, vt.CAP_KIND_PROCESS)
+	vn.net_v2_init(&w.net, &w.links[0], 4, &w.pkts[0], 64, &w.payload[0], 1024, 4, vt.CAP_KIND_NET)
+	st.storage_v2_init(&w.storage, &w.entries[0], 64)
+	vfs.fs_init(&w.fs, &w.inodes[0], 32, &w.storage)
+	clk.clock_v2_init(&w.clock, &w.cnodes[0], 4, &w.timers[0], 16)
+	sc.sched_init(&w.sched, &w.tasks[0], 8, vt.CAP_KIND_SCHEDULER)
+	rs.res_init(&w.res, &w.rnodes[0], 4, &w.allocs[0], 32, vt.CAP_KIND_RESOURCES)
+	hk.hooks_init(&w.hooks, &w.hook_entries[0], 8, &w.policies[0], 8, seed)
+	ob.obs_init(&w.obs, &w.records[0], 2, ob.OBS_MODE_RING)
+	inv.inv_init(&w.inv, &w.watches[0], 4)
+	w.covcfg.state_bits = &w.bits[0]
+	w.covcfg.trans_bits = &w.bits[4]
+	w.covcfg.op_bits = &w.bits[8]
+	w.covcfg.inv_bits = &w.bits[12]
+	w.covcfg.state_words = 4
+	w.covcfg.trans_words = 4
+	w.covcfg.op_words = 4
+	w.covcfg.inv_words = 4
+	if coverage ~= 0 then
+		local _rc: i32 = cov.cov_v2_init(&w.cov, &w.covcfg)
+	end
+	if obs == 0 then ob.obs_set_enabled(&w.obs, 0) end
+	sv.sim_env_init(&w.env, seed)
+	w.env.proc = &w.proc
+	w.env.net = &w.net
+	w.env.storage = &w.storage
+	w.env.clock = &w.clock
+	w.env.sched = &w.sched
+	w.env.res = &w.res
+	w.env.fs = &w.fs
+	w.env.hooks = &w.hooks
+	w.env.obs = &w.obs
+	w.env.inv = &w.inv
+	pr.proc_set_hooks(&w.proc, &w.hooks)
+	vn.net_v2_set_hooks(&w.net, &w.hooks)
+	st.storage_v2_set_hooks(&w.storage, &w.hooks)
+	vfs.fs_set_hooks(&w.fs, &w.hooks)
+	clk.clock_v2_set_hooks(&w.clock, &w.hooks)
+	sc.sched_set_hooks(&w.sched, &w.hooks)
+	rs.res_set_hooks(&w.res, &w.hooks)
+	if obs ~= 0 then
+		pr.proc_set_observer(&w.proc, &w.obs)
+		vn.net_v2_set_observer(&w.net, &w.obs)
+		st.storage_v2_set_observer(&w.storage, &w.obs)
+		vfs.fs_set_observer(&w.fs, &w.obs)
+		clk.clock_v2_set_observer(&w.clock, &w.obs)
+		sc.sched_set_observer(&w.sched, &w.obs)
+		rs.res_set_observer(&w.res, &w.obs)
+		hk.hooks_set_observer(&w.hooks, &w.obs)
+		inv.inv_set_observer(&w.inv, &w.obs)
+	end
+	local rc: i32 = vn.net_v2_config_link(&w.net, 0, 1, 10, 1000000000, 0, 0)
+	if rc ~= 0 then w.bad = 1 end
+	rc = vn.net_v2_config_link(&w.net, 1, 0, 12, 1000000000, 0, 0)
+	if rc ~= 0 then w.bad = 1 end
+	rc = vn.net_v2_config_link(&w.net, 0, 2, 15, 1000000000, 0, 0)
+	if rc ~= 0 then w.bad = 1 end
+	local r: u32 = 0
+	while r < 4 do
+		rc = rs.res_set_limits(&w.res, r, 1024, 16, 16)
+		if rc ~= 0 then w.bad = 1 end
+		r += 1
+	end
+end
+
+function attach(w: *World)
+	allocations none
+	syscalls none
+	local d: vk.GengarCapDesc
+	vk.kernel_cap_desc_init(&d)
+	d.id = 42
+	d.kind = vt.CAP_KIND_CUSTOM
+	d.name_hash = 0x444F47464F4F44
+	d.user_ctx = w as u64
+	d.ops_mask = vt.GENGAR_CAP_OP_STEP | vt.GENGAR_CAP_OP_SNAP_HASH | vt.GENGAR_CAP_OP_NEXT_WAKEUP
+	d.step_fn = w.cbs.step
+	d.snap_hash_fn = w.cbs.snap
+	d.next_wakeup_fn = w.cbs.wake
+	local rc: i32 = vk.kernel_register_cap(&w.kernel, &d)
+	if rc ~= 0 then w.bad = 2 end
+end
+
+function policy(w: *World, id: u32, prio: i32, op: u32, action: u32, probability: u32, start: u32, stop: u32, flags: u32): i32
+	allocations none
+	syscalls none
+	local p: hk.GengarPolicy
+	smem.zero(&p as *u8, sizeof(hk.GengarPolicy))
+	p.policy_id = id
+	p.priority = prio
+	p.op_kind_filter = op
+	p.node_filter = vt.NODE_ALL
+	p.action = action
+	p.base_prob_pct = probability
+	p.start_step = start
+	p.end_step = stop
+	p.flags = flags
+	p.delay_ns = 7
+	p.dup_count = 1
+	p.redirect_node = 2
+	p.corrupt_xor_mask = 0x55
+	p.escalate_delta_pct = 25
+	p.max_prob_pct = 100
+	return hk.hooks_add_policy(&w.hooks, &p)
+end
+
+function fault_setup(w: *World)
+	allocations none
+	syscalls none
+	if w.fault_mode == 0 then return end
+	local rc: i32 = hk.hooks_register(&w.hooks, 1, 10, hk.OP_NET_SEND, 0, vt.NODE_ALL, w.cbs.hook, w as u64)
+	if rc ~= 0 then w.bad = 3 end
+end
+
+// The hook API's existing reentrancy error is -20 (REENTRANT), not -18 (BUSY).
+// Keep that evidence separate from the suite's BUSY classification for guarded mutations.
+function guarded(rc: i32): i32
+	allocations none
+	syscalls none
+	if rc == vt.GENGAR_ERR_REENTRANT then return vt.GENGAR_ERR_BUSY end
+	return rc
+end
+
+export function hook_cb(ctx: u64, req_raw: *const u8, rng_raw: *u8, dec_raw: *u8): i32
+	allocations none
+	syscalls none
+	local w: *World = ctx as *World
+	local req: *const hk.GengarOpReq = req_raw as *const hk.GengarOpReq
+	local d: *hk.GengarHookDecision = dec_raw as *hk.GengarHookDecision
+	local r: *vt.VaporRng = rng_raw as *vt.VaporRng
+	w.hook_calls += 1
+	if w.reenter ~= 0 then
+		local rc: i32 = hk.hooks_set_enabled(&w.hooks, 1, 0)
+		if rc ~= vt.GENGAR_ERR_REENTRANT or guarded(rc) ~= vt.GENGAR_ERR_BUSY then w.bad = 4 end
+		local p: hk.GengarPolicy
+		smem.zero(&p as *u8, sizeof(hk.GengarPolicy))
+		p.policy_id = 99
+		rc = hk.hooks_add_policy(&w.hooks, &p)
+		if rc ~= vt.GENGAR_ERR_REENTRANT or guarded(rc) ~= vt.GENGAR_ERR_BUSY then w.bad = 5 end
+		local x: hk.GengarHookDecision
+		rc = hk.hooks_eval(&w.hooks, req, &x)
+		if rc ~= vt.GENGAR_ERR_REENTRANT or guarded(rc) ~= vt.GENGAR_ERR_BUSY then w.bad = 6 end
+		if w.hooks.in_eval ~= 1 then w.bad = 7 end
+	end
+	if req.op_kind ~= hk.OP_NET_SEND then return 0 end
+	local pick: u32 = (vt.rng_next_u64(r) % 8) as u32
+	if w.fault_mode == 2 then pick = (req.op_id % 8) as u32 end
+	if pick == 1 then d.action = hk.DECISION_DELAY; d.delay_ns = 9
+	elseif pick == 2 then d.action = hk.DECISION_DROP
+	elseif pick == 3 then d.action = hk.DECISION_DUPLICATE; d.dup_count = 1
+	elseif pick == 4 then d.action = hk.DECISION_CORRUPT; d.corrupt_xor_mask = 0xA5
+	elseif pick == 5 then d.action = hk.DECISION_STALL
+	elseif pick == 6 then d.action = hk.DECISION_REDIRECT; d.redirect_node = 2
+	elseif pick == 7 then d.flags = hk.DEC_MOD_DELAY | hk.DEC_MOD_CORRUPT; d.delay_ns = 3; d.corrupt_xor_mask = 0x33
+	end
+	return 0
+end
+
+export function observer_cb(ctx: u64, rec_raw: *const u8): i32
+	allocations none
+	syscalls none
+	local w: *World = ctx as *World
+	local rec: *const ob.GengarObsRecord = rec_raw as *const ob.GengarObsRecord
+	w.obs_calls += 1
+	if rec.kind > ob.OBS_KIND_CUSTOM then w.bad = 8 end
+	if w.obs_reenter ~= 0 then
+		local n: u64 = w.obs.total_emitted
+		ob.obs_emit(&w.obs, 0, 0, ob.OBS_KIND_CUSTOM, 0, 0, 0, 0, 0, 0, 0)
+		if w.obs.total_emitted ~= n or w.obs.in_emit ~= 1 then w.bad = 9 end
+		local rc: i32 = hk.hooks_set_enabled(&w.hooks, 1, 0)
+		if rc ~= vt.GENGAR_ERR_REENTRANT or guarded(rc) ~= vt.GENGAR_ERR_BUSY then w.bad = 10 end
+	end
+	return 0
+end
+
+function packet_less(a: *const vn.GengarNetV2Pkt, b: *const vn.GengarNetV2Pkt): bool
+	allocations none
+	syscalls none
+	if a.deliver_at_ns ~= b.deliver_at_ns then return a.deliver_at_ns < b.deliver_at_ns end
+	if a.link_seq ~= b.link_seq then return a.link_seq < b.link_seq end
+	return a.pkt_seq < b.pkt_seq
+end
+
+function next_packet(w: *World, now: u64, dst: u32): i32
+	allocations none
+	syscalls none
+	local idx: i32 = -1
+	local i: u32 = 0
+	while i < w.net.pkt_cap do
+		local p: *vn.GengarNetV2Pkt = &w.pkts[i]
+		if (p.flags & vn.NET2_PKT_OCCUPIED) ~= 0 and p.deliver_at_ns <= now and (dst == vt.NODE_ALL or dst == p.dst_node) then
+			if idx < 0 then idx = i as i32
+			elseif packet_less(p, &w.pkts[idx as u32]) then idx = i as i32 end
+		end
+		i += 1
+	end
+	return idx
+end
+
+function record_packet(w: *World, p: *const vn.GengarNetV2Pkt)
+	allocations none
+	syscalls none
+	if w.delivered ~= 0 then
+		if p.deliver_at_ns < w.last_at then w.bad = 11 end
+		if p.deliver_at_ns == w.last_at and p.link_seq < w.last_link then w.bad = 12 end
+		if p.deliver_at_ns == w.last_at and p.link_seq == w.last_link and p.pkt_seq <= w.last_pkt then w.bad = 13 end
+	end
+	w.delivered += 1
+	w.last_at = p.deliver_at_ns
+	w.last_link = p.link_seq
+	w.last_pkt = p.pkt_seq
+	w.order = mix(w.order, p.deliver_at_ns)
+	w.order = mix(w.order, p.link_seq)
+	w.order = mix(w.order, p.pkt_seq)
+end
+
+export function deliver_cb(ctx: u64, packed: u64, data: *const u8, len: u32): i32
+	allocations none
+	syscalls none
+	local w: *World = ctx as *World
+	local dst: u32 = (packed & 0xFFFFFFFF) as u32
+	if dst > 2 then w.bad = 14 end
+	w.cb_delivered += 1
+	w.app = mix(w.app, packed)
+	if len > 0 then w.app = mix(w.app, vt.hash_bytes(data, len as usize)) end
+	return 0
+end
+
+function send(w: *World, i: u32): i32
+	allocations none
+	syscalls none
+	local b: [8]u8
+	local j: u32 = 0
+	while j < 8 do b[j] = ((w.seed as u32) + i + j) as u8; j += 1 end
+	local dst: u32 = 1
+	if (i & 1) ~= 0 then dst = 2 end
+	local rc: i32 = vn.net_v2_send(&w.net, 0, dst, &b[0], 8, w.env.now_ns)
+	if rc == vt.VAPOR_ERR_STALLED then return 0 end
+	return rc
+end
+
+function next_unseen(w: *World, now: u64, seen: *u8): i32
+	allocations none
+	syscalls none
+	local idx: i32 = -1
+	local i: u32 = 0
+	while i < w.net.pkt_cap do
+		local p: *vn.GengarNetV2Pkt = &w.pkts[i]
+		if seen[i] == 0 and (p.flags & vn.NET2_PKT_OCCUPIED) ~= 0 and p.deliver_at_ns <= now then
+			if idx < 0 then idx = i as i32
+			elseif packet_less(p, &w.pkts[idx as u32]) then idx = i as i32 end
+		end
+		i += 1
+	end
+	return idx
+end
+
+function network(w: *World, push: bool): i32
+	allocations none
+	syscalls none
+	if push then
+		local seen: [64]u8
+		smem.zero(&seen[0], 64)
+		local idx: i32 = next_unseen(w, w.env.now_ns, &seen[0])
+		while idx >= 0 do
+			record_packet(w, &w.pkts[idx as u32])
+			seen[idx as u32] = 1
+			idx = next_unseen(w, w.env.now_ns, &seen[0])
+		end
+		return vn.net_v2_deliver_due(&w.net, w.env.now_ns)
+	end
+	local src: u32 = 0
+	local n: u32 = 0
+	local data: [8]u8
+	local idx: i32 = next_packet(w, w.env.now_ns, vt.NODE_ALL)
+	while idx >= 0 do
+		local p: vn.GengarNetV2Pkt = w.pkts[idx as u32]
+		local rc: i32 = vn.net_v2_recv(&w.net, p.dst_node, w.env.now_ns, &src, &data[0], 8, &n)
+		if rc == vt.VAPOR_ERR_NOT_FOUND then break end
+		if rc ~= 0 then return rc end
+		if src ~= p.src_node or n ~= p.payload_len then w.bad = 15 end
+		record_packet(w, &p)
+		local packed: u64 = ((src as u64) << 32) | (p.dst_node as u64)
+		w.app = mix(w.app, packed)
+		w.app = mix(w.app, vt.hash_bytes(&data[0], n as usize))
+		idx = next_packet(w, w.env.now_ns, vt.NODE_ALL)
+	end
+	return 0
+end
+
+function work(w: *World, step: u32): i32
+	allocations none
+	syscalls none
+	sv.sim_env_set_time(&w.env, (step as u64) * 100, step)
+	w.clock.cur_step = step
+	w.sched.cur_step = step
+	w.net.cur_step = step
+	w.storage.cur_step = step
+	w.fs.cur_step = step
+	w.res.cur_step = step
+	w.proc.cur_step = step
+	if step == 0 then
+		local rc: i32 = sc.sched_spawn(&w.sched, 1, 0, 0, 0)
+		if rc ~= 0 then return 201 + (0 - rc) end
+		rc = sc.sched_spawn(&w.sched, 2, 0, 1, 0)
+		if rc ~= 0 then return 220 + (0 - rc) end
+		rc = clk.clock_v2_set_mono_drift(&w.clock, 0, 1000)
+		if rc ~= 0 then return 240 + (0 - rc) end
+		rc = clk.clock_v2_set_wall_drift(&w.clock, 0, -500)
+		if rc ~= 0 then return 260 + (0 - rc) end
+	end
+	if step == 2 then
+		local rc: i32 = clk.clock_v2_wall_jump(&w.clock, 0, 37)
+		if rc ~= 0 then return 280 + (0 - rc) end
+	end
+	if (step & 3) == 0 then
+		local rc: i32 = clk.clock_v2_timer_set(&w.clock, 0, step + 1, clk.CLK_DOMAIN_CAUSAL, w.env.now_ns + 150, step as u64)
+		if rc ~= 0 then return 300 + (0 - rc) end
+	end
+	local now: u64 = 0
+	local rc: i32 = clk.clock_v2_mono_ns(&w.clock, 0, &now)
+	if rc ~= 0 then return 320 + (0 - rc) end
+	w.app = mix(w.app, now)
+	rc = clk.clock_v2_wall_ns(&w.clock, 0, &now)
+	if rc ~= 0 then return 340 + (0 - rc) end
+	w.app = mix(w.app, now)
+	local timer: clk.GengarClockTimer
+	local trc: i32 = clk.clock_v2_poll_timer(&w.clock, &timer)
+	if trc == 0 then w.app = mix(w.app, timer.timer_id as u64)
+	elseif trc ~= vt.GENGAR_ERR_NOT_READY then return 360 + (0 - trc) end
+	local tid: u32 = (step & 1) + 1
+	rc = sc.sched_yield(&w.sched, tid, w.env.now_ns)
+	if rc ~= 0 then return 380 + (0 - rc) end
+	rc = send(w, step)
+	if rc ~= 0 then return 400 + (0 - rc) end
+	return network(w, w.push ~= 0)
+end
+
+export function step_cb(kraw: *u8, craw: *u8, now: u64): i32
+	allocations none
+	syscalls none
+	local k: *vk.GengarKernel = kraw as *vk.GengarKernel
+	local c: *vk.GengarCapDesc = craw as *vk.GengarCapDesc
+	local w: *World = c.user_ctx as *World
+	if now ~= (k.cur_step as u64) * 100 then return 20 end
+	if w.idle_mode ~= 0 and (k.cur_step % 4) ~= 0 then
+		return 0
+	end
+	local rc: i32 = work(w, k.cur_step)
+	if rc ~= 0 then return rc end
+	if w.cov_mode ~= 0 then
+		if cov.cov_v2_record_state(&w.cov, w.app) then w.cov_seen += 100 end
+		if cov.cov_v2_record_transition(&w.cov, k.cur_step, k.cur_step + 1, w.app) then w.cov_seen += 100 end
+		if cov.cov_v2_record_op(&w.cov, hk.OP_NET_SEND, 0, 0, rc) then w.cov_seen += 100 end
+	end
+	return 0
+end
+
+export function snap_cb(kraw: *u8, craw: *u8): u64
+	allocations none
+	syscalls none
+	local c: *vk.GengarCapDesc = craw as *vk.GengarCapDesc
+	local w: *World = c.user_ctx as *World
+	local h: u64 = sv.sim_env_snap_hash(&w.env)
+	h = mix(h, w.app)
+	return mix(h, w.order)
+end
+
+export function wake_cb(kraw: *u8, craw: *u8, now: u64): u64
+	allocations none
+	syscalls none
+	local c: *vk.GengarCapDesc = craw as *vk.GengarCapDesc
+	local w: *World = c.user_ctx as *World
+	if w.idle_mode ~= 0 then
+		if (now % 400) == 0 then return now end
+		return ((now / 400) + 1) * 400
+	end
+	// Dense workload has application work at every step.
+	return now
+end
+
+function kernel_run(w: *World, event: bool, steps: u32): i32
+	allocations none
+	syscalls none
+	vk.kernel_set_event_driven(&w.kernel, event)
+	local rc: i32 = vk.kernel_reset(&w.kernel, w.seed)
+	if rc ~= 0 then return rc end
+	rc = vk.kernel_run_until(&w.kernel, steps, 0, 0, 0)
+	if rc ~= 0 then return rc end
+	local result: vt.VaporResult
+	rc = vk.kernel_finalize(&w.kernel, &result)
+	if rc ~= 0 then return rc end
+	if w.kernel.state == vk.GENGAR_STATE_FAILED then
+		if w.kernel.fail_inv_code > 0 then return w.kernel.fail_inv_code end
+		return 180 - w.kernel.fail_inv_code
+	end
+	return 0
+end
+
+function harness1(s: *Suite, cb: *const Callbacks, seeds: u32, steps: u32): i32
+	allocations none
+	syscalls none
+	local seed: u32 = 0
+	while seed < seeds do
+		local a: *World = &s.worlds[0]
+		local b: *World = &s.worlds[1]
+		setup(a, seed as u64 + 1, cb, 2, 0, 0)
+		setup(b, seed as u64 + 1, cb, 2, 1, 0)
+		b.push = 1
+		vn.net_v2_set_deliver_cb(&b.net, cb.deliver, b as u64)
+		fault_setup(a); fault_setup(b)
+		attach(a); attach(b)
+		local rc: i32 = kernel_run(a, false, steps)
+		if rc ~= 0 then return rc end
+		rc = kernel_run(b, true, steps)
+		if rc ~= 0 then return rc end
+		if a.bad ~= 0 or b.bad ~= 0 then return 103 end
+		if sv.sim_env_snap_hash(&a.env) ~= sv.sim_env_snap_hash(&b.env) then
+			if vn.net_v2_snap_hash(&a.net) ~= vn.net_v2_snap_hash(&b.net) then return 143 end
+			if clk.clock_v2_snap_hash(&a.clock) ~= clk.clock_v2_snap_hash(&b.clock) then
+				if a.clock.causal_now_ns ~= b.clock.causal_now_ns then return 148 end
+				if a.clock.nodes[0].last_mono_ns ~= b.clock.nodes[0].last_mono_ns then return 149 end
+				if a.clock.nodes[0].wall_jump_ns ~= b.clock.nodes[0].wall_jump_ns then return 150 end
+				return 144
+			end
+			if sc.sched_snap_hash(&a.sched) ~= sc.sched_snap_hash(&b.sched) then return 145 end
+			if pr.proc_snap_hash(&a.proc) ~= pr.proc_snap_hash(&b.proc) then return 146 end
+			return 147
+		end
+		if a.kernel.trace_hash ~= b.kernel.trace_hash then return 140 end
+		if a.kernel.now_ns ~= b.kernel.now_ns then return 141 end
+		if a.app ~= b.app then return 142 end
+		if a.order ~= b.order or a.delivered ~= b.delivered then return 105 end
+		if a.delivered == 0 or b.cb_delivered ~= b.delivered then return 108 end
+		if b.obs.truncated == 0 or b.obs.dropped_count == 0 then return 106 end
+		s.digest = mix(s.digest, a.kernel.trace_hash)
+		s.digest = mix(s.digest, a.app)
+		s.digest = mix(s.digest, a.order)
+		setup(b, seed as u64 + 1, cb, 2, 0, 1)
+		fault_setup(b); attach(b)
+		rc = kernel_run(b, false, steps)
+		if rc ~= 0 then return rc end
+		if a.kernel.trace_hash ~= b.kernel.trace_hash or a.app ~= b.app then return 107 end
+		if b.cov_mode == 0 then return 153 end
+		if b.cov.state_words ~= 4 then return 154 end
+		if b.cov_seen == 0 then return 156 end
+		if b.cov.total_samples == 0 then return 155 end
+		if b.cov.unique_states == 0 then return 151 end
+		if b.cov.unique_ops == 0 then return 152 end
+		// Sparse workload: exercise genuine event-driven idle-skipping
+		setup(a, seed as u64 + 101, cb, 2, 0, 0)
+		setup(b, seed as u64 + 101, cb, 2, 0, 0)
+		a.idle_mode = 1
+		b.idle_mode = 1
+		fault_setup(a); fault_setup(b)
+		attach(a); attach(b)
+		rc = kernel_run(a, false, steps)
+		if rc ~= 0 then return rc end
+		rc = kernel_run(b, true, steps)
+		if rc ~= 0 then return rc end
+		if b.kernel.idle_steps_skipped == 0 then return 109 end
+		if a.kernel.trace_hash ~= b.kernel.trace_hash or a.kernel.now_ns ~= b.kernel.now_ns or a.app ~= b.app then return 110 end
+		s.digest = mix(s.digest, b.kernel.idle_steps_skipped)
+		seed += 1
+	end
+	return 0
+end
+
+function episode(w: *World, start: u32, stop: u32): i32
+	allocations none
+	syscalls none
+	local step: u32 = start
+	while step < stop do
+		sv.sim_env_set_time(&w.env, (step as u64) * 100, step)
+		if step == 0 then
+			local rc: i32 = vfs.fs_mkdir(&w.fs, 0, 0, 11, w.env.now_ns, &w.tasks[0].task_id)
+			if rc ~= 0 then return rc end
+			rc = vfs.fs_open(&w.fs, 0, w.tasks[0].task_id, 22, 1, w.env.now_ns, &w.tasks[1].task_id)
+			if rc ~= 0 then return rc end
+			rc = vfs.fs_write(&w.fs, 0, w.tasks[1].task_id, 0x1234, 8, w.env.now_ns)
+			if rc ~= 0 then return rc end
+			rc = vfs.fs_sync(&w.fs, 0, w.tasks[1].task_id, w.env.now_ns)
+			if rc ~= 0 then return rc end
+			rc = sc.sched_spawn(&w.sched, 1, 0, 0, 0)
+			if rc ~= 0 then return rc end
+			rc = clk.clock_v2_timer_set(&w.clock, 0, 1, clk.CLK_DOMAIN_CAUSAL, 900, 0)
+			if rc ~= 0 then return rc end
+		end
+		if step == 1 then
+			local rc: i32 = vfs.fs_write(&w.fs, 0, w.tasks[1].task_id, 0x5678, 8, w.env.now_ns)
+			if rc ~= 0 then return rc end
+			local fd: u32 = 0
+			rc = rs.res_fd_open(&w.res, 0, w.env.now_ns, &fd)
+			if rc ~= 0 then return rc end
+			local aid: u64 = 0
+			rc = rs.res_alloc(&w.res, 0, 32, w.env.now_ns, &aid)
+			if rc ~= 0 then return rc end
+			rc = pr.proc_io_begin(&w.proc, 0)
+			if rc ~= 0 then return rc end
+		end
+		if step == 2 then
+			local rc: i32 = sv.sim_env_crash_node(&w.env, 3, w.env.now_ns)
+			if rc ~= 0 then return rc end
+		end
+		if step == 3 then
+			local rc: i32 = sc.sched_yield(&w.sched, 1, w.env.now_ns)
+			if rc ~= 0 then return rc end
+		end
+		if (step & 1) == 0 then
+			local rc: i32 = send(w, step)
+			if rc ~= 0 then return rc end
+		end
+		if step >= 5 then
+			local rc: i32 = network(w, false)
+			if rc ~= 0 then return rc end
+		end
+		w.app = mix(w.app, step as u64)
+		step += 1
+	end
+	return 0
+end
+
+function harness2(s: *Suite, cb: *const Callbacks, seeds: u32, steps: u32): i32
+	allocations none
+	syscalls none
+	local seed: u32 = 0
+	while seed < seeds do
+		local a: *World = &s.worlds[0]
+		local b: *World = &s.worlds[1]
+		local c: *World = &s.worlds[2]
+		local d: *World = &s.worlds[3]
+		setup(a, seed as u64 + 1, cb, 0, 0, 0)
+		setup(b, seed as u64 + 1, cb, 0, 0, 0)
+		setup(c, seed as u64 + 1, cb, 0, 0, 0)
+		setup(d, seed as u64 + 1, cb, 0, 0, 0)
+		local rc: i32 = hk.hooks_register(&a.hooks, 1, 0, hk.OP_NET_RECV, 0, vt.NODE_ALL, cb.hook, a as u64)
+		if rc ~= 0 then return 201 end
+		rc = hk.hooks_register(&b.hooks, 1, 0, hk.OP_NET_RECV, 0, vt.NODE_ALL, cb.hook, b as u64)
+		if rc ~= 0 then return 202 end
+		rc = hk.hooks_register(&c.hooks, 1, 0, hk.OP_NET_RECV, 0, vt.NODE_ALL, cb.hook, c as u64)
+		if rc ~= 0 then return 203 end
+		rc = hk.hooks_register(&d.hooks, 1, 0, hk.OP_NET_RECV, 0, vt.NODE_ALL, cb.hook, d as u64)
+		if rc ~= 0 then return 204 end
+		local k: u32 = (seed % 3) + 3
+		if k >= steps then k = steps - 1 end
+		rc = episode(a, 0, k)
+		if rc ~= 0 then return 205 end
+		local n: usize = 0
+		local m: usize = 0
+		rc = ck.ckpt_env_size(&a.env, &n)
+		if rc ~= 0 or n > 32768 then return 206 end
+		rc = ck.ckpt_env_save(&a.env, &s.blobs[0][0], 32768, &n)
+		if rc ~= 0 or n < 4 then return 207 end
+		if s.blobs[0][0] ~= 71 or s.blobs[0][1] ~= 67 or s.blobs[0][2] ~= 75 or s.blobs[0][3] ~= 80 then return 208 end
+		rc = episode(b, 0, k)
+		if rc ~= 0 then return 209 end
+		rc = ck.ckpt_env_save(&b.env, &s.blobs[1][0], 32768, &m)
+		if rc ~= 0 or n ~= m or not smem.eq(&s.blobs[0][0], &s.blobs[1][0], n) then return 210 end
+		rc = ck.ckpt_env_load(&c.env, &s.blobs[0][0], n)
+		if rc ~= 0 then return 211 end
+		rc = ck.ckpt_env_fork(&a.env, &d.env, &s.blobs[2][0], 32768)
+		if rc ~= 0 then return 212 end
+		c.app = a.app
+		d.app = a.app
+		if (c as u64) == (a as u64) or (&c.payload[0] as u64) == (&a.payload[0] as u64) then return 213 end
+		if a.net.pkt_in_flight == 0 or c.net.pkt_in_flight == 0 then return 214 end
+		if a.clock.timers[0].active == 0 or c.clock.timers[0].active == 0 then return 215 end
+		if a.storage.entries[0].flags == 0 or c.storage.entries[0].flags == 0 then return 216 end
+		if a.fs.inodes[1].open_count == 0 or c.fs.inodes[1].open_count == 0 then return 217 end
+		if a.hooks.hook_count == 0 or c.hooks.hook_count == 0 then return 218 end
+		if not pr.proc_is_crashed(&c.proc, 3) then return 219 end
+		local baseline: u64 = sv.sim_env_snap_hash(&a.env)
+		if baseline ~= sv.sim_env_snap_hash(&c.env) then return 220 end
+		if baseline ~= sv.sim_env_snap_hash(&d.env) then return 232 end
+		rc = episode(a, k, steps)
+		if rc ~= 0 then return 221 end
+		rc = episode(b, k, steps)
+		if rc ~= 0 then return 222 end
+		rc = episode(c, k, steps)
+		if rc ~= 0 then return 223 end
+		local a_after: u64 = sv.sim_env_snap_hash(&a.env)
+		if a_after ~= sv.sim_env_snap_hash(&c.env) then return 230 end
+		if a.app ~= c.app then return 231 end
+		if a_after ~= sv.sim_env_snap_hash(&b.env) then return 225 end
+		rc = sv.sim_env_crash_node(&d.env, 1, d.env.now_ns)
+		if rc ~= 0 then return 226 end
+		local fault: u64 = sv.sim_env_snap_hash(&d.env)
+		if fault == baseline then return 227 end
+		if sv.sim_env_snap_hash(&a.env) ~= a_after then return 233 end
+		if sv.sim_env_snap_hash(&b.env) ~= a_after then return 228 end
+		if d.bad ~= 0 or c.bad ~= 0 then return 229 end
+		s.digest = mix(s.digest, a_after)
+		s.digest = mix(s.digest, fault)
+		seed += 1
+	end
+	return 0
+end
+
+function fs_tree(w: *World): i32
+	allocations none
+	syscalls none
+	local i: u32 = 0
+	while i < w.fs.inode_cap do
+		local n: *vfs.GengarFsNode = &w.inodes[i]
+		if (n.flags & vfs.FS_FLAG_ACTIVE) ~= 0 then
+			local p: u32 = n.parent_id
+			local seen: u32 = 0
+			while p ~= 0 do
+				if seen >= w.fs.inode_cap then return 301 end
+				seen += 1
+				if p == n.inode_id then return 302 end
+				local j: u32 = 0
+				local found: bool = false
+				while j < w.fs.inode_cap do
+					local q: *vfs.GengarFsNode = &w.inodes[j]
+					if q.inode_id == p and q.node_id == n.node_id and (q.flags & vfs.FS_FLAG_ACTIVE) ~= 0 and q.kind == vfs.FS_KIND_DIR then
+						p = q.parent_id
+						found = true
+						break
+					end
+					j += 1
+				end
+				if not found then return 303 end
+			end
+		end
+		i += 1
+	end
+	if w.storage.used_bytes > w.storage.capacity_bytes then return 304 end
+	return 0
+end
+
+function fs_fingerprint(w: *World): u64
+	allocations none
+	syscalls none
+	return vfs.fs_snap_hash(&w.fs)
+end
+
+function harness3(s: *Suite, cb: *const Callbacks, seeds: u32): i32
+	allocations none
+	syscalls none
+	local seed: u32 = 0
+	while seed < seeds do
+		local pol: u32 = 0
+		while pol < 3 do
+			local w: *World = &s.worlds[0]
+			setup(w, seed as u64 + 1, cb, 0, 0, 0)
+			local rc: i32 = st.storage_v2_set_policy(&w.storage, pol, 4096)
+			if rc ~= 0 then return 305 end
+			local dir: u32 = 0
+			local file: u32 = 0
+			local temp: u32 = 0
+			local now: u64 = 1
+			rc = vfs.fs_mkdir(&w.fs, 0, 0, 10, now, &dir)
+			if rc ~= 0 then return 306 end
+			rc = vfs.fs_open(&w.fs, 0, dir, 20, 1, now, &file)
+			if rc ~= 0 then return 307 end
+			rc = vfs.fs_write(&w.fs, 0, file, 0x12345678, 8, now)
+			if rc ~= 0 then return 308 end
+			rc = vfs.fs_sync(&w.fs, 0, file, now)
+			if rc ~= 0 then return 309 end
+			local point: u32 = 1
+			while point <= 4 do
+				rc = vfs.fs_open(&w.fs, 0, dir, 30 + point as u64, 1, now, &temp)
+				if rc ~= 0 then return 170 - rc end
+				rc = vfs.fs_truncate(&w.fs, 0, temp, 3, now)
+				if rc ~= 0 then return 311 end
+				rc = vfs.fs_write(&w.fs, 0, temp, (seed + point) as u64, 8, now)
+				if rc ~= 0 then return 312 end
+				rc = vfs.fs_rename(&w.fs, 0, dir, 30 + point as u64, dir, 40 + point as u64, now)
+				if rc ~= 0 then return 313 end
+				rc = vfs.fs_unlink(&w.fs, 0, dir, 40 + point as u64, now)
+				if rc ~= 0 then return 314 end
+				rc = vfs.fs_close(&w.fs, 0, temp)
+				if rc ~= 0 then return 315 end
+				local fd: u32 = 0
+				rc = rs.res_fd_open(&w.res, 0, now, &fd)
+				if rc ~= 0 then return 316 end
+				local aid: u64 = 0
+				rc = rs.res_alloc(&w.res, 0, 16, now, &aid)
+				if rc ~= 0 then return 317 end
+				rc = vfs.fs_open(&w.fs, 0, dir, 50 + point as u64, 1, now, &temp)
+				if rc ~= 0 then return 190 - rc end
+				rc = st.storage_v2_arm_crash_point(&w.storage, 0, point, 0)
+				if rc ~= 0 then return 318 end
+				local wrc: i32 = vfs.fs_write(&w.fs, 0, temp, (seed + point) as u64, 8, now)
+				if point < 4 then
+					if wrc ~= vt.VAPOR_ERR_CRASHED then return 320 end
+				else
+					if wrc ~= 0 then return 320 end
+					local src: i32 = vfs.fs_sync(&w.fs, 0, temp, now)
+					if src ~= vt.VAPOR_ERR_CRASHED then return 321 end
+				end
+				rc = sv.sim_env_crash_node(&w.env, 0, now)
+				if rc ~= 0 then return 322 end
+				if w.res.nodes[0].mem_used > w.res.nodes[0].mem_limit or w.res.nodes[0].fd_used > w.res.nodes[0].fd_limit then return 323 end
+				if rs.res_is_clean(&w.res, 0) == 0 then return 324 end
+				if fs_tree(w) ~= 0 then return 325 end
+				local v: u64 = 0
+				local n: u32 = 0
+				if not st.storage_v2_has_durable(&w.storage, 0, 0x4653444100000000 | (file as u64), &v, &n) then return 326 end
+				if v ~= 0x12345678 or n ~= 8 then return 327 end
+				local hash: u64 = fs_fingerprint(w)
+				rc = sv.sim_env_restart_node(&w.env, 0, now + 1)
+				if rc ~= 0 then return 328 end
+				rc = sv.sim_env_crash_node(&w.env, 0, now + 2)
+				if rc ~= 0 then return 329 end
+				if hash ~= fs_fingerprint(w) then return 330 end
+				rc = sv.sim_env_restart_node(&w.env, 0, now + 3)
+				if rc ~= 0 then return 331 end
+				rc = vfs.fs_open(&w.fs, 0, dir, 20, 0, now + 4, &file)
+				if rc ~= 0 then return 332 end
+				rc = vfs.fs_read(&w.fs, 0, file, now + 4, &v, &n)
+				if rc ~= 0 or v ~= 0x12345678 or n ~= 8 then return 333 end
+				local cycle: i32 = vfs.fs_rename(&w.fs, 0, 0, 10, dir, 99, now + 4)
+				if cycle ~= vt.VAPOR_ERR_INVAL then return 334 end
+				rc = vfs.fs_close(&w.fs, 0, file)
+				if rc ~= 0 then return 335 end
+				s.digest = mix(s.digest, hash)
+				now += 10
+				point += 1
+			end
+			pol += 1
+		end
+		seed += 1
+	end
+	return 0
+end
+
+function harness4(s: *Suite, cb: *const Callbacks, seeds: u32, steps: u32): i32
+	allocations none
+	syscalls none
+	local seed: u32 = 0
+	while seed < seeds do
+		local w: *World = &s.worlds[0]
+		setup(w, seed as u64 + 1, cb, 2, 1, 0)
+		w.reenter = 1
+		w.obs_reenter = 1
+		ob.obs_set_callback(&w.obs, cb.observer, w as u64)
+		local rc: i32 = hk.hooks_register(&w.hooks, 1, 10, 0, 0, vt.NODE_ALL, cb.hook, w as u64)
+		if rc ~= 0 then return 401 end
+		rc = hk.hooks_register(&w.hooks, 2, 10, hk.OP_NET_SEND, 0, vt.NODE_ALL, cb.hook, w as u64)
+		if rc ~= 0 then return 402 end
+		rc = policy(w, 20, 20, hk.OP_NET_SEND, hk.DECISION_DELAY, 20, 0, 4, hk.POLICY_FLAG_ESCALATE)
+		if rc ~= 0 then return 403 end
+		rc = policy(w, 21, 30, hk.OP_NET_RECV, hk.DECISION_CORRUPT, 100, 0, 0, 0)
+		if rc ~= 0 then return 404 end
+		local ops: [9]u32
+		ops[0] = hk.OP_NET_SEND; ops[1] = hk.OP_NET_RECV; ops[2] = hk.OP_STORAGE_WRITE; ops[3] = hk.OP_TIME_TIMER_SET
+		ops[4] = hk.OP_PROC_CRASH; ops[5] = hk.OP_RES_ALLOC; ops[6] = hk.OP_SCHED_YIELD; ops[7] = hk.OP_FS_OPEN; ops[8] = hk.OP_DISC_REGISTER
+		local step: u32 = 0
+		while step < steps do
+			hk.hooks_step(&w.hooks, step)
+			local req: hk.GengarOpReq
+			local dec: hk.GengarHookDecision
+			smem.zero(&req as *u8, sizeof(hk.GengarOpReq))
+			req.op_id = hk.hooks_next_op_id(&w.hooks)
+			req.op_kind = ops[step % 9]
+			req.node_id = 0
+			req.peer_node = vt.NODE_ALL
+			req.now_ns = step as u64
+			rc = hk.hooks_eval(&w.hooks, &req, &dec)
+			if rc ~= 0 then return 405 end
+			if not hk.hook_decision_is_legal(req.op_kind, dec.action) then return 406 end
+			local legal: u32 = hk.hook_legal_decisions(req.op_kind)
+			if (legal & ((1 as u32) << dec.action)) == 0 then return 407 end
+			if w.hooks.in_eval ~= 0 or w.obs.in_emit ~= 0 or w.bad ~= 0 then return 408 end
+			if req.op_kind == hk.OP_NET_SEND and dec.action == hk.DECISION_DELAY and (dec.flags & hk.DEC_MOD_DELAY) == 0 then return 409 end
+			step += 1
+		end
+		if w.hook_calls == 0 or w.obs_calls == 0 then return 416 end
+		s.digest = mix(s.digest, w.hook_calls as u64)
+		s.digest = mix(s.digest, w.obs_calls as u64)
+		rc = policy(w, 22, 0, hk.OP_NET_SEND, hk.DECISION_PASS, 100, 0, 0, hk.POLICY_FLAG_IMMUNITY)
+		if rc ~= 0 then return 410 end
+		local req: hk.GengarOpReq
+		local dec: hk.GengarHookDecision
+		smem.zero(&req as *u8, sizeof(hk.GengarOpReq))
+		req.op_kind = hk.OP_NET_SEND
+		rc = hk.hooks_eval(&w.hooks, &req, &dec)
+		if rc ~= 0 or dec.action ~= hk.DECISION_PASS then return 411 end
+		local cured: u32 = hk.hooks_cure_policies(&w.hooks, vt.CAP_ID_ALL, vt.NODE_ALL)
+		if cured ~= 2 then return 412 end
+		hk.hooks_reset(&w.hooks, w.seed)
+		if w.hooks.active_hooks ~= 2 or w.hooks.eval_count ~= 0 or w.hooks.fault_decisions ~= 0 or w.hooks.in_eval ~= 0 or w.obs.in_emit ~= 0 then return 413 end
+		hk.hooks_clear_policies(&w.hooks)
+		if w.hooks.active_policies ~= 0 then return 415 end
+		if inv.inv_check_liveness(&w.inv, 0, 0) ~= inv.INV_NONE then return 414 end
+		seed += 1
+	end
+	return 0
+end
+
+function hex(v: u8): u8
+	allocations none
+	syscalls none
+	if v < 10 then return 48 + v end
+	return 55 + v
+end
+
+export function dogfood_run(argc: u64, argv: u64, cb: *const Callbacks, arena: *u8, out: *u8): i32
+	allocations none
+	syscalls none
+	local deep: bool = false
+	if argc > 1 then
+		local av: *u64 = argv as *u64
+		local arg: *u8 = av[1] as *u8
+		if arg[0] ~= 45 or arg[1] ~= 45 or arg[2] ~= 100 or arg[3] ~= 101 or arg[4] ~= 101 or arg[5] ~= 112 or arg[6] ~= 0 then return 2 end
+		deep = true
+	end
+	local seeds: u32 = 16
+	local steps: u32 = 32
+	if deep then seeds = 128; steps = 256 end
+	local s: *Suite = arena as *Suite
+	s.digest = 0x444F47464F4F4431
+	local rc: i32 = harness1(s, cb, seeds, steps)
+	if rc ~= 0 then return rc end
+	rc = harness2(s, cb, seeds, steps)
+	if rc ~= 0 then return rc end
+	rc = harness3(s, cb, seeds)
+	if rc ~= 0 then return rc end
+	rc = harness4(s, cb, seeds, steps)
+	if rc ~= 0 then return rc end
+	local h: u64 = s.digest
+	h = mix(h, seeds as u64)
+	h = mix(h, steps as u64)
+	local i: u32 = 0
+	while i < 16 do
+		out[i] = hex(((h >> ((15 - i) * 4) as u64) & 15) as u8)
+		i += 1
+	end
+	return 0
+end
+
+end

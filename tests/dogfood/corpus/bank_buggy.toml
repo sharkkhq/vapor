@@ -1,0 +1,29 @@
+# Gengar Scenario (v2)
+[gengar]
+schema_version = 2
+sim_version = 2
+name = "bank"
+seed = 42
+seeds = 1
+steps = 6
+step_ms = 1
+shrink = false
+
+[[move]]
+at_step = 2
+name = "Smokescreen"
+target = 0
+intensity = 40
+move_seed = 43
+
+[[move]]
+at_step = 3
+name = "ConfuseRay"
+target = 0
+move_seed = 44
+
+[[move]]
+at_step = 5
+name = "TrickRoom"
+target = 0
+move_seed = 46

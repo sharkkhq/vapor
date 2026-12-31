@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# *_buggy.ggr must reproduce a failure; *_fixed.ggr must pass. Other names
-# use replay's model detection and may describe either outcome.
+# *_buggy.ggr must reproduce a failure on --model buggy AND pass on --model fixed;
+# *_fixed.ggr must pass on --model fixed. Other names use replay's model detection.
 set -euo pipefail
 
 BUILD_DIR="${1:-build}"
 CORPUS_DIR="${2:-tests/dogfood/corpus}"
 case "$(uname -m)" in
-    aarch64|arm64) native=("$BUILD_DIR/vapor_arm64"); other=(qemu-x86_64 "$BUILD_DIR/vapor_x64") ;;
-    x86_64|amd64)  native=("$BUILD_DIR/vapor_x64"); other=(qemu-aarch64 "$BUILD_DIR/vapor_arm64") ;;
+    aarch64|arm64) native=("$BUILD_DIR/vapor_arm64"); other=("${QEMU_X64:-qemu-x86_64}" "$BUILD_DIR/vapor_x64") ;;
+    x86_64|amd64)  native=("$BUILD_DIR/vapor_x64"); other=("${QEMU_A64:-qemu-aarch64}" "$BUILD_DIR/vapor_arm64") ;;
     *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 
@@ -30,8 +30,8 @@ compare() {
 shopt -s nullglob dotglob
 tomls=("$CORPUS_DIR"/*.toml)
 replays=("$CORPUS_DIR"/*.ggr)
-if (( ${#tomls[@]} + ${#replays[@]} == 0 )); then
-    echo "No dogfood artifacts in $CORPUS_DIR" >&2
+if (( ${#tomls[@]} == 0 || ${#replays[@]} == 0 )); then
+    echo "Expected both *.toml and *.ggr artifacts in $CORPUS_DIR (found ${#tomls[@]} toml, ${#replays[@]} ggr)" >&2
     exit 1
 fi
 for file in "${tomls[@]}"; do
@@ -39,9 +39,16 @@ for file in "${tomls[@]}"; do
 done
 for file in "${replays[@]}"; do
     case "$file" in
-        *_buggy.ggr) compare 1 replay "$file" --model buggy ;;
-        *_fixed.ggr) compare 0 replay "$file" --model fixed ;;
-        *) compare either replay "$file" ;;
+        *_buggy.ggr)
+            compare 1 replay "$file" --model buggy
+            compare 0 replay "$file" --model fixed
+            ;;
+        *_fixed.ggr)
+            compare 0 replay "$file" --model fixed
+            ;;
+        *)
+            compare either replay "$file"
+            ;;
     esac
     compare 0 explain "$file"
 done
