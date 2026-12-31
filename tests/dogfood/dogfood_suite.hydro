@@ -256,7 +256,14 @@ export function hook_cb(ctx: u64, req_raw: *const u8, rng_raw: *u8, dec_raw: *u8
 	local r: *vt.VaporRng = rng_raw as *vt.VaporRng
 	w.hook_calls += 1
 	if w.reenter ~= 0 then
-		local rc: i32 = hk.hooks_set_enabled(&w.hooks, 1, 0)
+		local prev_hooks: u32 = w.hooks.hook_count
+		local prev_pols: u32 = w.hooks.active_policies
+		local prev_step: u32 = w.hooks.cur_step
+		local prev_seed: u64 = w.hooks.master_seed
+		local eval_fn: u64 = w.hooks.hooks[0].eval_fn
+		local rc: i32 = hk.hooks_register(&w.hooks, 99, 5, 0, 0, vt.NODE_ALL, eval_fn, w as u64)
+		if rc ~= vt.GENGAR_ERR_REENTRANT or guarded(rc) ~= vt.GENGAR_ERR_BUSY or w.hooks.hook_count ~= prev_hooks then w.bad = 11 end
+		rc = hk.hooks_set_enabled(&w.hooks, 1, 0)
 		if rc ~= vt.GENGAR_ERR_REENTRANT or guarded(rc) ~= vt.GENGAR_ERR_BUSY then w.bad = 4 end
 		local p: hk.GengarPolicy
 		smem.zero(&p as *u8, sizeof(hk.GengarPolicy))
@@ -266,6 +273,13 @@ export function hook_cb(ctx: u64, req_raw: *const u8, rng_raw: *u8, dec_raw: *u8
 		local x: hk.GengarHookDecision
 		rc = hk.hooks_eval(&w.hooks, req, &x)
 		if rc ~= vt.GENGAR_ERR_REENTRANT or guarded(rc) ~= vt.GENGAR_ERR_BUSY then w.bad = 6 end
+		hk.hooks_clear_policies(&w.hooks)
+		if w.hooks.active_policies ~= prev_pols then w.bad = 12 end
+		if hk.hooks_cure_policies(&w.hooks, vt.CAP_ID_ALL, vt.NODE_ALL) ~= 0 or w.hooks.active_policies ~= prev_pols then w.bad = 13 end
+		hk.hooks_step(&w.hooks, prev_step + 77)
+		if w.hooks.cur_step ~= prev_step then w.bad = 14 end
+		hk.hooks_reset(&w.hooks, prev_seed ^ 0x55AA)
+		if w.hooks.master_seed ~= prev_seed then w.bad = 15 end
 		if w.hooks.in_eval ~= 1 then w.bad = 7 end
 	end
 	if req.op_kind ~= hk.OP_NET_SEND then return 0 end
@@ -295,6 +309,8 @@ export function observer_cb(ctx: u64, rec_raw: *const u8): i32
 		if w.obs.total_emitted ~= n or w.obs.in_emit ~= 1 then w.bad = 9 end
 		local rc: i32 = hk.hooks_set_enabled(&w.hooks, 1, 0)
 		if rc ~= vt.GENGAR_ERR_REENTRANT or guarded(rc) ~= vt.GENGAR_ERR_BUSY then w.bad = 10 end
+		rc = hk.hooks_register(&w.hooks, 98, 5, 0, 0, vt.NODE_ALL, w.hooks.hooks[0].eval_fn, w as u64)
+		if rc ~= vt.GENGAR_ERR_REENTRANT or guarded(rc) ~= vt.GENGAR_ERR_BUSY then w.bad = 16 end
 	end
 	return 0
 end

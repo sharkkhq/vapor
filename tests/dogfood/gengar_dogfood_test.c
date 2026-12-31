@@ -348,6 +348,13 @@ static void populate(destination_t *d, unsigned seed) {
     OK(gengar_kernel_init(&d->kernel, &bufs));
     OK(gengar_kernel_set_sim_version(&d->kernel, GENGAR_SIM_VERSION_GENGAR_V2));
     OK(gengar_kernel_reset(&d->kernel, seed));
+    gengar_event_t ev = { .cap_id = 1, .kind = VAPOR_EVENT_KIND_NET_DELIVER,
+        .src_node = 0, .dst_node = 1, .a0 = seed, .a1 = seed + 1 };
+    gengar_event_handle_t ev_handle = 0;
+    OK(gengar_kernel_schedule_event(&d->kernel, (uint64_t)(seed + 3) * 1000000ULL, &ev, &ev_handle));
+    for (unsigned s = 0; s < seed; ++s) OK(gengar_kernel_step(&d->kernel));
+    CHECK(d->kernel.now_ns > 0 && d->kernel.cur_step == seed &&
+          d->kernel.event_count == 1 && d->kernel.trace_hash != 0);
     d->cursor = seed;
     gengar_sim_env_init(&d->env, seed);
     gengar_sim_env_set_time(&d->env, seed * 1000000, seed);
@@ -466,8 +473,9 @@ static void state_formats(void) {
     OK(load(KERNEL, &dst, buf, n));
     CHECK(dst.cursor == src.cursor);
     CHECK(dst.kernel.trace_hash == src.kernel.trace_hash);
-    CHECK(dst.kernel.now_ns == src.kernel.now_ns);
-    CHECK(dst.kernel.cur_step == src.kernel.cur_step);
+    CHECK(dst.kernel.now_ns == src.kernel.now_ns && dst.kernel.now_ns > 0);
+    CHECK(dst.kernel.cur_step == src.kernel.cur_step && dst.kernel.cur_step > 0);
+    CHECK(dst.kernel.event_count == src.kernel.event_count && dst.kernel.event_count > 0);
     free(buf);
 
     OK(gengar_ckpt_env_size(&src.env, &cap));
