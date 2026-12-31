@@ -1586,6 +1586,301 @@ int32_t  gengar_ckpt_env_fork(const gengar_sim_env_t *src, gengar_sim_env_t *dst
 int32_t  gengar_shrink_v2(gengar_kernel_t *k, gengar_shrink_plan_t *plan, gengar_shrink_report_t *report);
 int32_t  gengar_shrink_verify_standalone(gengar_kernel_t *k, const gengar_shrink_plan_t *plan, uint8_t *toml_buf, size_t toml_cap, size_t *out_toml_len, gengar_shrink_report_t *report);
 
+/* ============================================================================
+ * M5 — Coverage v2, Choice Points, Scenario Generator & Exploration Engine
+ * ============================================================================ */
+
+#define GENGAR_COV_SCHEMA_V2            2u
+#define GENGAR_COV_MAGIC                0x564F4347u
+#define GENGAR_COV_HDR_SIZE             48u
+
+#define GENGAR_CHOICE_DOMAIN_TASK       1u
+#define GENGAR_CHOICE_DOMAIN_DELIVERY   2u
+#define GENGAR_CHOICE_DOMAIN_FAULT      3u
+#define GENGAR_CHOICE_DOMAIN_APP_INPUT  4u
+#define GENGAR_CHOICE_MAX_OPTIONS       64u
+
+#define GENGAR_GEN_MUT_TIMING           1u
+#define GENGAR_GEN_MUT_TARGET           2u
+#define GENGAR_GEN_MUT_ORDER            3u
+#define GENGAR_GEN_MUT_ADD_MOVE         4u
+#define GENGAR_GEN_MUT_DEL_MOVE         5u
+#define GENGAR_GEN_MUT_SWAP_KIND        6u
+#define GENGAR_GEN_MUT_PARAMS           7u
+#define GENGAR_GEN_MUT_APP_INPUT        8u
+
+#define GENGAR_EXPLORE_MAGIC            0x50584547u
+#define GENGAR_EXPLORE_VERSION          1u
+#define GENGAR_EXPLORE_MAX_PATH         16u
+
+#define GENGAR_EXPLORE_STRAT_SEED_SWEEP  1u
+#define GENGAR_EXPLORE_STRAT_SCHED_ENUM  2u
+#define GENGAR_EXPLORE_STRAT_CKPT_BRANCH 3u
+#define GENGAR_EXPLORE_STRAT_COV_GUIDED  4u
+
+#define GENGAR_EXPLORE_PRUNE_NONE           0u
+#define GENGAR_EXPLORE_PRUNE_EXACT_EVIDENCE 1u
+
+#define GENGAR_EXPLORE_STOP_RUNNING     0u
+#define GENGAR_EXPLORE_STOP_EXHAUSTED   1u
+#define GENGAR_EXPLORE_STOP_WORK_LIMIT  2u
+#define GENGAR_EXPLORE_STOP_DEPTH_LIMIT 3u
+#define GENGAR_EXPLORE_STOP_MEM_LIMIT   4u
+#define GENGAR_EXPLORE_STOP_VTIME_LIMIT 5u
+#define GENGAR_EXPLORE_STOP_FIRST_FAIL  6u
+#define GENGAR_EXPLORE_STOP_ERROR       7u
+
+#define GENGAR_EXPLORE_FAIL_UNVERIFIED  0u
+#define GENGAR_EXPLORE_FAIL_CONFIRMED   1u
+#define GENGAR_EXPLORE_FAIL_DIVERGENT   2u
+
+#define GENGAR_EXPLORE_NEXT_ITEM        0
+#define GENGAR_EXPLORE_DONE             1
+
+typedef struct gengar_cov_v2_config {
+    uint64_t *state_bits;
+    uint64_t *trans_bits;
+    uint64_t *op_bits;
+    uint64_t *inv_bits;
+    uint32_t  state_words;
+    uint32_t  trans_words;
+    uint32_t  op_words;
+    uint32_t  inv_words;
+} gengar_cov_v2_config_t;
+
+typedef struct gengar_cov_v2 {
+    uint64_t *state_bits;
+    uint64_t *trans_bits;
+    uint64_t *op_bits;
+    uint64_t *inv_bits;
+    uint64_t  unique_states;
+    uint64_t  unique_transitions;
+    uint64_t  unique_ops;
+    uint64_t  unique_invs;
+    uint64_t  total_samples;
+    uint32_t  schema_version;
+    uint32_t  state_words;
+    uint32_t  trans_words;
+    uint32_t  op_words;
+    uint32_t  inv_words;
+    uint32_t  last_move_kind;
+} gengar_cov_v2_t;
+
+typedef struct gengar_choice_option {
+    uint64_t option_id;
+    uint64_t causal_key;
+    uint32_t tag;
+    uint32_t flags;
+} gengar_choice_option_t;
+
+typedef struct gengar_choice_point {
+    uint32_t               domain;
+    uint32_t               count;
+    uint32_t               default_index;
+    uint32_t               step;
+    uint64_t               virtual_time_ns;
+    gengar_choice_option_t options[64];
+} gengar_choice_point_t;
+
+typedef struct gengar_choice_record {
+    uint64_t seq;
+    uint32_t domain;
+    uint32_t step;
+    uint32_t chosen_index;
+    uint32_t option_count;
+    uint64_t chosen_option_id;
+} gengar_choice_record_t;
+
+typedef struct gengar_choice_log {
+    gengar_choice_record_t *records;
+    uint32_t                cap;
+    uint32_t                len;
+    uint32_t                dropped;
+    uint32_t                _pad;
+    uint64_t                next_seq;
+} gengar_choice_log_t;
+
+typedef struct gengar_gen_config {
+    uint64_t seed;
+    uint64_t step_dt_ns;
+    uint64_t app_input_seed;
+    uint32_t node_count;
+    uint32_t max_steps;
+    uint32_t cap_mask;
+    uint32_t min_moves;
+    uint32_t max_moves;
+    uint32_t flags;
+} gengar_gen_config_t;
+
+typedef struct gengar_gen_result {
+    uint32_t move_count;
+    uint32_t mutations_applied;
+    uint32_t invalid_rejected;
+    uint32_t last_mutation;
+    uint64_t app_input_seed;
+} gengar_gen_result_t;
+
+typedef struct gengar_gen_scenario {
+    uint32_t schema_version;
+    uint32_t sim_version;
+    uint64_t seed;
+    uint64_t step_dt_ns;
+    uint64_t app_input_seed;
+    uint32_t node_count;
+    uint32_t max_steps;
+} gengar_gen_scenario_t;
+
+typedef struct gengar_state_evidence {
+    uint32_t step;
+    uint32_t live_nodes;
+    uint32_t pending_io;
+    uint32_t faults;
+    uint64_t events;
+    uint64_t virtual_time_ns;
+    uint64_t snap_hash;
+    uint64_t app_digest;
+} gengar_state_evidence_t;
+
+typedef struct gengar_frontier_item {
+    uint64_t work_id;
+    uint64_t seed;
+    uint64_t virtual_time_ns;
+    uint32_t depth;
+    uint32_t path_len;
+    uint32_t choices[16];
+} gengar_frontier_item_t;
+
+typedef struct gengar_corpus_entry {
+    uint64_t                work_id;
+    uint64_t                seed;
+    uint64_t                cov_gain;
+    gengar_state_evidence_t evidence;
+    uint32_t                fail_kind;
+    uint32_t                fail_cap_id;
+    uint32_t                fail_inv_code;
+    uint32_t                confirm_status;
+    uint32_t                path_len;
+    uint32_t                depth;
+    uint32_t                choices[16];
+} gengar_corpus_entry_t;
+
+typedef struct gengar_explore_config {
+    uint32_t strategy;
+    uint32_t prune_mode;
+    uint32_t stop_on_first_fail;
+    uint32_t worker_id;
+    uint32_t worker_count;
+    uint32_t max_depth;
+    uint64_t max_executions;
+    uint64_t max_frontier_bytes;
+    uint64_t max_virtual_time_ns;
+    uint64_t base_seed;
+    uint32_t branch_factor;
+    uint32_t total_work;
+    uint32_t flags;
+    uint32_t _pad;
+} gengar_explore_config_t;
+
+typedef struct gengar_explore_stats {
+    uint64_t executions;
+    uint64_t failures_found;
+    uint64_t failures_confirmed;
+    uint64_t failures_divergent;
+    uint64_t corpus_count;
+    uint64_t pruned_count;
+    uint64_t unexplored_frontier;
+    uint32_t max_depth_reached;
+    uint32_t stop_reason;
+    uint32_t exhaustive_claim;
+    uint32_t dedup_dropped;
+    uint64_t virtual_time_ns;
+    uint64_t cov_digest;
+    uint64_t work_cursor;
+} gengar_explore_stats_t;
+
+typedef struct gengar_explore_eval_out {
+    uint32_t                passed;
+    uint32_t                fail_kind;
+    uint32_t                fail_cap_id;
+    uint32_t                fail_inv_code;
+    uint32_t                next_choices_count;
+    uint32_t                cov_new_hits;
+    gengar_state_evidence_t evidence;
+    uint64_t                next_option_mask;
+} gengar_explore_eval_out_t;
+
+typedef struct gengar_explorer {
+    gengar_explore_config_t  cfg;
+    gengar_explore_stats_t   stats;
+    vapor_rng_t              rng;
+    gengar_frontier_item_t  *frontier;
+    gengar_corpus_entry_t   *corpus;
+    gengar_state_evidence_t *visited;
+    gengar_cov_v2_t         *cov;
+    uint32_t                 frontier_cap;
+    uint32_t                 frontier_head;
+    uint32_t                 frontier_tail;
+    uint32_t                 frontier_len;
+    uint32_t                 corpus_cap;
+    uint32_t                 corpus_len;
+    uint32_t                 visited_cap;
+    uint32_t                 visited_len;
+    uint64_t                 work_start;
+    uint64_t                 work_end;
+    uint64_t                 next_work_idx;
+    uint32_t                 truncated;
+    uint32_t                 seeded;
+} gengar_explorer_t;
+
+typedef struct gengar_confirm_replay {
+    uint32_t passed;
+    uint32_t fail_kind;
+    uint32_t fail_cap_id;
+    uint32_t fail_inv;
+    uint64_t snap_hash;
+} gengar_confirm_replay_t;
+
+int32_t  gengar_cov_v2_init(gengar_cov_v2_t *cov, const gengar_cov_v2_config_t *cfg);
+void     gengar_cov_v2_reset(gengar_cov_v2_t *cov);
+uint32_t gengar_cov_v2_record_state(gengar_cov_v2_t *cov, uint64_t state_hash);
+uint32_t gengar_cov_v2_record_transition(gengar_cov_v2_t *cov, uint32_t prev_kind, uint32_t cur_kind, uint64_t state_hash);
+uint32_t gengar_cov_v2_record_op(gengar_cov_v2_t *cov, uint32_t op_kind, uint32_t op_subkind, uint32_t decision_action, int32_t outcome_status);
+uint32_t gengar_cov_v2_record_inv(gengar_cov_v2_t *cov, uint32_t inv_id, int32_t inv_status, uint32_t component_id);
+int32_t  gengar_cov_v2_merge(gengar_cov_v2_t *dst, const gengar_cov_v2_t *src);
+uint64_t gengar_cov_v2_digest(const gengar_cov_v2_t *cov);
+size_t   gengar_cov_v2_serialized_size(const gengar_cov_v2_t *cov);
+int32_t  gengar_cov_v2_serialize(const gengar_cov_v2_t *cov, uint8_t *out_buf, size_t out_cap, size_t *out_written);
+int32_t  gengar_cov_v2_deserialize(gengar_cov_v2_t *cov, const uint8_t *data, size_t data_len);
+
+void     gengar_choice_point_init(gengar_choice_point_t *cp, uint32_t domain, uint32_t step, uint64_t vtime_ns);
+int32_t  gengar_choice_point_add(gengar_choice_point_t *cp, uint64_t option_id, uint64_t causal_key, uint32_t tag, uint32_t flags);
+int32_t  gengar_choice_enum_tasks(const gengar_scheduler_t *sched, uint32_t step, uint64_t vtime_ns, gengar_choice_point_t *out_cp);
+int32_t  gengar_choice_enum_deliveries(const gengar_net_v2_t *net, uint64_t now_ns, uint32_t step, gengar_choice_point_t *out_cp);
+void     gengar_choice_log_init(gengar_choice_log_t *log, gengar_choice_record_t *records, uint32_t cap);
+void     gengar_choice_log_reset(gengar_choice_log_t *log);
+int32_t  gengar_choice_select(const gengar_choice_point_t *cp, uint32_t index, gengar_choice_log_t *log, gengar_choice_option_t *out_opt);
+int32_t  gengar_choice_select_prng(const gengar_choice_point_t *cp, vapor_rng_t *rng, gengar_choice_log_t *log, gengar_choice_option_t *out_opt);
+int32_t  gengar_gen_validate_move(const vapor_move_t *mv, uint32_t node_count, uint32_t max_steps, uint32_t cap_mask);
+int32_t  gengar_gen_validate_scenario(const gengar_gen_scenario_t *scn, const vapor_move_t *moves, uint32_t move_count, uint32_t cap_mask);
+int32_t  gengar_gen_scenario(const gengar_gen_config_t *cfg, gengar_gen_scenario_t *out_scn, vapor_move_t *out_moves, uint32_t moves_cap, gengar_gen_result_t *out_res);
+int32_t  gengar_gen_mutate_scenario(gengar_gen_scenario_t *scn, vapor_move_t *moves, uint32_t *move_count, uint32_t moves_cap, const gengar_gen_config_t *cfg, vapor_rng_t *rng);
+
+uint64_t gengar_explore_work_id(uint64_t base_seed, uint64_t work_idx);
+int32_t  gengar_explore_partition_work(uint64_t total_work, uint32_t worker_id, uint32_t worker_count, uint64_t *out_start, uint64_t *out_count);
+uint32_t gengar_explore_evidence_eq(const gengar_state_evidence_t *a, const gengar_state_evidence_t *b);
+int32_t  gengar_explore_init(gengar_explorer_t *exp, const gengar_explore_config_t *cfg, gengar_frontier_item_t *frontier, uint32_t frontier_cap, gengar_corpus_entry_t *corpus, uint32_t corpus_cap);
+void     gengar_explore_attach_cov(gengar_explorer_t *exp, gengar_cov_v2_t *cov);
+void     gengar_explore_attach_visited(gengar_explorer_t *exp, gengar_state_evidence_t *visited, uint32_t visited_cap);
+int32_t  gengar_explore_seed_frontier(gengar_explorer_t *exp);
+int32_t  gengar_explore_next_item(gengar_explorer_t *exp, gengar_frontier_item_t *out_item);
+int32_t  gengar_explore_report_result(gengar_explorer_t *exp, const gengar_frontier_item_t *item, const gengar_explore_eval_out_t *ev);
+int32_t  gengar_explore_confirm_failure(gengar_explorer_t *exp, gengar_corpus_entry_t *entry, const gengar_confirm_replay_t *rep);
+void     gengar_explore_sort_corpus(gengar_explorer_t *exp);
+int32_t  gengar_explore_merge_results(gengar_explorer_t *dst, const gengar_explorer_t *src);
+size_t   gengar_explore_state_serialized_size(const gengar_explorer_t *exp);
+int32_t  gengar_explore_state_save(const gengar_explorer_t *exp, uint8_t *out_buf, size_t out_cap, size_t *out_written);
+int32_t  gengar_explore_state_load(gengar_explorer_t *exp, const uint8_t *data, size_t data_len);
+
 #ifdef __cplusplus
 }
 #endif

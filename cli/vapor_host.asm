@@ -13,6 +13,8 @@ else
 end
 import "vapor/lib.asm" as vapor
 import "src/replay.hydro" as vrep
+import "src/explore.hydro" as vexp
+import "examples/interleaving_bank.hydro" as bank
 import "cli/host_io.asm" as hio
 import "examples/ref_protocol.hydro" as refp
 import "cli/vapor_cli.hydro" as vcli
@@ -103,6 +105,8 @@ host_entry:
 emit hio.text
 emit vapor.text
 emit vrep.text
+emit vexp.text
+emit bank.text
 emit refp.text
 emit vcli.text
 

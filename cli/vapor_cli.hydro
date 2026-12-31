@@ -14,6 +14,8 @@ import "src/engine.hydro" as veng
 import "src/catalog.hydro" as vcat
 import "src/scenario.hydro" as vscn
 import "src/replay.hydro" as vrep
+import "src/explore.hydro" as vexp
+import "examples/interleaving_bank.hydro" as bank
 import "examples/ref_protocol.hydro" as refp
 import "cli/host_io.asm" as hio
 
@@ -82,6 +84,22 @@ export struct CliWorkspace
 	ggr_recs2:   [512]vrep.GgrRecord
 	ggr_caps:    [16]vrep.GgrCapEntry
 	ggr_caps2:   [16]vrep.GgrCapEntry
+	exp_main:    vexp.GengarExplorer
+	exp_worker:  vexp.GengarExplorer
+	exp_front:   [512]vexp.GengarFrontierItem
+	exp_wfront:  [256]vexp.GengarFrontierItem
+	exp_corp:    [256]vexp.GengarCorpusEntry
+	exp_wcorp:   [128]vexp.GengarCorpusEntry
+	exp_cov:     vcov.GengarCoverageV2
+	exp_wcov:    vcov.GengarCoverageV2
+	exp_sbits:   [32]u64
+	exp_tbits:   [32]u64
+	exp_obits:   [32]u64
+	exp_ibits:   [32]u64
+	exp_wsbits:  [32]u64
+	exp_wtbits:  [32]u64
+	exp_wobits:  [32]u64
+	exp_wibits:  [32]u64
 end
 
 struct OutBuf
@@ -456,26 +474,38 @@ end
 
 function cmd_help(): i32
 	write_out_cstr(
-		"VAPOR — Verification through Adversarial Perturbation and Operational Replay\n\n"
+		"GENGAR (VAPOR) — Deterministic Simulation, Fault Injection, Replay & Exploration\n\n"
 	)
 	write_out_cstr("Usage (gengar or vapor):\n")
+	write_out_cstr("  gengar check <scenario.toml> [--json]\n")
+	write_out_cstr("  gengar run <scenario.toml> [--seed N] [--seeds M] [--steps K] [--exec <cmd>] [--target split-brain] [--record-ggr <out.ggr>] [--verbose]\n")
+	write_out_cstr("  gengar replay <artifact.ggr> [--target healthy|split-brain] [--model buggy|fixed] [--json]\n")
+	write_out_cstr("  gengar explain <artifact.ggr> [--compare <other.ggr>] [--json]\n")
+	write_out_cstr("  gengar shrink <scenario.toml> [--out <repro.toml|->] [--seed N] [--steps K] [--exec <cmd>] [--target split-brain] [--verbose]\n")
+	write_out_cstr("  gengar explore [--model buggy|fixed] [--seed N] [--budget N] [--depth N] [--strategy sweep|enum|cov] [--workers N] [--state <file.gexp>] [--out-ggr <file.ggr>] [--out-toml <file.toml>] [--json]\n")
+	write_out_cstr("  gengar moves\n")
 	write_out_cstr("  gengar migrate <in.toml> [--out <out.toml>] [--compat] [--descriptive]\n")
-	write_out_cstr("  vapor help\n")
-	write_out_cstr("  vapor moves\n")
-	write_out_cstr("  vapor self-test\n")
-	write_out_cstr("  vapor run <scenario.toml> [--seed N] [--seeds M] [--steps K] [--exec <cmd>] [--target split-brain] [--record-ggr <out.ggr>] [--verbose]\n")
-	write_out_cstr("  vapor shrink <scenario.toml> [--out <repro.toml|->] [--seed N] [--steps K] [--exec <cmd>] [--target split-brain] [--verbose]\n")
-	write_out_cstr("  gengar replay <artifact.ggr> [--target healthy|split-brain] [--json]\n")
-	write_out_cstr("  gengar explain <artifact.ggr> [--compare <other.ggr>] [--json]\n\n")
+	write_out_cstr("  gengar self-test\n")
+	write_out_cstr("  gengar help\n\n")
 	write_out_cstr("Subcommands:\n")
-	write_out_cstr("  help       Show this usage summary\n")
-	write_out_cstr("  moves      List canonical moves, descriptive aliases and summaries\n")
-	write_out_cstr("  migrate    Write [gengar] v2 TOML to stdout or --out (--compat selects simulation v1)\n")
-	write_out_cstr("  self-test  Run built-in verification across CAP_NET, CAP_STORAGE, CAP_CLOCK, CAP_CUSTOM + ddmin shrinker\n")
+	write_out_cstr("  check      Validate scenario TOML, capability refs, move bounds and sizing without executing\n")
 	write_out_cstr("  run        Execute a declarative scenario TOML (built-in reference harness or external --exec oracle)\n")
-	write_out_cstr("  shrink     Delta-debug (Zeller ddmin) a failing scenario TOML into a minimal counterexample\n")
 	write_out_cstr("  replay     Strictly replay a .ggr artifact and diagnose any first divergence\n")
 	write_out_cstr("  explain    Print causal failure timeline or first-divergence comparison for .ggr artifacts\n")
+	write_out_cstr("  shrink     Delta-debug (Zeller ddmin) a failing scenario TOML into a minimal counterexample\n")
+	write_out_cstr("  explore    Deterministically explore schedules/seeds with persist/resume, workers and reproducers\n")
+	write_out_cstr("  moves      List canonical moves, descriptive aliases and summaries\n")
+	write_out_cstr("  migrate    Write [gengar] v2 TOML to stdout or --out (--compat selects simulation v1)\n")
+	write_out_cstr("  self-test  Run built-in verification across CAP_NET, CAP_STORAGE, CAP_CLOCK, CAP_CUSTOM + ddmin shrinker\n\n")
+	write_out_cstr("Exit Statuses:\n")
+	write_out_cstr("  0  Success (scenario valid / all checks passed / no failures discovered)\n")
+	write_out_cstr("  1  Failure (invariant violated / validation failed / replay diverged / exploration found failure)\n")
+	write_out_cstr("  2  Usage error (invalid flags, missing required arguments, or unknown subcommand)\n\n")
+	write_out_cstr("Examples:\n")
+	write_out_cstr("  gengar check examples/gengar_v2_demo.toml --json\n")
+	write_out_cstr("  gengar explore --model buggy --strategy enum --seed 42 --budget 64 --out-ggr fail.ggr --json\n")
+	write_out_cstr("  gengar explain fail.ggr --json\n")
+	write_out_cstr("  gengar replay fail.ggr --model fixed --json\n")
 	return 0
 end
 
@@ -1712,6 +1742,8 @@ function cmd_replay(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 	ob_init(&ob, &ws.out_buf[0], OUT_BUF_CAP)
 	local ggr_path: *const u8 = 0 as *const u8
 	local target_mode: u32 = refp.TARGET_HEALTHY
+	local has_model: u32 = 0
+	local bank_mode: u32 = bank.BANK_MODE_BUGGY
 	local json_mode: u32 = 0
 
 	local i: u64 = 2
@@ -1720,7 +1752,7 @@ function cmd_replay(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 		if cstr_eq(arg, "--target") then
 			if i + 1 >= argc then
 				write_err_cstr("gengar replay: --target requires a target name\n")
-				return 1
+				return 2
 			end
 			i += 1
 			if cstr_eq(argv[i], "split-brain") then
@@ -1729,7 +1761,22 @@ function cmd_replay(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 				target_mode = refp.TARGET_HEALTHY
 			else
 				write_err_cstr("gengar replay: unknown --target (expected healthy or split-brain)\n")
-				return 1
+				return 2
+			end
+		elseif cstr_eq(arg, "--model") then
+			if i + 1 >= argc then
+				write_err_cstr("gengar replay: --model requires buggy or fixed\n")
+				return 2
+			end
+			i += 1
+			has_model = 1
+			if cstr_eq(argv[i], "buggy") then
+				bank_mode = bank.BANK_MODE_BUGGY
+			elseif cstr_eq(argv[i], "fixed") then
+				bank_mode = bank.BANK_MODE_FIXED
+			else
+				write_err_cstr("gengar replay: unknown --model (expected buggy or fixed)\n")
+				return 2
 			end
 		elseif cstr_eq(arg, "--json") then
 			json_mode = 1
@@ -1740,7 +1787,7 @@ function cmd_replay(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 			ob_cstr(&ob, arg)
 			ob_cstr(&ob, "\n")
 			ob_flush_err(&ob)
-			return 1
+			return 2
 		else
 			ggr_path = arg
 		end
@@ -1749,7 +1796,7 @@ function cmd_replay(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 
 	if (ggr_path as u64) == 0 then
 		write_err_cstr("gengar replay: missing <artifact.ggr> path\n")
-		return 1
+		return 2
 	end
 
 	local nread: i64 = hio.read_file(ggr_path, &ws.ggr_buf[0], 65536)
@@ -1789,6 +1836,57 @@ function cmd_replay(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 		write_err_cstr("[GENGAR REPLAY ERROR] artifact is marked truncated\n")
 		return 1
 	end
+
+	// Interleaving bank model replay path (detected via --model or cap_id == 3001)
+	local is_bank_art: bool = has_model ~= 0
+	if not is_bank_art and dec.cap_count > 0 and ws.ggr_caps[0].cap_id == 3001 then
+		is_bank_art = true
+	end
+	if is_bank_art then
+		local seq_choices: [16]u32
+		local seq_len: u32 = 0
+		local ri: u32 = 0
+		while ri < dec.decision_count and seq_len < 16 do
+			seq_choices[seq_len] = ws.ggr_recs[ri].action_or_status as u32
+			seq_len += 1
+			ri += 1
+		end
+		local bres: bank.BankRunResult
+		bank.bank_run_choice_seq(bank_mode, &seq_choices[0], seq_len, &bres)
+		if json_mode ~= 0 then
+			ob_cstr(&ob, "{\"status\":\"")
+			if bres.passed ~= 0 then ob_cstr(&ob, "pass") else ob_cstr(&ob, "fail") end
+			ob_cstr(&ob, "\",\"model\":\"")
+			if bank_mode == bank.BANK_MODE_FIXED then ob_cstr(&ob, "fixed") else ob_cstr(&ob, "buggy") end
+			ob_cstr(&ob, "\",\"passed\":")
+			ob_u64(&ob, bres.passed as u64)
+			ob_cstr(&ob, ",\"fail_inv\":")
+			ob_u64(&ob, bres.fail_inv_code as u64)
+			ob_cstr(&ob, ",\"total\":")
+			ob_i64(&ob, bres.final_a + bres.final_b + bres.final_c)
+			ob_cstr(&ob, ",\"snap_hash\":\"")
+			ob_hex64(&ob, bres.snap_hash)
+			ob_cstr(&ob, "\"}\n")
+		else
+			if bres.passed ~= 0 then
+				ob_cstr(&ob, "[GENGAR REPLAY PASS] model=")
+			else
+				ob_cstr(&ob, "[GENGAR REPLAY FAIL] model=")
+			end
+			if bank_mode == bank.BANK_MODE_FIXED then ob_cstr(&ob, "fixed") else ob_cstr(&ob, "buggy") end
+			ob_cstr(&ob, " inv=")
+			ob_u64(&ob, bres.fail_inv_code as u64)
+			ob_cstr(&ob, " total=")
+			ob_i64(&ob, bres.final_a + bres.final_b + bres.final_c)
+			ob_cstr(&ob, " snap_hash=")
+			ob_hex64(&ob, bres.snap_hash)
+			ob_cstr(&ob, "\n")
+		end
+		ob_flush_out(&ob)
+		if bres.passed ~= 0 then return 0 end
+		return 1
+	end
+
 	if dec.scenario_len == 0 then
 		write_err_cstr("[GENGAR REPLAY ERROR] artifact missing scenario section\n")
 		return 1
@@ -2008,6 +2106,564 @@ function cmd_explain(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 end
 
 // ============================================================================
+// Subcommand: `gengar check` (Static validation without executing application)
+// ============================================================================
+
+function cmd_check(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
+	local ob: OutBuf
+	ob_init(&ob, &ws.out_buf[0], OUT_BUF_CAP)
+	local path: *const u8 = 0 as *const u8
+	local json_mode: u32 = 0
+
+	local i: u64 = 2
+	while i < argc do
+		local arg: *const u8 = argv[i]
+		if cstr_eq(arg, "--json") then
+			json_mode = 1
+		elseif cstr_eq(arg, "--help") or cstr_eq(arg, "-h") then
+			return cmd_help()
+		elseif arg[0] == ('-' as u8) then
+			ob_cstr(&ob, "gengar check: unknown flag ")
+			ob_cstr(&ob, arg)
+			ob_cstr(&ob, "\n")
+			ob_flush_err(&ob)
+			return 2
+		else
+			path = arg
+		end
+		i += 1
+	end
+
+	if (path as u64) == 0 then
+		write_err_cstr("gengar check: missing <scenario.toml> path\n")
+		return 2
+	end
+
+	local nread: i64 = hio.read_file(path, &ws.toml_in[0], TOML_BUF_CAP)
+	if nread < 0 then
+		ob_cstr(&ob, "gengar check: failed to read ")
+		ob_cstr(&ob, path)
+		ob_cstr(&ob, "\n")
+		ob_flush_err(&ob)
+		return 1
+	end
+
+	local cfg: vscn.VaporScenarioConfig
+	local meta: vscn.GengarScenarioMeta
+	local prc: i32 = vscn.scenario_parse_toml_v2(&ws.toml_in[0] as *const u8, nread as usize, &cfg, &meta, &ws.moves_in[0], MAX_MOVES)
+	local errs: u32 = 0
+	if prc ~= vt.VAPOR_OK then
+		errs += 1
+	else
+		if cfg.steps == 0 or cfg.step_ms == 0 or cfg.move_count > MAX_MOVES then
+			errs += 1
+		end
+		local mi: u32 = 0
+		while mi < cfg.move_count do
+			local mv: *const vt.VaporMove = &ws.moves_in[mi]
+			local mlen: usize = 0
+			local mname: *const u8 = vcat.catalog_move_name(mv.kind, &mlen)
+			if (mname as u64) == 0 or mlen == 0 then
+				errs += 1
+			end
+			if mv.at_step >= cfg.steps then
+				errs += 1
+			end
+			if mv.intensity_pct > 100 then
+				errs += 1
+			end
+			if mv.cap_id > MAX_CAPS then
+				errs += 1
+			end
+			if mv.target_node ~= vt.NODE_ALL and mv.target_node >= CLK_NODES then
+				errs += 1
+			end
+			mi += 1
+		end
+	end
+
+	if json_mode ~= 0 then
+		ob_cstr(&ob, "{\"ok\":")
+		if errs == 0 then ob_cstr(&ob, "true") else ob_cstr(&ob, "false") end
+		ob_cstr(&ob, ",\"parse_rc\":")
+		ob_i64(&ob, prc as i64)
+		ob_cstr(&ob, ",\"schema_version\":")
+		ob_u64(&ob, meta.schema_version as u64)
+		ob_cstr(&ob, ",\"sim_version\":")
+		ob_u64(&ob, meta.sim_version as u64)
+		ob_cstr(&ob, ",\"steps\":")
+		ob_u64(&ob, cfg.steps as u64)
+		ob_cstr(&ob, ",\"step_ms\":")
+		ob_u64(&ob, cfg.step_ms as u64)
+		ob_cstr(&ob, ",\"moves\":")
+		ob_u64(&ob, cfg.move_count as u64)
+		ob_cstr(&ob, ",\"errors\":")
+		ob_u64(&ob, errs as u64)
+		ob_cstr(&ob, "}\n")
+	else
+		if errs == 0 then
+			ob_cstr(&ob, "[GENGAR CHECK OK] schema=v")
+		else
+			ob_cstr(&ob, "[GENGAR CHECK FAIL] schema=v")
+		end
+		ob_u64(&ob, meta.schema_version as u64)
+		ob_cstr(&ob, " sim=v")
+		ob_u64(&ob, meta.sim_version as u64)
+		ob_cstr(&ob, " steps=")
+		ob_u64(&ob, cfg.steps as u64)
+		ob_cstr(&ob, " moves=")
+		ob_u64(&ob, cfg.move_count as u64)
+		ob_cstr(&ob, " errors=")
+		ob_u64(&ob, errs as u64)
+		ob_cstr(&ob, "\n")
+	end
+	ob_flush_out(&ob)
+	if errs == 0 then return 0 end
+	return 1
+end
+
+// ============================================================================
+// Subcommand: `gengar explore` (Deterministic search, persist/resume, workers)
+// ============================================================================
+
+function init_cli_cov(cov: *vcov.GengarCoverageV2, sb: *u64, tb: *u64, ob: *u64, ib: *u64)
+	local ccfg: vcov.GengarCovV2Config
+	ccfg.state_bits = sb
+	ccfg.trans_bits = tb
+	ccfg.op_bits = ob
+	ccfg.inv_bits = ib
+	ccfg.state_words = 32
+	ccfg.trans_words = 32
+	ccfg.op_words = 32
+	ccfg.inv_words = 32
+	vcov.cov_v2_init(cov, &ccfg)
+end
+
+function eval_bank_frontier_item(
+	strategy: u32,
+	bank_mode: u32,
+	item: *const vexp.GengarFrontierItem,
+	out_ev: *vexp.GengarExploreEvalOut,
+	out_bres: *bank.BankRunResult
+)
+	smem.zero(out_ev as *u8, sizeof(vexp.GengarExploreEvalOut))
+	local seq: [16]u32
+	local seq_len: u32 = item.path_len
+	if strategy == vexp.EXPLORE_STRAT_SEED_SWEEP or strategy == vexp.EXPLORE_STRAT_COV_GUIDED then
+		// Seed-sweep / cov-guided item: derive a deterministic 6-step schedule from item.seed
+		local r: vt.VaporRng
+		vt.rng_seed(&r, item.seed)
+		local k: u32 = 0
+		while k < 6 do
+			seq[k] = (vt.rng_next_u64(&r) & 1) as u32
+			k += 1
+		end
+		seq_len = 6
+	else
+		local k: u32 = 0
+		while k < seq_len and k < 16 do
+			seq[k] = item.choices[k]
+			k += 1
+		end
+	end
+
+	// Step through the model up to seq_len (for SCHED_ENUM) or full run (for SEED_SWEEP)
+	local st: bank.BankModelState
+	bank.bank_init(&st, bank_mode)
+	local runnable: [2]u32
+	local step: u32 = 0
+	while step < seq_len do
+		local n: u32 = bank.bank_list_runnable(&st, &runnable[0])
+		if n == 0 then
+			break
+		end
+		local pick: u32 = seq[step] % n
+		bank.bank_step_task(&st, runnable[pick])
+		if st.fail_inv ~= 0 then
+			break
+		end
+		step += 1
+	end
+
+	local next_n: u32 = 0
+	if st.fail_inv == 0 then
+		next_n = bank.bank_list_runnable(&st, &runnable[0])
+	end
+	local final_inv: u32 = st.fail_inv
+	if final_inv == 0 and next_n == 0 then
+		final_inv = bank.bank_check_invariants(&st)
+	end
+
+	if final_inv == 0 then
+		out_ev.passed = 1
+	else
+		out_ev.passed = 0
+		out_ev.fail_kind = vt.FAIL_INVARIANT
+		out_ev.fail_cap_id = 3001
+		out_ev.fail_inv_code = final_inv
+	end
+	out_ev.next_choices_count = next_n
+	out_ev.evidence.step = st.steps_done
+	out_ev.evidence.live_nodes = next_n
+	out_ev.evidence.pending_io = 0
+	if final_inv ~= 0 then
+		out_ev.evidence.faults = 1
+	else
+		out_ev.evidence.faults = 0
+	end
+	out_ev.evidence.events = st.steps_done as u64
+	out_ev.evidence.virtual_time_ns = (st.steps_done as u64) * 1000000
+	out_ev.evidence.snap_hash = bank.bank_snap_hash(&st)
+	out_ev.evidence.app_digest = (st.bal_a as u64) ^ ((st.bal_b as u64) << 16) ^ ((st.bal_c as u64) << 32)
+
+	if (out_bres as u64) ~= 0 then
+		out_bres.passed = out_ev.passed
+		out_bres.fail_inv_code = final_inv
+		out_bres.steps_done = st.steps_done
+		out_bres.choice_count = step
+		out_bres.final_a = st.bal_a
+		out_bres.final_b = st.bal_b
+		out_bres.final_c = st.bal_c
+		out_bres.snap_hash = out_ev.evidence.snap_hash
+	end
+end
+
+function run_explorer_loop(exp: *vexp.GengarExplorer, bank_mode: u32)
+	local item: vexp.GengarFrontierItem
+	local ev: vexp.GengarExploreEvalOut
+	while vexp.explore_next_item(exp, &item) == vexp.EXPLORE_NEXT_ITEM do
+		eval_bank_frontier_item(exp.cfg.strategy, bank_mode, &item, &ev, 0 as *bank.BankRunResult)
+		vexp.explore_report_result(exp, &item, &ev)
+	end
+end
+
+function write_bank_ggr_artifact(
+	ws: *CliWorkspace,
+	path: *const u8,
+	entry: *const vexp.GengarCorpusEntry
+): bool
+	local rec: vrep.GgrRecorder
+	vrep.ggr_recorder_init(&rec, &ws.ggr_recs[0], 512)
+	local k: u32 = 0
+	while k < entry.path_len and k < 16 do
+		vrep.ggr_recorder_emit(
+			&rec,
+			(k as u64) * 1000000,
+			k,
+			vrep.GGR_REC_OP_DECISION,
+			3001,
+			vt.NODE_ALL,
+			4,
+			entry.choices[k] as i32,
+			k as u64,
+			0,
+			entry.evidence.snap_hash
+		)
+		k += 1
+	end
+
+	smem.zero(&ws.ggr_caps[0] as *u8, sizeof(vrep.GgrCapEntry))
+	ws.ggr_caps[0].cap_id = 3001
+	ws.ggr_caps[0].kind = vt.CAP_KIND_SCHEDULER
+	ws.ggr_caps[0].cap_version = 1
+	ws.ggr_caps[0].abi_version = vt.GENGAR_CAP_ABI_VERSION
+
+	local gres: vrep.GgrResultRecord
+	smem.zero(&gres as *u8, sizeof(vrep.GgrResultRecord))
+	gres.passed = 0
+	gres.fail_kind = entry.fail_kind
+	gres.fail_cap_id = entry.fail_cap_id
+	gres.fail_inv_code = entry.fail_inv_code as i32
+	gres.steps_done = entry.evidence.step
+	gres.events_processed = entry.evidence.events
+	gres.trace_hash = entry.evidence.snap_hash
+
+	local bundle: vrep.GgrBundle
+	smem.zero(&bundle as *u8, sizeof(vrep.GgrBundle))
+	bundle.hdr.artifact_kind = vrep.GGR_ARTIFACT_COUNTEREXAMPLE
+	bundle.hdr.sim_version = vt.SIM_VERSION_GENGAR_V2
+	bundle.hdr.seed = entry.seed
+	bundle.hdr.steps = entry.evidence.step
+	bundle.hdr.step_dt_ns = 1000000
+	bundle.caps_ptr = &ws.ggr_caps[0] as *const vrep.GgrCapEntry
+	bundle.cap_count = 1
+	bundle.decisions_ptr = &ws.ggr_recs[0] as *const vrep.GgrRecord
+	bundle.decision_count = rec.count
+	bundle.has_result = 1
+	smem.copy(&bundle.result as *u8, &gres as *const u8, sizeof(vrep.GgrResultRecord))
+
+	local written: usize = 0
+	local erc: i32 = vrep.ggr_encode(&bundle, &ws.ggr_buf[0], 65536, &written)
+	if erc ~= vt.VAPOR_OK or written == 0 then
+		return false
+	end
+	return hio.write_file(path, &ws.ggr_buf[0] as *const u8, written) >= 0
+end
+
+function write_bank_toml_repro(
+	ws: *CliWorkspace,
+	path: *const u8,
+	bank_mode: u32,
+	entry: *const vexp.GengarCorpusEntry
+): bool
+	local ob: OutBuf
+	ob_init(&ob, &ws.toml_out[0], TOML_BUF_CAP)
+	ob_cstr(&ob, "# Gengar M5 Standalone Interleaving Reproducer\n")
+	ob_cstr(&ob, "[gengar]\n")
+	ob_cstr(&ob, "version = 2\n")
+	ob_cstr(&ob, "sim_version = 2\n")
+	ob_cstr(&ob, "name = \"interleaving_bank_repro\"\n")
+	ob_cstr(&ob, "seed = ")
+	ob_u64(&ob, entry.seed)
+	ob_cstr(&ob, "\nsteps = ")
+	ob_u64(&ob, entry.evidence.step as u64)
+	ob_cstr(&ob, "\nstep_ms = 1\n")
+	ob_cstr(&ob, "# model = ")
+	if bank_mode == bank.BANK_MODE_FIXED then ob_cstr(&ob, "fixed") else ob_cstr(&ob, "buggy") end
+	ob_cstr(&ob, ", fail_inv = ")
+	ob_u64(&ob, entry.fail_inv_code as u64)
+	ob_cstr(&ob, ", choices = [")
+	local k: u32 = 0
+	while k < entry.path_len and k < 16 do
+		if k > 0 then ob_cstr(&ob, ", ") end
+		ob_u64(&ob, entry.choices[k] as u64)
+		k += 1
+	end
+	ob_cstr(&ob, "]\n")
+	return hio.write_file(path, &ws.toml_out[0] as *const u8, ob.len) >= 0
+end
+
+function cmd_explore(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
+	local ob: OutBuf
+	ob_init(&ob, &ws.out_buf[0], OUT_BUF_CAP)
+
+	local bank_mode: u32 = bank.BANK_MODE_BUGGY
+	local strategy: u32 = vexp.EXPLORE_STRAT_SCHED_ENUM
+	local seed: u64 = 42
+	local budget: u64 = 64
+	local max_depth: u32 = 8
+	local workers: u32 = 1
+	local json_mode: u32 = 0
+	local state_path: *const u8 = 0 as *const u8
+	local out_ggr_path: *const u8 = 0 as *const u8
+	local out_toml_path: *const u8 = 0 as *const u8
+
+	local i: u64 = 2
+	while i < argc do
+		local arg: *const u8 = argv[i]
+		if cstr_eq(arg, "--model") then
+			if i + 1 >= argc then write_err_cstr("gengar explore: --model requires buggy|fixed\n") return 2 end
+			i += 1
+			if cstr_eq(argv[i], "buggy") then bank_mode = bank.BANK_MODE_BUGGY
+			elseif cstr_eq(argv[i], "fixed") then bank_mode = bank.BANK_MODE_FIXED
+			else write_err_cstr("gengar explore: invalid --model\n") return 2 end
+		elseif cstr_eq(arg, "--strategy") then
+			if i + 1 >= argc then write_err_cstr("gengar explore: --strategy requires sweep|enum|cov\n") return 2 end
+			i += 1
+			if cstr_eq(argv[i], "sweep") then strategy = vexp.EXPLORE_STRAT_SEED_SWEEP
+			elseif cstr_eq(argv[i], "enum") then strategy = vexp.EXPLORE_STRAT_SCHED_ENUM
+			elseif cstr_eq(argv[i], "cov") then strategy = vexp.EXPLORE_STRAT_COV_GUIDED
+			else write_err_cstr("gengar explore: invalid --strategy\n") return 2 end
+		elseif cstr_eq(arg, "--seed") then
+			if i + 1 >= argc then write_err_cstr("gengar explore: --seed requires integer\n") return 2 end
+			i += 1
+			local v, ok = parse_u64_cstr(argv[i])
+			if not ok then write_err_cstr("gengar explore: invalid --seed\n") return 2 end
+			seed = v
+		elseif cstr_eq(arg, "--budget") then
+			if i + 1 >= argc then write_err_cstr("gengar explore: --budget requires integer\n") return 2 end
+			i += 1
+			local v, ok = parse_u64_cstr(argv[i])
+			if not ok or v == 0 then write_err_cstr("gengar explore: invalid --budget\n") return 2 end
+			budget = v
+		elseif cstr_eq(arg, "--depth") then
+			if i + 1 >= argc then write_err_cstr("gengar explore: --depth requires integer\n") return 2 end
+			i += 1
+			local v, ok = parse_u64_cstr(argv[i])
+			if not ok or v == 0 or v > 16 then write_err_cstr("gengar explore: invalid --depth\n") return 2 end
+			max_depth = v as u32
+		elseif cstr_eq(arg, "--workers") then
+			if i + 1 >= argc then write_err_cstr("gengar explore: --workers requires integer\n") return 2 end
+			i += 1
+			local v, ok = parse_u64_cstr(argv[i])
+			if not ok or v == 0 or v > 8 then write_err_cstr("gengar explore: --workers must be 1..8\n") return 2 end
+			workers = v as u32
+		elseif cstr_eq(arg, "--state") then
+			if i + 1 >= argc then write_err_cstr("gengar explore: --state requires path\n") return 2 end
+			i += 1
+			state_path = argv[i]
+		elseif cstr_eq(arg, "--out-ggr") then
+			if i + 1 >= argc then write_err_cstr("gengar explore: --out-ggr requires path\n") return 2 end
+			i += 1
+			out_ggr_path = argv[i]
+		elseif cstr_eq(arg, "--out-toml") then
+			if i + 1 >= argc then write_err_cstr("gengar explore: --out-toml requires path\n") return 2 end
+			i += 1
+			out_toml_path = argv[i]
+		elseif cstr_eq(arg, "--json") then
+			json_mode = 1
+		elseif cstr_eq(arg, "--help") or cstr_eq(arg, "-h") then
+			return cmd_help()
+		else
+			ob_cstr(&ob, "gengar explore: unknown arg ")
+			ob_cstr(&ob, arg)
+			ob_cstr(&ob, "\n")
+			ob_flush_err(&ob)
+			return 2
+		end
+		i += 1
+	end
+
+	init_cli_cov(&ws.exp_cov, &ws.exp_sbits[0], &ws.exp_tbits[0], &ws.exp_obits[0], &ws.exp_ibits[0])
+	local ecfg: vexp.GengarExploreConfig
+	smem.zero(&ecfg as *u8, sizeof(vexp.GengarExploreConfig))
+	ecfg.strategy = strategy
+	ecfg.prune_mode = vexp.EXPLORE_PRUNE_NONE
+	ecfg.stop_on_first_fail = 0
+	ecfg.worker_id = 0
+	ecfg.worker_count = 1
+	ecfg.max_depth = max_depth
+	ecfg.max_executions = budget
+	ecfg.base_seed = seed
+	ecfg.branch_factor = 2
+	ecfg.total_work = budget as u32
+
+	vexp.explore_init(&ws.exp_main, &ecfg, &ws.exp_front[0], 512, &ws.exp_corp[0], 256)
+	vexp.explore_attach_cov(&ws.exp_main, &ws.exp_cov)
+
+	if workers == 1 then
+		// Optional resume from --state
+		if (state_path as u64) ~= 0 then
+			local sn: i64 = hio.read_file(state_path, &ws.ggr_buf2[0], 65536)
+			if sn > 0 then
+				local lrc: i32 = vexp.explore_state_load(&ws.exp_main, &ws.ggr_buf2[0] as *const u8, sn as usize)
+				if lrc ~= vt.VAPOR_OK then
+					write_err_cstr("gengar explore: failed to load --state\n")
+					return 1
+				end
+				// Extend budget for resumed run if caller passed a higher --budget
+				if budget > ws.exp_main.cfg.max_executions then
+					ws.exp_main.cfg.max_executions = budget
+					ws.exp_main.stats.stop_reason = vexp.EXPLORE_STOP_RUNNING
+				end
+			end
+		end
+		run_explorer_loop(&ws.exp_main, bank_mode)
+		vexp.explore_sort_corpus(&ws.exp_main)
+		if (state_path as u64) ~= 0 then
+			local sw: usize = 0
+			if vexp.explore_state_save(&ws.exp_main, &ws.ggr_buf2[0], 65536, &sw) == vt.VAPOR_OK then
+				hio.write_file(state_path, &ws.ggr_buf2[0] as *const u8, sw)
+			end
+		end
+	else
+		// Deterministic parallel worker partitioning + canonical merge
+		ws.exp_main.stats.exhaustive_claim = 1
+		local wid: u32 = 0
+		while wid < workers do
+			init_cli_cov(&ws.exp_wcov, &ws.exp_wsbits[0], &ws.exp_wtbits[0], &ws.exp_wobits[0], &ws.exp_wibits[0])
+			local wcfg: vexp.GengarExploreConfig
+			smem.copy(&wcfg as *u8, &ecfg as *const u8, sizeof(vexp.GengarExploreConfig))
+			wcfg.worker_id = wid
+			wcfg.worker_count = workers
+			vexp.explore_init(&ws.exp_worker, &wcfg, &ws.exp_wfront[0], 256, &ws.exp_wcorp[0], 128)
+			vexp.explore_attach_cov(&ws.exp_worker, &ws.exp_wcov)
+			run_explorer_loop(&ws.exp_worker, bank_mode)
+			vexp.explore_merge_results(&ws.exp_main, &ws.exp_worker)
+			wid += 1
+		end
+		if ws.exp_main.stats.unexplored_frontier == 0 and ws.exp_main.truncated == 0 then
+			ws.exp_main.stats.stop_reason = vexp.EXPLORE_STOP_EXHAUSTED
+		else
+			ws.exp_main.stats.stop_reason = vexp.EXPLORE_STOP_WORK_LIMIT
+			ws.exp_main.stats.exhaustive_claim = 0
+		end
+	end
+
+	// Confirm discovered failures via M4-style double-replay & find first confirmed failure
+	local first_fail_idx: i32 = -1
+	local ci: u32 = 0
+	while ci < ws.exp_main.corpus_len do
+		local ce: *vexp.GengarCorpusEntry = &ws.exp_main.corpus[ci]
+		if ce.fail_kind ~= vt.FAIL_NONE then
+			local ritem: vexp.GengarFrontierItem
+			smem.zero(&ritem as *u8, sizeof(vexp.GengarFrontierItem))
+			ritem.seed = ce.seed
+			ritem.path_len = ce.path_len
+			local k: u32 = 0
+			while k < ce.path_len and k < 16 do
+				ritem.choices[k] = ce.choices[k]
+				k += 1
+			end
+			local rev: vexp.GengarExploreEvalOut
+			eval_bank_frontier_item(ws.exp_main.cfg.strategy, bank_mode, &ritem, &rev, 0 as *bank.BankRunResult)
+			vexp.explore_confirm_failure(&ws.exp_main, ce, rev.passed, rev.fail_kind, rev.fail_cap_id, rev.fail_inv_code, rev.evidence.snap_hash)
+			if first_fail_idx < 0 and ce.confirm_status == vexp.EXPLORE_FAIL_CONFIRMED then
+				first_fail_idx = ci as i32
+			end
+		end
+		ci += 1
+	end
+
+	if first_fail_idx >= 0 then
+		local fe: *const vexp.GengarCorpusEntry = &ws.exp_main.corpus[first_fail_idx as usize]
+		if (out_ggr_path as u64) ~= 0 then
+			write_bank_ggr_artifact(ws, out_ggr_path, fe)
+		end
+		if (out_toml_path as u64) ~= 0 then
+			write_bank_toml_repro(ws, out_toml_path, bank_mode, fe)
+		end
+	end
+
+	if json_mode ~= 0 then
+		ob_cstr(&ob, "{\"model\":\"")
+		if bank_mode == bank.BANK_MODE_FIXED then ob_cstr(&ob, "fixed") else ob_cstr(&ob, "buggy") end
+		ob_cstr(&ob, "\",\"workers\":")
+		ob_u64(&ob, workers as u64)
+		ob_cstr(&ob, ",\"executions\":")
+		ob_u64(&ob, ws.exp_main.stats.executions)
+		ob_cstr(&ob, ",\"failures_found\":")
+		ob_u64(&ob, ws.exp_main.stats.failures_found)
+		ob_cstr(&ob, ",\"failures_confirmed\":")
+		ob_u64(&ob, ws.exp_main.stats.failures_confirmed)
+		ob_cstr(&ob, ",\"failures_divergent\":")
+		ob_u64(&ob, ws.exp_main.stats.failures_divergent)
+		ob_cstr(&ob, ",\"corpus_count\":")
+		ob_u64(&ob, ws.exp_main.stats.corpus_count)
+		ob_cstr(&ob, ",\"stop_reason\":")
+		ob_u64(&ob, ws.exp_main.stats.stop_reason as u64)
+		ob_cstr(&ob, ",\"exhaustive\":")
+		ob_u64(&ob, ws.exp_main.stats.exhaustive_claim as u64)
+		ob_cstr(&ob, ",\"cov_digest\":\"")
+		ob_hex64(&ob, ws.exp_main.stats.cov_digest)
+		ob_cstr(&ob, "\"}\n")
+	else
+		ob_cstr(&ob, "[GENGAR EXPLORE] model=")
+		if bank_mode == bank.BANK_MODE_FIXED then ob_cstr(&ob, "fixed") else ob_cstr(&ob, "buggy") end
+		ob_cstr(&ob, " workers=")
+		ob_u64(&ob, workers as u64)
+		ob_cstr(&ob, " execs=")
+		ob_u64(&ob, ws.exp_main.stats.executions)
+		ob_cstr(&ob, " fails=")
+		ob_u64(&ob, ws.exp_main.stats.failures_found)
+		ob_cstr(&ob, " confirmed=")
+		ob_u64(&ob, ws.exp_main.stats.failures_confirmed)
+		ob_cstr(&ob, " corpus=")
+		ob_u64(&ob, ws.exp_main.stats.corpus_count)
+		ob_cstr(&ob, " exhaustive=")
+		ob_u64(&ob, ws.exp_main.stats.exhaustive_claim as u64)
+		ob_cstr(&ob, " cov=")
+		ob_hex64(&ob, ws.exp_main.stats.cov_digest)
+		ob_cstr(&ob, "\n")
+	end
+	ob_flush_out(&ob)
+	if ws.exp_main.stats.failures_found > 0 then
+		return 1
+	end
+	return 0
+end
+
+// ============================================================================
 // Top-Level CLI Dispatcher Entry Point
 // ============================================================================
 
@@ -2039,6 +2695,10 @@ export function cli_main(
 		return cmd_run(ws, cbs, argc, argv)
 	elseif cstr_eq(cmd, "shrink") then
 		return cmd_shrink(ws, cbs, argc, argv)
+	elseif cstr_eq(cmd, "check") then
+		return cmd_check(ws, argc, argv)
+	elseif cstr_eq(cmd, "explore") then
+		return cmd_explore(ws, argc, argv)
 	elseif cstr_eq(cmd, "replay") then
 		return cmd_replay(ws, cbs, argc, argv)
 	elseif cstr_eq(cmd, "explain") then
@@ -2047,11 +2707,11 @@ export function cli_main(
 
 	local ob: OutBuf
 	ob_init(&ob, &ws.out_buf[0], OUT_BUF_CAP)
-	ob_cstr(&ob, "vapor: unknown command '")
+	ob_cstr(&ob, "gengar: unknown command '")
 	ob_cstr(&ob, cmd)
-	ob_cstr(&ob, "' (run 'vapor help' for usage)\n")
+	ob_cstr(&ob, "' (run 'gengar help' for usage)\n")
 	ob_flush_err(&ob)
-	return 1
+	return 2
 end
 
 end

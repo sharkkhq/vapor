@@ -5,6 +5,7 @@ import "gengar/lib.asm" as gengar
 import "./gengar_api.hydro" as capi
 import "./gengar_m3_api.hydro" as m3api
 import "./gengar_m4_api.hydro" as m4api
+import "./gengar_m5_api.hydro" as m5api
 
 alias gengar_catalog_move_count = capi.gengar_catalog_move_count
 alias gengar_catalog_move_kind_at = capi.gengar_catalog_move_kind_at
@@ -533,6 +534,84 @@ export gengar_ckpt_env_fork, function
 export gengar_shrink_v2, function
 export gengar_shrink_verify_standalone, function
 
+alias gengar_cov_v2_init = m5api.gengar_cov_v2_init
+alias gengar_cov_v2_reset = m5api.gengar_cov_v2_reset
+alias gengar_cov_v2_record_state = m5api.gengar_cov_v2_record_state
+alias gengar_cov_v2_record_transition = m5api.gengar_cov_v2_record_transition
+alias gengar_cov_v2_record_op = m5api.gengar_cov_v2_record_op
+alias gengar_cov_v2_record_inv = m5api.gengar_cov_v2_record_inv
+alias gengar_cov_v2_merge = m5api.gengar_cov_v2_merge
+alias gengar_cov_v2_digest = m5api.gengar_cov_v2_digest
+alias gengar_cov_v2_serialized_size = m5api.gengar_cov_v2_serialized_size
+alias gengar_cov_v2_serialize = m5api.gengar_cov_v2_serialize
+alias gengar_cov_v2_deserialize = m5api.gengar_cov_v2_deserialize
+alias gengar_choice_point_init = m5api.gengar_choice_point_init
+alias gengar_choice_point_add = m5api.gengar_choice_point_add
+alias gengar_choice_enum_tasks = m5api.gengar_choice_enum_tasks
+alias gengar_choice_enum_deliveries = m5api.gengar_choice_enum_deliveries
+alias gengar_choice_log_init = m5api.gengar_choice_log_init
+alias gengar_choice_log_reset = m5api.gengar_choice_log_reset
+alias gengar_choice_select = m5api.gengar_choice_select
+alias gengar_choice_select_prng = m5api.gengar_choice_select_prng
+alias gengar_gen_validate_move = m5api.gengar_gen_validate_move
+alias gengar_gen_validate_scenario = m5api.gengar_gen_validate_scenario
+alias gengar_gen_scenario = m5api.gengar_gen_scenario
+alias gengar_gen_mutate_scenario = m5api.gengar_gen_mutate_scenario
+alias gengar_explore_work_id = m5api.gengar_explore_work_id
+alias gengar_explore_partition_work = m5api.gengar_explore_partition_work
+alias gengar_explore_evidence_eq = m5api.gengar_explore_evidence_eq
+alias gengar_explore_init = m5api.gengar_explore_init
+alias gengar_explore_attach_cov = m5api.gengar_explore_attach_cov
+alias gengar_explore_attach_visited = m5api.gengar_explore_attach_visited
+alias gengar_explore_seed_frontier = m5api.gengar_explore_seed_frontier
+alias gengar_explore_next_item = m5api.gengar_explore_next_item
+alias gengar_explore_report_result = m5api.gengar_explore_report_result
+alias gengar_explore_confirm_failure = m5api.gengar_explore_confirm_failure
+alias gengar_explore_sort_corpus = m5api.gengar_explore_sort_corpus
+alias gengar_explore_merge_results = m5api.gengar_explore_merge_results
+alias gengar_explore_state_serialized_size = m5api.gengar_explore_state_serialized_size
+alias gengar_explore_state_save = m5api.gengar_explore_state_save
+alias gengar_explore_state_load = m5api.gengar_explore_state_load
+
+export gengar_cov_v2_init, function
+export gengar_cov_v2_reset, function
+export gengar_cov_v2_record_state, function
+export gengar_cov_v2_record_transition, function
+export gengar_cov_v2_record_op, function
+export gengar_cov_v2_record_inv, function
+export gengar_cov_v2_merge, function
+export gengar_cov_v2_digest, function
+export gengar_cov_v2_serialized_size, function
+export gengar_cov_v2_serialize, function
+export gengar_cov_v2_deserialize, function
+export gengar_choice_point_init, function
+export gengar_choice_point_add, function
+export gengar_choice_enum_tasks, function
+export gengar_choice_enum_deliveries, function
+export gengar_choice_log_init, function
+export gengar_choice_log_reset, function
+export gengar_choice_select, function
+export gengar_choice_select_prng, function
+export gengar_gen_validate_move, function
+export gengar_gen_validate_scenario, function
+export gengar_gen_scenario, function
+export gengar_gen_mutate_scenario, function
+export gengar_explore_work_id, function
+export gengar_explore_partition_work, function
+export gengar_explore_evidence_eq, function
+export gengar_explore_init, function
+export gengar_explore_attach_cov, function
+export gengar_explore_attach_visited, function
+export gengar_explore_seed_frontier, function
+export gengar_explore_next_item, function
+export gengar_explore_report_result, function
+export gengar_explore_confirm_failure, function
+export gengar_explore_sort_corpus, function
+export gengar_explore_merge_results, function
+export gengar_explore_state_serialized_size, function
+export gengar_explore_state_save, function
+export gengar_explore_state_load, function
+
 region rodata, alloc, align=16
 	emit gengar.rodata
 end
@@ -542,4 +621,5 @@ region text, alloc, exec, align=16
 	emit capi.text
 	emit m3api.text
 	emit m4api.text
+	emit m5api.text
 end

@@ -1,0 +1,274 @@
+// c_api/gengar_m5_api.hydro — Gengar M5 C ABI Exports (Coverage v2, Choice Points, Generator, Explore)
+// Every exported symbol takes <= 6 register arguments (zero stack args across aapcs64/sysv_x64/darwin_a64).
+
+module_version 2, 0, 0
+
+import "src/types.hydro" as vt
+import "src/coverage.hydro" as vcov
+import "src/choice.hydro" as vch
+import "src/explore.hydro" as vexp
+import "src/scheduler.hydro" as vsched
+import "src/net_v2.hydro" as vnet2
+
+export struct GengarConfirmReplay
+	passed:      u32
+	fail_kind:   u32
+	fail_cap_id: u32
+	fail_inv:    u32
+	snap_hash:   u64
+end
+
+const assert(sizeof(GengarConfirmReplay) == 24)
+
+region text
+
+// ---- Coverage v2 ----
+export function gengar_cov_v2_init(cov: *vcov.GengarCoverageV2, cfg: *const vcov.GengarCovV2Config): i32
+	allocations none
+	syscalls none
+	return vcov.cov_v2_init(cov, cfg)
+end
+
+export function gengar_cov_v2_reset(cov: *vcov.GengarCoverageV2)
+	allocations none
+	syscalls none
+	vcov.cov_v2_reset(cov)
+end
+
+export function gengar_cov_v2_record_state(cov: *vcov.GengarCoverageV2, state_hash: u64): u32
+	allocations none
+	syscalls none
+	if vcov.cov_v2_record_state(cov, state_hash) then
+		return 1
+	end
+	return 0
+end
+
+export function gengar_cov_v2_record_transition(cov: *vcov.GengarCoverageV2, prev_kind: u32, cur_kind: u32, state_hash: u64): u32
+	allocations none
+	syscalls none
+	if vcov.cov_v2_record_transition(cov, prev_kind, cur_kind, state_hash) then
+		return 1
+	end
+	return 0
+end
+
+export function gengar_cov_v2_record_op(cov: *vcov.GengarCoverageV2, op_kind: u32, op_subkind: u32, decision_action: u32, outcome_status: i32): u32
+	allocations none
+	syscalls none
+	if vcov.cov_v2_record_op(cov, op_kind, op_subkind, decision_action, outcome_status) then
+		return 1
+	end
+	return 0
+end
+
+export function gengar_cov_v2_record_inv(cov: *vcov.GengarCoverageV2, inv_id: u32, inv_status: i32, component_id: u32): u32
+	allocations none
+	syscalls none
+	if vcov.cov_v2_record_inv(cov, inv_id, inv_status, component_id) then
+		return 1
+	end
+	return 0
+end
+
+export function gengar_cov_v2_merge(dst: *vcov.GengarCoverageV2, src: *const vcov.GengarCoverageV2): i32
+	allocations none
+	syscalls none
+	return vcov.cov_v2_merge(dst, src)
+end
+
+export function gengar_cov_v2_digest(cov: *const vcov.GengarCoverageV2): u64
+	allocations none
+	syscalls none
+	return vcov.cov_v2_digest(cov)
+end
+
+export function gengar_cov_v2_serialized_size(cov: *const vcov.GengarCoverageV2): usize
+	allocations none
+	syscalls none
+	return vcov.cov_v2_serialized_size(cov)
+end
+
+export function gengar_cov_v2_serialize(cov: *const vcov.GengarCoverageV2, out_buf: *u8, out_cap: usize, out_written: *usize): i32
+	allocations none
+	syscalls none
+	return vcov.cov_v2_serialize(cov, out_buf, out_cap, out_written)
+end
+
+export function gengar_cov_v2_deserialize(cov: *vcov.GengarCoverageV2, data: *const u8, data_len: usize): i32
+	allocations none
+	syscalls none
+	return vcov.cov_v2_deserialize(cov, data, data_len)
+end
+
+// ---- Choice Points & Scenario Generator/Mutator ----
+export function gengar_choice_point_init(cp: *vch.GengarChoicePoint, domain: u32, step: u32, vtime_ns: u64)
+	allocations none
+	syscalls none
+	vch.choice_point_init(cp, domain, step, vtime_ns)
+end
+
+export function gengar_choice_point_add(cp: *vch.GengarChoicePoint, option_id: u64, causal_key: u64, tag: u32, flags: u32): i32
+	allocations none
+	syscalls none
+	return vch.choice_point_add(cp, option_id, causal_key, tag, flags)
+end
+
+export function gengar_choice_enum_tasks(sched: *const vsched.GengarScheduler, step: u32, vtime_ns: u64, out_cp: *vch.GengarChoicePoint): i32
+	allocations none
+	syscalls none
+	return vch.choice_enum_tasks(sched, step, vtime_ns, out_cp)
+end
+
+export function gengar_choice_enum_deliveries(net: *const vnet2.GengarNetV2, now_ns: u64, step: u32, out_cp: *vch.GengarChoicePoint): i32
+	allocations none
+	syscalls none
+	return vch.choice_enum_deliveries(net, now_ns, step, out_cp)
+end
+
+export function gengar_choice_log_init(log: *vch.GengarChoiceLog, records: *vch.GengarChoiceRecord, cap: u32)
+	allocations none
+	syscalls none
+	vch.choice_log_init(log, records, cap)
+end
+
+export function gengar_choice_log_reset(log: *vch.GengarChoiceLog)
+	allocations none
+	syscalls none
+	vch.choice_log_reset(log)
+end
+
+export function gengar_choice_select(cp: *const vch.GengarChoicePoint, index: u32, log: *vch.GengarChoiceLog, out_opt: *vch.GengarChoiceOption): i32
+	allocations none
+	syscalls none
+	return vch.choice_select(cp, index, log, out_opt)
+end
+
+export function gengar_choice_select_prng(cp: *const vch.GengarChoicePoint, rng: *vt.VaporRng, log: *vch.GengarChoiceLog, out_opt: *vch.GengarChoiceOption): i32
+	allocations none
+	syscalls none
+	return vch.choice_select_prng(cp, rng, log, out_opt)
+end
+
+export function gengar_gen_validate_move(mv: *const vt.VaporMove, node_count: u32, max_steps: u32, cap_mask: u32): i32
+	allocations none
+	syscalls none
+	return vch.gen_validate_move(mv, node_count, max_steps, cap_mask)
+end
+
+export function gengar_gen_validate_scenario(scn: *const vch.GengarGenScenario, moves: *const vt.VaporMove, move_count: u32, cap_mask: u32): i32
+	allocations none
+	syscalls none
+	return vch.gen_validate_scenario(scn, moves, move_count, cap_mask)
+end
+
+export function gengar_gen_scenario(cfg: *const vch.GengarGenConfig, out_scn: *vch.GengarGenScenario, out_moves: *vt.VaporMove, moves_cap: u32, out_res: *vch.GengarGenResult): i32
+	allocations none
+	syscalls none
+	return vch.gen_scenario(cfg, out_scn, out_moves, moves_cap, out_res)
+end
+
+export function gengar_gen_mutate_scenario(scn: *vch.GengarGenScenario, moves: *vt.VaporMove, move_count: *u32, moves_cap: u32, cfg: *const vch.GengarGenConfig, rng: *vt.VaporRng): i32
+	allocations none
+	syscalls none
+	return vch.gen_mutate_scenario(scn, moves, move_count, moves_cap, cfg, rng, 0 as *vch.GengarGenResult)
+end
+
+// ---- Deterministic Exploration Engine ----
+export function gengar_explore_work_id(base_seed: u64, work_idx: u64): u64
+	allocations none
+	syscalls none
+	return vexp.explore_work_id(base_seed, work_idx)
+end
+
+export function gengar_explore_partition_work(total_work: u64, worker_id: u32, worker_count: u32, out_start: *u64, out_count: *u64): i32
+	allocations none
+	syscalls none
+	return vexp.explore_partition_work(total_work, worker_id, worker_count, out_start, out_count)
+end
+
+export function gengar_explore_evidence_eq(a: *const vexp.GengarStateEvidence, b: *const vexp.GengarStateEvidence): u32
+	allocations none
+	syscalls none
+	if vexp.explore_evidence_eq(a, b) then
+		return 1
+	end
+	return 0
+end
+
+export function gengar_explore_init(exp: *vexp.GengarExplorer, cfg: *const vexp.GengarExploreConfig, frontier: *vexp.GengarFrontierItem, frontier_cap: u32, corpus: *vexp.GengarCorpusEntry, corpus_cap: u32): i32
+	allocations none
+	syscalls none
+	return vexp.explore_init(exp, cfg, frontier, frontier_cap, corpus, corpus_cap)
+end
+
+export function gengar_explore_attach_cov(exp: *vexp.GengarExplorer, cov: *vcov.GengarCoverageV2)
+	allocations none
+	syscalls none
+	vexp.explore_attach_cov(exp, cov)
+end
+
+export function gengar_explore_attach_visited(exp: *vexp.GengarExplorer, visited: *vexp.GengarStateEvidence, visited_cap: u32)
+	allocations none
+	syscalls none
+	vexp.explore_attach_visited(exp, visited, visited_cap)
+end
+
+export function gengar_explore_seed_frontier(exp: *vexp.GengarExplorer): i32
+	allocations none
+	syscalls none
+	return vexp.explore_seed_frontier(exp)
+end
+
+export function gengar_explore_next_item(exp: *vexp.GengarExplorer, out_item: *vexp.GengarFrontierItem): i32
+	allocations none
+	syscalls none
+	return vexp.explore_next_item(exp, out_item)
+end
+
+export function gengar_explore_report_result(exp: *vexp.GengarExplorer, item: *const vexp.GengarFrontierItem, ev: *const vexp.GengarExploreEvalOut): i32
+	allocations none
+	syscalls none
+	return vexp.explore_report_result(exp, item, ev)
+end
+
+export function gengar_explore_confirm_failure(exp: *vexp.GengarExplorer, entry: *vexp.GengarCorpusEntry, rep: *const GengarConfirmReplay): i32
+	allocations none
+	syscalls none
+	if (rep as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return vexp.explore_confirm_failure(exp, entry, rep.passed, rep.fail_kind, rep.fail_cap_id, rep.fail_inv, rep.snap_hash)
+end
+
+export function gengar_explore_sort_corpus(exp: *vexp.GengarExplorer)
+	allocations none
+	syscalls none
+	vexp.explore_sort_corpus(exp)
+end
+
+export function gengar_explore_merge_results(dst: *vexp.GengarExplorer, src: *const vexp.GengarExplorer): i32
+	allocations none
+	syscalls none
+	return vexp.explore_merge_results(dst, src)
+end
+
+export function gengar_explore_state_serialized_size(exp: *const vexp.GengarExplorer): usize
+	allocations none
+	syscalls none
+	return vexp.explore_state_serialized_size(exp)
+end
+
+export function gengar_explore_state_save(exp: *const vexp.GengarExplorer, out_buf: *u8, out_cap: usize, out_written: *usize): i32
+	allocations none
+	syscalls none
+	return vexp.explore_state_save(exp, out_buf, out_cap, out_written)
+end
+
+export function gengar_explore_state_load(exp: *vexp.GengarExplorer, data: *const u8, data_len: usize): i32
+	allocations none
+	syscalls none
+	return vexp.explore_state_load(exp, data, data_len)
+end
+
+end
