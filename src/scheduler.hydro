@@ -125,20 +125,36 @@ export function sched_spawn(sched: *GengarScheduler, task_id: u32, node_id: u32,
 	if find_task(sched, task_id) >= 0 then
 		return vt.GENGAR_ERR_DUPLICATE_ID
 	end
+	local slot: i32 = -1
 	for i in 0 ..< sched.task_cap do
 		if sched.tasks[i].state == TASK_FREE then
-			local t: *GengarTask = &sched.tasks[i]
-			smem.zero(t as *u8, sizeof(GengarTask))
-			t.task_id = task_id
-			t.node_id = node_id
-			t.state = TASK_READY
-			t.priority = priority
-			t.user_ctx = user_ctx
-			sched.task_count = sched.task_count + 1
-			return vt.VAPOR_OK
+			slot = i as i32
+			break
 		end
 	end
-	return vt.VAPOR_ERR_FULL
+	if slot < 0 then
+		for i in 0 ..< sched.task_cap do
+			if sched.tasks[i].state == TASK_COMPLETED then
+				slot = i as i32
+				break
+			end
+		end
+	end
+	if slot < 0 then
+		return vt.VAPOR_ERR_FULL
+	end
+	local t: *GengarTask = &sched.tasks[slot as u32]
+	local was_free: bool = (t.state == TASK_FREE)
+	smem.zero(t as *u8, sizeof(GengarTask))
+	t.task_id = task_id
+	t.node_id = node_id
+	t.state = TASK_READY
+	t.priority = priority
+	t.user_ctx = user_ctx
+	if was_free then
+		sched.task_count = sched.task_count + 1
+	end
+	return vt.VAPOR_OK
 end
 
 export function sched_yield(sched: *GengarScheduler, task_id: u32, now_ns: u64): i32
@@ -212,7 +228,7 @@ end
 export function sched_block_timer(sched: *GengarScheduler, task_id: u32, wake_at_ns: u64, now_ns: u64): i32
 	allocations none
 	syscalls none
-	if (sched as u64) == 0 then
+	if (sched as u64) == 0 or wake_at_ns == 0xFFFFFFFFFFFFFFFF then
 		return vt.VAPOR_ERR_INVAL
 	end
 	local idx: i32 = find_task(sched, task_id)
@@ -395,6 +411,9 @@ export function sched_select_next(sched: *GengarScheduler, now_ns: u64, out_task
 	syscalls none
 	if (sched as u64) == 0 or (out_task_id as u64) == 0 then
 		return vt.VAPOR_ERR_INVAL
+	end
+	if sched.current_task_id ~= 0 then
+		return vt.GENGAR_ERR_BUSY
 	end
 	out_task_id[0] = 0
 	sched_advance_timers(sched, now_ns)

@@ -179,7 +179,12 @@ function check_parent(fs: *GengarFs, node: u32, parent: u32, moving: u32): i32
 	allocations none
 	syscalls none
 	local id: u32 = parent
+	local steps: u32 = 0
 	while id ~= 0 do
+		if steps >= fs.inode_cap then
+			return vt.VAPOR_ERR_INVAL
+		end
+		steps = steps + 1
 		if id == moving then
 			return vt.VAPOR_ERR_INVAL
 		end
@@ -537,6 +542,10 @@ export function fs_on_node_restart(fs: *GengarFs, node_id: u32, now_ns: u64): u3
 	allocations none
 	syscalls none
 	if (fs.st as u64) == 0 or node_id >= 64 then
+		return 0
+	end
+	local bit: u64 = (1 as u64) << (node_id as u64)
+	if (fs.st.crashed_mask & bit) == 0 then
 		return 0
 	end
 	vst2.storage_v2_on_node_restart(fs.st, node_id, now_ns)

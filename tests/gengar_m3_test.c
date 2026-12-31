@@ -393,9 +393,7 @@ static int test_s5_storage_and_fs(void) {
     gengar_fs_rename_req_t rreq = {0, dir_id, dir_id, 0, 0xF1, 0xF2, 140};
     CHECK(gengar_fs_rename(&fs, &rreq) == GENGAR_OK);
     CHECK(gengar_fs_lookup(&fs, 0, dir_id, 0xF2, &found) == GENGAR_OK);
-    gengar_storage_v2_on_node_crash(&st, 0, 150);
     gengar_fs_on_node_crash(&fs, 0, 150);
-    gengar_storage_v2_on_node_restart(&st, 0, 160);
     gengar_fs_on_node_restart(&fs, 0, 160);
     CHECK(gengar_fs_lookup(&fs, 0, dir_id, 0xF1, &found) == GENGAR_OK && found == file_id);
     CHECK(gengar_fs_lookup(&fs, 0, dir_id, 0xF2, &found) == VAPOR_ERR_NOT_FOUND);
@@ -454,6 +452,8 @@ static int test_s7_sched_res_disc(void) {
     CHECK(gengar_sched_spawn(&sched, 2, 0, 10, 0) == GENGAR_OK);
     uint32_t picked = 0;
     CHECK(gengar_sched_select_next(&sched, 100, &picked) == GENGAR_OK && picked == 1);
+    /* Selecting while task 1 is still RUNNING returns GENGAR_ERR_BUSY */
+    CHECK(gengar_sched_select_next(&sched, 100, &picked) == GENGAR_ERR_BUSY);
     CHECK(gengar_sched_block_wait(&sched, 1, 0xCAFE, 100) == GENGAR_OK);
     CHECK(gengar_sched_select_next(&sched, 100, &picked) == GENGAR_OK && picked == 2);
     CHECK(gengar_sched_block_timer(&sched, 2, 500, 100) == GENGAR_OK);
@@ -480,6 +480,10 @@ static int test_s7_sched_res_disc(void) {
     CHECK(gengar_res_fd_open(&res, 0, 100, &fd1) == GENGAR_OK);
     CHECK(gengar_res_fd_open(&res, 0, 100, &fd2) == GENGAR_OK);
     CHECK(gengar_res_fd_open(&res, 0, 100, &fd3) == GENGAR_ERR_NO_FD);
+    /* Double-close / unknown FD rejected */
+    CHECK(gengar_res_fd_close(&res, 0, fd1, 100) == GENGAR_OK);
+    CHECK(gengar_res_fd_close(&res, 0, fd1, 100) == VAPOR_ERR_NOT_FOUND);
+    CHECK(gengar_res_fd_close(&res, 0, 999, 100) == VAPOR_ERR_NOT_FOUND);
     gengar_res_on_node_crash(&res, 0, 200);
     CHECK(gengar_res_is_clean(&res, 0) == 1);
 

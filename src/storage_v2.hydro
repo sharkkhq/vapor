@@ -329,11 +329,23 @@ export function storage_v2_write(st: *GengarStorageV2, node_id: u32, key: u64, v
 	smem.zero(&entry as *u8, sizeof(GengarStorageV2Entry))
 	if i < st.entry_count then
 		entry = st.entries[i]
-		used = used - (entry.vol_len as u64)
+		local prev_res: u32 = entry.vol_len
+		if (entry.flags & ST2_HAS_DUR) ~= 0 and entry.dur_len > prev_res then
+			prev_res = entry.dur_len
+		end
+		if used >= (prev_res as u64) then
+			used = used - (prev_res as u64)
+		else
+			used = 0
+		end
 	elseif i == st.entry_cap then
 		return vt.VAPOR_ERR_FULL
 	end
-	if used + (byte_len as u64) > st.capacity_bytes then
+	local new_res: u32 = byte_len
+	if (entry.flags & ST2_HAS_DUR) ~= 0 and entry.dur_len > new_res then
+		new_res = entry.dur_len
+	end
+	if used + (new_res as u64) > st.capacity_bytes then
 		return vt.GENGAR_ERR_NO_SPACE
 	end
 	if st.write_seq == 0xFFFFFFFFFFFFFFFF then

@@ -102,31 +102,31 @@ Use the [Sapphire 2.0 migration guide](https://github.com/sharkkhq/sapphire/blob
 
 ### Interception model
 
-- [ ] Define the boundary: capabilities own state, hooks choose outcomes, observers only receive immutable records. Give applications a small service interface with both normal and simulated adapters.
-- [ ] Specify typed requests and outcomes for send/receive, connect/disconnect, read/write/sync, time/timer, process lifecycle, allocation, task scheduling and random draws. Include node, capability, operation identity and virtual time.
-- [ ] Implement `PASS`, `DROP`, `DELAY`, `DUPLICATE`, `CORRUPT`, `FAIL`, `STALL` and `REDIRECT` where meaningful. Define legal combinations, payload ownership, completion, cancellation and error propagation for each operation.
-- [ ] Define hook priority, stable tie-breaking, short-circuiting, nested calls and reentrancy. Validate unsupported decisions before state changes. Specify which decisions consume randomness and record the resulting choice.
-- [ ] Separate fault policies from mechanisms. Express escalation, duration, targeting, immunity and recovery as composable policies; test conflicting decisions and cleanup on reset.
-- [ ] Provide a no-hook path and caller-owned scratch sizing. Measure disabled, pass-through and active hook overhead against M0. Test queue exhaustion without partial or duplicate application.
+- [x] Define the boundary: capabilities own state, hooks choose outcomes, observers only receive immutable records. Give applications a small service interface with both normal and simulated adapters. *(See `src/hooks.hydro`, `src/observe.hydro`, `src/service.hydro`, `docs/m3-hooks-and-services.md`.)*
+- [x] Specify typed requests and outcomes for send/receive, connect/disconnect, read/write/sync, time/timer, process lifecycle, allocation, task scheduling and random draws. Include node, capability, operation identity and virtual time.
+- [x] Implement `PASS`, `DROP`, `DELAY`, `DUPLICATE`, `CORRUPT`, `FAIL`, `STALL` and `REDIRECT` where meaningful. Define legal combinations, payload ownership, completion, cancellation and error propagation for each operation.
+- [x] Define hook priority, stable tie-breaking, short-circuiting, nested calls and reentrancy. Validate unsupported decisions before state changes. Specify which decisions consume randomness and record the resulting choice.
+- [x] Separate fault policies from mechanisms. Express escalation, duration, targeting, immunity and recovery as composable policies; test conflicting decisions and cleanup on reset.
+- [x] Provide a no-hook path and caller-owned scratch sizing. Measure disabled, pass-through and active hook overhead against M0. Test queue exhaustion without partial or duplicate application.
 
 ### Built-in capabilities
 
-- [ ] **Process:** centralize node lifecycle, crash, restart and volatile-state loss. Define ordering across network, storage, clock and application callbacks, including pending I/O and repeated crashes. Keep episode reset distinct from reboot.
-- [ ] **Network:** add directional links, bandwidth, queue pressure, connection state and deterministic delivery ordering. Test partition healing, queued packets during reboot and equivalent push/pull delivery.
-- [ ] **Storage:** model partial writes, capacity failures, flush ordering and crash points. Test which acknowledged writes survive recovery under each declared durability policy.
-- [ ] **Clock:** separate causal, monotonic and wall time. Add drift, jumps, freezes, deadlines and timers; check rounding, signed skew, saturation and wakeup ordering.
-- [ ] **Scheduler:** model cooperative yield, block, wake and task completion. Expose the ready set and selected task as deterministic choices. Distinguish deadlock from a future timer wakeup.
-- [ ] **Resources:** simulate allocation failure, descriptor exhaustion, queue pressure and release. Keep simulated limits separate from exhaustion of the simulator's own buffers.
-- [ ] **Filesystem:** layer open, rename, truncate, directory updates and sync over storage. Document persistence guarantees and test interrupted metadata operations.
-- [ ] **Discovery:** model membership changes, stale answers, expiry and resolver failures using virtual time and network state.
-- [ ] **Custom:** publish a minimal external service example with its own operations, event handling, invariant, state digest and restart behavior. Exercise it through Hydro and C.
+- [x] **Process:** centralize node lifecycle, crash, restart and volatile-state loss. Define ordering across network, storage, clock and application callbacks, including pending I/O and repeated crashes. Keep episode reset distinct from reboot. *(See `src/process.hydro`, `src/service.hydro`.)*
+- [x] **Network:** add directional links, bandwidth, queue pressure, connection state and deterministic delivery ordering. Test partition healing, queued packets during reboot and equivalent push/pull delivery. *(See `src/net_v2.hydro`.)*
+- [x] **Storage:** model partial writes, capacity failures, flush ordering and crash points. Test which acknowledged writes survive recovery under each declared durability policy. *(See `src/storage_v2.hydro`.)*
+- [x] **Clock:** separate causal, monotonic and wall time. Add drift, jumps, freezes, deadlines and timers; check rounding, signed skew, saturation and wakeup ordering. *(See `src/clock_v2.hydro`.)*
+- [x] **Scheduler:** model cooperative yield, block, wake and task completion. Expose the ready set and selected task as deterministic choices. Distinguish deadlock from a future timer wakeup. *(See `src/scheduler.hydro`.)*
+- [x] **Resources:** simulate allocation failure, descriptor exhaustion, queue pressure and release. Keep simulated limits separate from exhaustion of the simulator's own buffers. *(See `src/resources.hydro`.)*
+- [x] **Filesystem:** layer open, rename, truncate, directory updates and sync over storage. Document persistence guarantees and test interrupted metadata operations. *(See `src/fs.hydro`.)*
+- [x] **Discovery:** model membership changes, stale answers, expiry and resolver failures using virtual time and network state. *(See `src/discovery.hydro`.)*
+- [x] **Custom:** publish a minimal external service example with its own operations, event handling, invariant, state digest and restart behavior. Exercise it through Hydro and C. *(See `examples/custom_kv_service.hydro`, `examples/custom_kv_host.asm`, `tests/gengar_m3_test.c`.)*
 
 ### Observers and application integration
 
-- [ ] Emit ordered records for moves, events, operation decisions, lifecycle transitions and invariant failures. Keep observer state outside simulation snapshots and RNG streams.
-- [ ] Define bounded-buffer behavior for optional telemetry versus required replay evidence. Report truncation explicitly without changing simulated outcomes.
-- [ ] Add cross-capability safety checks and virtual-time liveness deadlines with stable invariant IDs. Report the failing component, operation and first failing step.
-- [ ] Run one application through both normal and simulated adapters without changing its business logic. Port the Multiwire harness to the public service boundary and compare its no-fault behavior.
+- [x] Emit ordered records for moves, events, operation decisions, lifecycle transitions and invariant failures. Keep observer state outside simulation snapshots and RNG streams. *(See `src/observe.hydro`, `src/service.hydro`.)*
+- [x] Define bounded-buffer behavior for optional telemetry versus required replay evidence. Report truncation explicitly without changing simulated outcomes.
+- [x] Add cross-capability safety checks and virtual-time liveness deadlines with stable invariant IDs. Report the failing component, operation and first failing step. *(See `src/invariants.hydro`.)*
+- [x] Run one application through both normal and simulated adapters without changing its business logic. Port the Multiwire harness to the public service boundary and compare its no-fault behavior. *(See `examples/dual_adapter_app.hydro`, `tests/multiwire_service_adapter.hydro`; live `test-multiwire` remains gated on upstream Multiwire migrating its legacy Sapphire 1.x `.asm` stdlib imports.)*
 
 **Exit:** A crash during an outstanding write and delayed send produces a documented, reproducible outcome across all affected services. Enabling coverage or tracing does not change decisions, failure signature or trace hash.
 

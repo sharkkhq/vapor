@@ -69,7 +69,7 @@ export struct GengarObserver
 	enabled:             u32              // +0x18 0 = disabled (zero overhead), 1 = active
 	truncated:           u32              // +0x1C 1 if any record was dropped/overwritten
 	kind_mask:           u32              // +0x20 bitmask of (1 << OBS_KIND_*) or 0xFFFFFFFF for all
-	_pad:                u32              // +0x24
+	in_emit:             u32              // +0x24 reentrancy guard (0 = idle, 1 = inside obs_emit)
 	total_emitted:       u64              // +0x28 total records attempted (including dropped)
 	dropped_count:       u64              // +0x30 total records dropped/overwritten due to cap
 	first_truncated_seq: u64              // +0x38 sequence number of first truncated record (0 if none)
@@ -167,7 +167,7 @@ end
 export function obs_emit(obs: *GengarObserver, now_ns: u64, step: u32, kind: u32, cap_id: u32, node_id: u32, op_or_code: u32, action_or_status: i32, a0: u64, a1: u64, a2: u64)
 	allocations none
 	syscalls none
-	if (obs as u64) == 0 or obs.enabled == 0 then
+	if (obs as u64) == 0 or obs.enabled == 0 or obs.in_emit ~= 0 then
 		return
 	end
 	if kind < 32 then
@@ -176,6 +176,7 @@ export function obs_emit(obs: *GengarObserver, now_ns: u64, step: u32, kind: u32
 			return
 		end
 	end
+	obs.in_emit = 1
 
 	obs.total_emitted = obs.total_emitted + 1
 	local seq: u64 = obs.total_emitted
@@ -233,6 +234,7 @@ export function obs_emit(obs: *GengarObserver, now_ns: u64, step: u32, kind: u32
 		// Callback return value is intentionally ignored so observers cannot alter simulation.
 		local _rc: i32 = disp.call_obs_emit(obs.emit_fn, obs.emit_ctx, &rec as *const u8)
 	end
+	obs.in_emit = 0
 end
 
 export function obs_is_truncated(obs: *const GengarObserver): u32
@@ -255,7 +257,7 @@ export function obs_record_at(obs: *const GengarObserver, index: u32, out_rec: *
 		return vt.VAPOR_ERR_NOT_FOUND
 	end
 	if obs.mode == OBS_MODE_RING and obs.count == obs.cap then
-		local real_idx: u32 = (obs.write_idx + index) % obs.cap
+		local real_idx: u32 = (((obs.write_idx as u64) + (index as u64)) % (obs.cap as u64)) as u32
 		out_rec[0] = obs.buf[real_idx]
 	else
 		out_rec[0] = obs.buf[index]

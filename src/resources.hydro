@@ -163,13 +163,15 @@ export function res_alloc(res: *GengarResources, node_id: u32, bytes: u64, now_n
 		return vt.VAPOR_ERR_STALLED
 	end
 
+	// Reject u64 overflow even when mem_limit == 0 (unlimited)
+	if bytes > (0xFFFFFFFFFFFFFFFF - nd.mem_used) then
+		nd.alloc_fail_count = nd.alloc_fail_count + 1
+		return vt.GENGAR_ERR_NO_MEM
+	end
 	// Check simulated memory limit (GENGAR_ERR_NO_MEM — distinct from simulator buffer VAPOR_ERR_FULL!)
-	if nd.mem_limit > 0 then
-		local next_used: u64 = vt.sat_add_u64(nd.mem_used, bytes)
-		if next_used > nd.mem_limit then
-			nd.alloc_fail_count = nd.alloc_fail_count + 1
-			return vt.GENGAR_ERR_NO_MEM
-		end
+	if nd.mem_limit > 0 and (nd.mem_used + bytes) > nd.mem_limit then
+		nd.alloc_fail_count = nd.alloc_fail_count + 1
+		return vt.GENGAR_ERR_NO_MEM
 	end
 
 	// Find simulator tracking slot (VAPOR_ERR_FULL if simulator tracking table is exhausted)
@@ -282,12 +284,29 @@ export function res_fd_open(res: *GengarResources, node_id: u32, now_ns: u64, ou
 		nd.fd_fail_count = nd.fd_fail_count + 1
 		return vt.GENGAR_ERR_NO_FD
 	end
+	// Track live FD in res.allocs with bytes == 0 when allocs table is provided
+	local fd: u32 = nd.next_fd
+	if (res.allocs as u64) ~= 0 and res.alloc_cap > 0 then
+		local slot: u32 = res.alloc_cap
+		for i in 0 ..< res.alloc_cap do
+			if res.allocs[i].active == 0 then
+				slot = i
+				break
+			end
+		end
+		if slot >= res.alloc_cap then
+			return vt.VAPOR_ERR_FULL
+		end
+		res.allocs[slot].alloc_id = fd as u64
+		res.allocs[slot].bytes = 0
+		res.allocs[slot].node_id = node_id
+		res.allocs[slot].active = 1
+	end
 	nd.fd_used = nd.fd_used + 1
 	if nd.fd_used > nd.fd_peak then
 		nd.fd_peak = nd.fd_used
 	end
 	nd.fd_open_count = nd.fd_open_count + 1
-	local fd: u32 = nd.next_fd
 	nd.next_fd = fd + 1
 	out_fd[0] = fd
 	return vt.VAPOR_OK
@@ -322,6 +341,20 @@ export function res_fd_close(res: *GengarResources, node_id: u32, fd: u32, now_n
 	if res.nodes[node_id].fd_used == 0 then
 		return vt.VAPOR_ERR_NOT_FOUND
 	end
+	if (res.allocs as u64) ~= 0 and res.alloc_cap > 0 then
+		local found: bool = false
+		for i in 0 ..< res.alloc_cap do
+			if res.allocs[i].active ~= 0 and res.allocs[i].bytes == 0 and res.allocs[i].node_id == node_id and res.allocs[i].alloc_id == (fd as u64) then
+				res.allocs[i].active = 0
+				res.allocs[i].alloc_id = 0
+				found = true
+				break
+			end
+		end
+		if not found then
+			return vt.VAPOR_ERR_NOT_FOUND
+		end
+	end
 	res.nodes[node_id].fd_used = res.nodes[node_id].fd_used - 1
 	return vt.VAPOR_OK
 end
@@ -334,10 +367,14 @@ export function res_queue_acquire(res: *GengarResources, node_id: u32, count: u3
 		return vt.VAPOR_ERR_INVAL
 	end
 	local nd: *GengarResNode = &res.nodes[node_id]
-	if nd.queue_limit > 0 and (nd.queue_used + count) > nd.queue_limit then
+	local next_q: u64 = (nd.queue_used as u64) + (count as u64)
+	if next_q > 0xFFFFFFFF then
 		return vt.VAPOR_ERR_FULL
 	end
-	nd.queue_used = nd.queue_used + count
+	if nd.queue_limit > 0 and next_q > (nd.queue_limit as u64) then
+		return vt.VAPOR_ERR_FULL
+	end
+	nd.queue_used = next_q as u32
 	return vt.VAPOR_OK
 end
 

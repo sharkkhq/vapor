@@ -148,12 +148,8 @@ export function sim_env_crash_node(env: *GengarSimEnv, node_id: u32, now_ns: u64
 		return vt.VAPOR_ERR_INVAL
 	end
 	env.now_ns = now_ns
-	if (env.proc as u64) ~= 0 then
-		local prc: i32 = vproc.proc_crash(env.proc, node_id, now_ns)
-		if prc ~= vt.VAPOR_OK then
-			return prc
-		end
-	end
+	// Crash all capability subsystems first in strict deterministic tier order so any
+	// application listener notified by GengarProcess sees consistent post-crash state.
 	if (env.net as u64) ~= 0 then
 		local _d: u32 = vnet2.net_v2_on_node_crash(env.net, node_id, now_ns)
 	end
@@ -176,6 +172,9 @@ export function sim_env_crash_node(env: *GengarSimEnv, node_id: u32, now_ns: u64
 	if (env.disc as u64) ~= 0 then
 		local _dc: u32 = vdisc.disc_on_node_crash(env.disc, node_id, now_ns)
 	end
+	if (env.proc as u64) ~= 0 then
+		return vproc.proc_crash(env.proc, node_id, now_ns)
+	end
 	return vt.VAPOR_OK
 end
 
@@ -185,15 +184,17 @@ export function sim_env_restart_node(env: *GengarSimEnv, node_id: u32, now_ns: u
 	if (env as u64) == 0 then
 		return vt.VAPOR_ERR_INVAL
 	end
-	env.now_ns = now_ns
-	if (env.proc as u64) ~= 0 then
-		local prc: i32 = vproc.proc_restart(env.proc, node_id, now_ns)
-		if prc ~= vt.VAPOR_OK then
-			return prc
-		end
+	if (env.proc as u64) ~= 0 and not vproc.proc_is_crashed(env.proc, node_id) then
+		return vt.GENGAR_ERR_NOT_READY
 	end
+	env.now_ns = now_ns
+	// Restart all capability subsystems first so app listeners notified by GengarProcess
+	// can immediately perform network/storage/fs operations on the restarted node.
 	if (env.net as u64) ~= 0 then
 		local _n: u32 = vnet2.net_v2_on_node_restart(env.net, node_id, now_ns)
+	end
+	if (env.fs as u64) ~= 0 then
+		local _f: u32 = vfs.fs_on_node_restart(env.fs, node_id, now_ns)
 	end
 	if (env.storage as u64) ~= 0 then
 		local _s: u32 = vst2.storage_v2_on_node_restart(env.storage, node_id, now_ns)
@@ -202,8 +203,8 @@ export function sim_env_restart_node(env: *GengarSimEnv, node_id: u32, now_ns: u
 		env.clock.causal_now_ns = now_ns
 		local _c: i32 = vclk2.clock_v2_on_node_restart(env.clock, node_id)
 	end
-	if (env.fs as u64) ~= 0 then
-		local _f: u32 = vfs.fs_on_node_restart(env.fs, node_id, now_ns)
+	if (env.proc as u64) ~= 0 then
+		return vproc.proc_restart(env.proc, node_id, now_ns)
 	end
 	return vt.VAPOR_OK
 end
@@ -491,6 +492,9 @@ export function svc_net_recv(svc: *const GengarService, out_src: *u32, out_buf: 
 	syscalls none
 	if (svc as u64) == 0 or svc.ctx == 0 then
 		return vt.VAPOR_ERR_INVAL
+	end
+	if svc.net_recv_fn ~= 0 then
+		return disp.call_svc_op(svc.net_recv_fn, svc.ctx, svc.node_id, out_src as u64, out_buf as u64, out_len as u64) as i32
 	end
 	if svc.is_simulated ~= 0 then
 		return sim_svc_net_recv(svc.ctx as *GengarSimEnv, svc.node_id, out_src, out_buf, buf_cap, out_len)

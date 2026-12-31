@@ -179,6 +179,9 @@ export function disc_register(disc: *GengarDiscovery, service_id: u32, node_id: 
 		return vt.VAPOR_OK
 	end
 
+	// Expire stale authoritative records before checking for free slots
+	local _exp: u32 = disc_expire(disc, now_ns)
+
 	// Update existing or allocate free slot
 	local slot: i32 = -1
 	for i in 0 ..< disc.record_cap do
@@ -396,13 +399,12 @@ export function disc_resolve(disc: *GengarDiscovery, client_node: u32, service_i
 		end
 	end
 
-	// Fallback to client's local resolver cache (serves stale answer if allow_stale != 0)
+	// Fallback to client's local resolver cache (only when allow_stale != 0)
 	if (disc.cache as u64) ~= 0 then
 		for i in 0 ..< disc.cache_cap do
 			local c: *const GengarDiscCacheEntry = &disc.cache[i]
 			if c.valid ~= 0 and c.client_node == client_node and c.service_id == service_id then
-				local expired: bool = now_ns >= c.expires_at_ns
-				if not expired or allow_stale ~= 0 then
+				if allow_stale ~= 0 then
 					out_node[0] = c.target_node
 					out_port[0] = c.port
 					if (out_version as u64) ~= 0 then

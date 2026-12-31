@@ -78,7 +78,7 @@ export struct GengarNetV2
 	node_cap:         u32                  // +0x50
 	cap_id:           u32                  // +0x54
 	cur_step:         u32                  // +0x58
-	_pad:             u32                  // +0x5C
+	in_deliver:       u32                  // +0x5C reentrancy guard (defers payload compaction during deliver_fn)
 	crashed_mask:     u64                  // +0x60
 	last_now_ns:      u64                  // +0x68
 	pkt_seq:          u64                  // +0x70
@@ -128,11 +128,24 @@ function find_link(net: *const GengarNetV2, src: u32, dst: u32): i32
 	return -1
 end
 
+function sat_mul_u64(a: u64, b: u64): u64
+	allocations none
+	syscalls none
+	calls none
+	if a == 0 or b == 0 then
+		return 0
+	end
+	if a > (0xFFFFFFFFFFFFFFFF / b) then
+		return 0xFFFFFFFFFFFFFFFF
+	end
+	return a * b
+end
+
 function compact_payload_if_empty(net: *GengarNetV2)
 	allocations none
 	syscalls none
 	calls none
-	if net.pkt_in_flight == 0 then
+	if net.pkt_in_flight == 0 and net.in_deliver == 0 then
 		net.payload_used = 0
 	end
 end
@@ -423,10 +436,11 @@ export function net_v2_send(net: *GengarNetV2, src: u32, dst: u32, data: *const 
 		return vt.VAPOR_OK
 	end
 
+	local fault_delta: u64 = 0
 	local actual_dst: u32 = dst
 	if dec.action == vhk.DECISION_REDIRECT or (dec.flags & vhk.DEC_MOD_REDIRECT) ~= 0 then
 		actual_dst = dec.redirect_node
-		net.faults_injected = net.faults_injected + 1
+		fault_delta = fault_delta + 1
 	end
 
 	local copies: u32 = 1
@@ -436,13 +450,13 @@ export function net_v2_send(net: *GengarNetV2, src: u32, dst: u32, data: *const 
 			extra = 1
 		end
 		copies = vt.sat_add_u32(1, extra)
-		net.faults_injected = net.faults_injected + 1
+		fault_delta = fault_delta + 1
 	end
 
 	local extra_delay_ns: u64 = 0
 	if dec.action == vhk.DECISION_DELAY or (dec.flags & vhk.DEC_MOD_DELAY) ~= 0 then
 		extra_delay_ns = dec.delay_ns
-		net.faults_injected = net.faults_injected + 1
+		fault_delta = fault_delta + 1
 	end
 
 	local do_corrupt: bool = (dec.action == vhk.DECISION_CORRUPT) or ((dec.flags & vhk.DEC_MOD_CORRUPT) ~= 0)
@@ -453,30 +467,43 @@ export function net_v2_send(net: *GengarNetV2, src: u32, dst: u32, data: *const 
 		local lnk: *GengarNetLink = &net.links[lidx as u32]
 		if lnk.partitioned ~= 0 then
 			net.dropped_count = net.dropped_count + 1
-			net.faults_injected = net.faults_injected + 1
+			net.faults_injected = net.faults_injected + fault_delta + 1
 			return vt.VAPOR_OK
 		end
-		// Check link queue pressure atomically before mutating anything
-		if lnk.max_queue_pkts > 0 and (lnk.queued_pkts + copies) > lnk.max_queue_pkts then
+		// Check link queue pressure atomically in u64 before mutating anything
+		if lnk.max_queue_pkts > 0 and ((lnk.queued_pkts as u64) + (copies as u64)) > (lnk.max_queue_pkts as u64) then
 			net.queue_drop_count = net.queue_drop_count + 1
 			return vt.VAPOR_ERR_FULL
 		end
-		local total_bytes_u64: u64 = (len as u64) * (copies as u64)
+		local total_bytes_u64: u64 = sat_mul_u64(len as u64, copies as u64)
 		if lnk.max_queue_bytes > 0 and ((lnk.queued_bytes as u64) + total_bytes_u64) > (lnk.max_queue_bytes as u64) then
 			net.queue_drop_count = net.queue_drop_count + 1
 			return vt.VAPOR_ERR_FULL
 		end
 	end
 
-	// Check simulator packet & payload buffer capacity atomically before mutating anything!
+	// Check simulator packet & payload buffer capacity atomically in u64 before mutating anything!
 	compact_payload_if_empty(net)
-	if (net.pkt_in_flight + copies) > net.pkt_cap then
+	if ((net.pkt_in_flight as u64) + (copies as u64)) > (net.pkt_cap as u64) then
 		return vt.VAPOR_ERR_FULL
 	end
-	local need_payload: u64 = (len as u64) * (copies as u64)
+	local free_slots: u32 = 0
+	for i in 0 ..< net.pkt_cap do
+		if (net.pkts[i].flags & NET2_PKT_OCCUPIED) == 0 then
+			free_slots = free_slots + 1
+			if free_slots >= copies then
+				break
+			end
+		end
+	end
+	if free_slots < copies then
+		return vt.VAPOR_ERR_FULL
+	end
+	local need_payload: u64 = sat_mul_u64(len as u64, copies as u64)
 	if need_payload > 0 and ((net.payload_buf as u64) == 0 or ((net.payload_used as u64) + need_payload) > (net.payload_cap as u64)) then
 		return vt.VAPOR_ERR_FULL
 	end
+	net.faults_injected = net.faults_injected + fault_delta
 
 	// Compute deterministic delivery time including bandwidth serialization pacing
 	local base_lat: u64 = 0
@@ -490,12 +517,11 @@ export function net_v2_send(net: *GengarNetV2, src: u32, dst: u32, data: *const 
 			if lnk.next_free_tx_ns > tx_start then
 				tx_start = lnk.next_free_tx_ns
 			end
-			// Deterministic integer division: ceil-floor truncation toward zero, minimum 1ns if len>0
-			ser_ns = ((len as u64) * 1000000000) / lnk.bandwidth_bps
+			ser_ns = sat_mul_u64(len as u64, 1000000000) / lnk.bandwidth_bps
 			if ser_ns == 0 then
 				ser_ns = 1
 			end
-			lnk.next_free_tx_ns = vt.sat_add_u64(tx_start, ser_ns * (copies as u64))
+			lnk.next_free_tx_ns = vt.sat_add_u64(tx_start, sat_mul_u64(ser_ns, copies as u64))
 		end
 		lnk.queued_pkts = lnk.queued_pkts + copies
 		lnk.queued_bytes = lnk.queued_bytes + (need_payload as u32)
@@ -538,7 +564,7 @@ export function net_v2_send(net: *GengarNetV2, src: u32, dst: u32, data: *const 
 		end
 
 		local p: *GengarNetV2Pkt = &net.pkts[slot]
-		local copy_ser: u64 = ser_ns * ((c + 1) as u64)
+		local copy_ser: u64 = sat_mul_u64(ser_ns, (c + 1) as u64)
 		p.deliver_at_ns = vt.sat_add_u64(vt.sat_add_u64(tx_start, copy_ser), vt.sat_add_u64(base_lat, extra_delay_ns))
 		p.link_seq = lseq
 		p.pkt_seq = net.pkt_seq
@@ -673,11 +699,19 @@ export function net_v2_deliver_due(net: *GengarNetV2, now_ns: u64): i32
 			if d == 0 then
 				d = 1
 			end
-			net.pkts[slot].deliver_at_ns = vt.sat_add_u64(now_ns, d)
+			local new_at: u64 = vt.sat_add_u64(now_ns, d)
+			net.pkts[slot].deliver_at_ns = new_at
 			net.faults_injected = net.faults_injected + 1
+			if new_at <= now_ns then
+				return vt.VAPOR_ERR_STALLED
+			end
 			continue
 		end
-		if dec.action == vhk.DECISION_DROP or dec.action == vhk.DECISION_FAIL or dec.action == vhk.DECISION_STALL then
+		if dec.action == vhk.DECISION_STALL then
+			net.faults_injected = net.faults_injected + 1
+			return vt.VAPOR_ERR_STALLED
+		end
+		if dec.action == vhk.DECISION_DROP or dec.action == vhk.DECISION_FAIL then
 			release_pkt_slot(net, slot)
 			net.dropped_count = net.dropped_count + 1
 			net.faults_injected = net.faults_injected + 1
@@ -696,15 +730,19 @@ export function net_v2_deliver_due(net: *GengarNetV2, now_ns: u64): i32
 			net.faults_injected = net.faults_injected + 1
 		end
 
+		net.in_deliver = net.in_deliver + 1
 		release_pkt_slot(net, slot)
 		net.delivered_count = net.delivered_count + 1
 
+		local drc: i32 = vt.VAPOR_OK
 		if net.deliver_fn ~= 0 then
 			local packed: u64 = ((p.src_node as u64) << 32) | (p.dst_node as u64)
-			local drc: i32 = disp.call_net_deliver(net.deliver_fn, net.deliver_ctx, packed, data_ptr, p.payload_len)
-			if drc ~= vt.VAPOR_OK then
-				return drc
-			end
+			drc = disp.call_net_deliver(net.deliver_fn, net.deliver_ctx, packed, data_ptr, p.payload_len)
+		end
+		net.in_deliver = net.in_deliver - 1
+		compact_payload_if_empty(net)
+		if drc ~= vt.VAPOR_OK then
+			return drc
 		end
 	end
 	return vt.VAPOR_OK
@@ -756,8 +794,12 @@ export function net_v2_recv(net: *GengarNetV2, dst: u32, now_ns: u64, out_src: *
 			if d == 0 then
 				d = 1
 			end
-			net.pkts[slot].deliver_at_ns = vt.sat_add_u64(now_ns, d)
+			local new_at: u64 = vt.sat_add_u64(now_ns, d)
+			net.pkts[slot].deliver_at_ns = new_at
 			net.faults_injected = net.faults_injected + 1
+			if new_at <= now_ns then
+				return vt.VAPOR_ERR_STALLED
+			end
 			continue
 		end
 		if dec.action == vhk.DECISION_DROP then
