@@ -1,0 +1,55 @@
+# Gengar — Deterministic simulation and fault injection for systems software
+
+[project]
+name = "gengar"
+default = "gengar_cli"
+targets = ["sysv_x64", "aapcs64"]
+opt = "safe"
+prune = true
+
+[package]
+sapphire = "gengar/lib.asm"
+hydro = "src/gengar.hydro"
+
+[bin.gengar_cli]
+entry = "cli/vapor_host.asm"
+out = "build/gengar"
+targets = ["sysv_x64", "aapcs64"]
+opt = "safe"
+prune = true
+emit = "bin"
+
+[bin.gengar_c]
+entry = "c_api/gengar_abi.asm"
+out = "build/gengar_c.o"
+targets = ["sysv_x64", "aapcs64"]
+opt = "safe"
+prune = true
+emit = "obj"
+
+[bin.vapor_c]
+entry = "c_api/c_abi.asm"
+out = "build/vapor_c.o"
+targets = ["sysv_x64", "aapcs64"]
+opt = "safe"
+prune = true
+emit = "obj"
+
+[bin.gengar_test]
+entry = "tests/host_test.asm"
+out = "build/vapor_test"
+targets = ["sysv_x64", "aapcs64"]
+opt = "safe"
+prune = false
+emit = "bin"
+
+[bin.gengar_smoke]
+entry = "tests/exe_smoke.asm"
+out = "build/vapor_smoke.exe"
+targets = ["sysv_x64", "aapcs64"]
+opt = "safe"
+prune = true
+emit = "exe"
+
+[check]
+profile = "strict"

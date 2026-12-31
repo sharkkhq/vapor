@@ -4,9 +4,11 @@
 module_version 1, 0, 0
 
 export import "types.hydro" as types
+export import "catalog.hydro" as catalog
 export import "net.hydro" as net
 export import "storage.hydro" as storage
 export import "clock.hydro" as clock
 export import "coverage.hydro" as coverage
 export import "engine.hydro" as engine
+export import "kernel.hydro" as kernel
 export import "scenario.hydro" as scenario

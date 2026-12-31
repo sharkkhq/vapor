@@ -866,6 +866,51 @@ export function net_step(net: *VaporNet, now_ns: u64): i32
 	return vt.VAPOR_OK
 end
 
+export function net_next_wakeup_ns(net: *const VaporNet, now_ns: u64, step_dt_ns: u64): u64
+	allocations none
+	syscalls none
+	local best: u64 = 0xFFFFFFFFFFFFFFFF
+	if net.toxic_active ~= 0 and not is_safeguarded(net) then
+		return now_ns
+	end
+	if net.safeguard_until_step > net.cur_step then
+		local ds: u64 = (net.safeguard_until_step - net.cur_step) as u64
+		local wt: u64 = vt.sat_add_u64(now_ns, vt.sat_mul_u64(ds, step_dt_ns))
+		if wt < best then best = wt end
+	end
+	local i: u32 = 0
+	while i < net.node_cap do
+		if net.nodes[i].stall_until_step ~= 0 then
+			if net.nodes[i].stall_until_step <= net.cur_step then
+				return now_ns
+			end
+			local ds: u64 = (net.nodes[i].stall_until_step - net.cur_step) as u64
+			local wt: u64 = vt.sat_add_u64(now_ns, vt.sat_mul_u64(ds, step_dt_ns))
+			if wt < best then best = wt end
+		end
+		i += 1
+	end
+	if net.deliver_fn ~= 0 and net.pkt_in_flight > 0 then
+		local p: u32 = 0
+		while p < net.pkt_cap do
+			if (net.pkts[p].flags & PKT_FLAG_OCCUPIED) ~= 0 then
+				if net.pkts[p].deliver_at_ns < best then
+					best = net.pkts[p].deliver_at_ns
+				end
+			end
+			p += 1
+		end
+	end
+	return best
+end
+
+export function net_skip_idle_steps(net: *VaporNet, delta_steps: u32, new_now_ns: u64)
+	allocations none
+	syscalls none
+	net.cur_step = vt.sat_add_u32(net.cur_step, delta_steps)
+	net.last_now_ns = new_now_ns
+end
+
 export function net_check_inv(net: *const VaporNet): i32
 	allocations none
 	syscalls none

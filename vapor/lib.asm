@@ -14,6 +14,7 @@ import "vapor/coverage_layer.asm" as coverage_layer
 import "vapor/scenario_layer.asm" as scenario_layer
 
 region rodata, align=8
+	emit kernel.rodata
 	emit scenario_layer.rodata
 end
 

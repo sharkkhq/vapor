@@ -575,6 +575,22 @@ export function storage_step(st: *VaporStorage, now_ns: u64): i32
 	return vt.VAPOR_OK
 end
 
+export function storage_next_wakeup_ns(st: *const VaporStorage, now_ns: u64, step_dt_ns: u64): u64
+	allocations none
+	syscalls none
+	if st.safeguard_until_step > st.cur_step then
+		local ds: u64 = (st.safeguard_until_step - st.cur_step) as u64
+		return vt.sat_add_u64(now_ns, vt.sat_mul_u64(ds, step_dt_ns))
+	end
+	return 0xFFFFFFFFFFFFFFFF
+end
+
+export function storage_skip_idle_steps(st: *VaporStorage, delta_steps: u32)
+	allocations none
+	syscalls none
+	st.cur_step = vt.sat_add_u32(st.cur_step, delta_steps)
+end
+
 // Invariant: every previously synced durable key MUST remain intact & uncorrupted across crashes.
 export function storage_check_inv(st: *const VaporStorage): i32
 	allocations none

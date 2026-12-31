@@ -1,0 +1,1852 @@
+// src/kernel.hydro — Gengar M2 Deterministic Simulation Kernel
+// Composable lifecycle (init/reset/step_phase/step/advance_to/run_until/finalize),
+// compiled O(N log N) move schedules with O(1) cursor, indexed min-heap with stable
+// event handles & cancellation, typed custom event delivery, scoped fault lifetimes,
+// resumable work budgets, opt-in idle skipping, and unified capability registry.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "vapor/dispatch.asm" as disp
+import "src/net.hydro" as vnet
+import "src/storage.hydro" as vsto
+import "src/clock.hydro" as vclk
+import "src/coverage.hydro" as vcov
+
+// ============================================================================
+// Kernel Lifecycle States, Fixed-Step Phases & Slot States
+// ============================================================================
+
+export const GENGAR_STATE_UNINIT:        u32 = 0
+export const GENGAR_STATE_INIT:          u32 = 1
+export const GENGAR_STATE_RUNNING:       u32 = 2
+export const GENGAR_STATE_PAUSED_BUDGET: u32 = 3
+export const GENGAR_STATE_FAILED:        u32 = 4
+export const GENGAR_STATE_FINALIZED:     u32 = 5
+
+export const GENGAR_PHASE_DRAIN_PRIOR:   u32 = 0
+export const GENGAR_PHASE_APPLY_MOVES:   u32 = 1
+export const GENGAR_PHASE_DRAIN_ZERO:    u32 = 2
+export const GENGAR_PHASE_STEP_CAPS:     u32 = 3
+export const GENGAR_PHASE_CHECK_INV:     u32 = 4
+export const GENGAR_PHASE_SAMPLE_COV:    u32 = 5
+export const GENGAR_PHASE_ADVANCE_TIME:  u32 = 6
+
+export const EVENT_SLOT_FREE:      u32 = 0
+export const EVENT_SLOT_SCHEDULED: u32 = 1
+export const EVENT_HANDLE_INVALID: u64 = 0
+
+// ============================================================================
+// Versioned Capability Descriptor, Slots, Scopes, Schedule & Kernel Structs
+// ============================================================================
+
+export struct GengarCapDesc
+	struct_size:    u32 // +0x00 must equal sizeof(GengarCapDesc) (152)
+	abi_version:    u32 // +0x04 must equal GENGAR_CAP_ABI_VERSION (2)
+	id:             u32 // +0x08 unique non-zero, non-reserved capability ID
+	kind:           u32 // +0x0C CAP_KIND_*
+	cap_version:    u32 // +0x10 capability implementation version
+	ops_mask:       u32 // +0x14 bitmask of GENGAR_CAP_OP_*
+	flags:          u32 // +0x18 reserved flags
+	dep_order:      u32 // +0x1C informational dependency tier
+	name_hash:      u64 // +0x20 stable capability name hash
+	rng_domain:     u64 // +0x28 RNG domain constant (0 -> GENGAR_CAP_DOMAIN_CUSTOM)
+	user_ctx:       u64 // +0x30 opaque integer or pointer (Go cgo-safe)
+	reset_fn:       u64 // +0x38 i32 (*GengarKernel, *GengarCapDesc)
+	apply_move_fn:  u64 // +0x40 i32 (*GengarKernel, *GengarCapDesc, *const VaporMove)
+	step_fn:        u64 // +0x48 i32 (*GengarKernel, *GengarCapDesc, u64 now_ns)
+	check_inv_fn:   u64 // +0x50 i32 (*GengarKernel, *GengarCapDesc)
+	snap_hash_fn:   u64 // +0x58 u64 (*GengarKernel, *GengarCapDesc)
+	on_event_fn:    u64 // +0x60 i32 (*GengarKernel, *GengarCapDesc, *const VaporEvent)
+	on_crash_fn:    u64 // +0x68 i32 (*GengarKernel, *GengarCapDesc, u32 node_id)
+	on_restart_fn:  u64 // +0x70 i32 (*GengarKernel, *GengarCapDesc, u32 node_id)
+	save_state_fn:  u64 // +0x78 i32 (*GengarKernel, *GengarCapDesc, *u8, u32, *u32)
+	load_state_fn:  u64 // +0x80 i32 (*GengarKernel, *GengarCapDesc, *const u8, u32)
+	next_wakeup_fn: u64 // +0x88 u64 (*GengarKernel, *GengarCapDesc, u64 now_ns)
+	fault_count_fn: u64 // +0x90 u64 (*GengarKernel, *GengarCapDesc)
+end
+
+const assert(sizeof(GengarCapDesc) == 152)
+const assert(offsetof(GengarCapDesc, struct_size) == 0)
+const assert(offsetof(GengarCapDesc, id) == 8)
+const assert(offsetof(GengarCapDesc, ops_mask) == 20)
+const assert(offsetof(GengarCapDesc, user_ctx) == 48)
+const assert(offsetof(GengarCapDesc, on_event_fn) == 96)
+const assert(offsetof(GengarCapDesc, fault_count_fn) == 144)
+
+export struct GengarCapSlot
+	desc:            GengarCapDesc // +0x00 (152 bytes)
+	rng:             vt.VaporRng   // +0x98 (32 bytes)
+	reported_faults: u64           // +0xB8 (8 bytes)
+end
+
+const assert(sizeof(GengarCapSlot) == 192)
+const assert(offsetof(GengarCapSlot, desc) == 0)
+const assert(offsetof(GengarCapSlot, rng) == 152)
+const assert(offsetof(GengarCapSlot, reported_faults) == 184)
+
+export struct GengarEventSlot
+	ev:          vt.VaporEvent // +0x00 (64 bytes)
+	gen:         u32           // +0x40 generation counter (starts at 1, skips 0)
+	heap_pos:    u32           // +0x44 heap index when SCHEDULED, next free slot when FREE
+	state:       u32           // +0x48 EVENT_SLOT_FREE or EVENT_SLOT_SCHEDULED
+	_pad:        u32           // +0x4C
+	fault_token: u64           // +0x50 non-zero for v2 scoped fault expiry/kill events
+end
+
+const assert(sizeof(GengarEventSlot) == 88)
+const assert(offsetof(GengarEventSlot, ev) == 0)
+const assert(offsetof(GengarEventSlot, gen) == 64)
+const assert(offsetof(GengarEventSlot, fault_token) == 80)
+
+export struct GengarFaultScope
+	active:       u32 // +0x00
+	cap_id:       u32 // +0x04
+	target_node:  u32 // +0x08
+	move_kind:    u32 // +0x0C
+	fault_token:  u64 // +0x10
+	event_handle: u64 // +0x18
+end
+
+const assert(sizeof(GengarFaultScope) == 32)
+const assert(offsetof(GengarFaultScope, fault_token) == 16)
+const assert(offsetof(GengarFaultScope, event_handle) == 24)
+
+export struct GengarSchedule
+	moves:      *const vt.VaporMove // +0x00
+	order_buf:  *u32                // +0x08
+	move_count: u32                 // +0x10
+	cursor:     u32                 // +0x14
+end
+
+const assert(sizeof(GengarSchedule) == 24)
+
+export struct GengarKernel
+	caps:                 *GengarCapSlot     // +0x00
+	event_slots:          *GengarEventSlot   // +0x08
+	event_heap:           *u32               // +0x10
+	faults:               *GengarFaultScope  // +0x18
+	cov:                  *vcov.VaporCoverage // +0x20
+	sched:                GengarSchedule     // +0x28 (24 bytes)
+	rng:                  vt.VaporRng        // +0x40 (32 bytes)
+	seed:                 u64                // +0x60
+	now_ns:               u64                // +0x68
+	next_tie_seq:         u64                // +0x70
+	step_dt_ns:           u64                // +0x78
+	trace_hash:           u64                // +0x80
+	events_processed:     u64                // +0x88
+	moves_applied:        u64                // +0x90
+	faults_injected:      u64                // +0x98
+	cure_gen:             u64                // +0xA0 (used in SIM_VERSION_VAPOR_V1)
+	next_fault_token:     u64                // +0xA8 (used in SIM_VERSION_GENGAR_V2)
+	last_event_ns:        u64                // +0xB0
+	idle_steps_skipped:   u64                // +0xB8
+	cap_cap:              u32                // +0xC0
+	cap_count:            u32                // +0xC4
+	event_cap:            u32                // +0xC8
+	event_count:          u32                // +0xCC
+	free_event_head:      u32                // +0xD0
+	fault_cap:            u32                // +0xD4
+	sim_version:          u32                // +0xD8
+	state:                u32                // +0xDC
+	phase:                u32                // +0xE0
+	cur_step:             u32                // +0xE4
+	steps_done:           u32                // +0xE8
+	last_move_kind:       u32                // +0xEC
+	fail_kind:            u32                // +0xF0
+	fail_cap_id:          u32                // +0xF4
+	fail_inv_code:        i32                // +0xF8
+	fail_step:            u32                // +0xFC
+	finalized:            u32                // +0x100
+	in_dispatch:          u32                // +0x104
+	event_driven:         u32                // +0x108
+	max_events_per_drain: u32                // +0x10C
+	same_time_limit:      u32                // +0x110
+	same_time_count:      u32                // +0x114
+end
+
+const assert(sizeof(GengarKernel) == 280)
+const assert(offsetof(GengarKernel, sched) == 40)
+const assert(offsetof(GengarKernel, rng) == 64)
+const assert(offsetof(GengarKernel, cap_cap) == 192)
+const assert(offsetof(GengarKernel, sim_version) == 216)
+
+region text
+
+// ============================================================================
+// Schedule Compilation: O(N log N) Iterative Heapsort on (at_step, order_idx, idx)
+// ============================================================================
+
+function move_idx_less(moves: *const vt.VaporMove, a: u32, b: u32): bool
+	allocations none
+	syscalls none
+	calls none
+	if moves[a].at_step < moves[b].at_step then return true end
+	if moves[a].at_step > moves[b].at_step then return false end
+	if moves[a].order_idx < moves[b].order_idx then return true end
+	if moves[a].order_idx > moves[b].order_idx then return false end
+	return a < b
+end
+
+function heap_sift_down_moves(moves: *const vt.VaporMove, order_buf: *u32, start: usize, end_idx: usize)
+	allocations none
+	syscalls none
+	local root: usize = start
+	while true do
+		local child: usize = (root * 2) + 1
+		if child > end_idx then
+			break
+		end
+		local swap_idx: usize = root
+		if move_idx_less(moves, order_buf[swap_idx], order_buf[child]) then
+			swap_idx = child
+		end
+		if child + 1 <= end_idx and move_idx_less(moves, order_buf[swap_idx], order_buf[child + 1]) then
+			swap_idx = child + 1
+		end
+		if swap_idx == root then
+			break
+		end
+		local tmp: u32 = order_buf[root]
+		order_buf[root] = order_buf[swap_idx]
+		order_buf[swap_idx] = tmp
+		root = swap_idx
+	end
+end
+
+export function schedule_compile(
+	moves: *const vt.VaporMove,
+	move_count: u32,
+	order_buf: *u32,
+	order_cap: u32,
+	out_sched: *GengarSchedule
+): i32
+	allocations none
+	syscalls none
+	if (out_sched as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	out_sched.moves = moves
+	out_sched.order_buf = order_buf
+	out_sched.move_count = 0
+	out_sched.cursor = 0
+	if move_count == 0 then
+		return vt.VAPOR_OK
+	end
+	if (moves as u64) == 0 or (order_buf as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if order_cap < move_count then
+		return vt.VAPOR_ERR_FULL
+	end
+	local i: u32 = 0
+	while i < move_count do
+		order_buf[i] = i
+		i += 1
+	end
+	if move_count > 1 then
+		local n: usize = move_count as usize
+		local start: usize = (n - 2) / 2
+		while true do
+			heap_sift_down_moves(moves, order_buf, start, n - 1)
+			if start == 0 then
+				break
+			end
+			start -= 1
+		end
+		local end_idx: usize = n - 1
+		while end_idx > 0 do
+			local tmp: u32 = order_buf[end_idx]
+			order_buf[end_idx] = order_buf[0]
+			order_buf[0] = tmp
+			end_idx -= 1
+			heap_sift_down_moves(moves, order_buf, 0, end_idx)
+		end
+	end
+	out_sched.move_count = move_count
+	out_sched.cursor = 0
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// Indexed Event Min-Heap Helpers (O(log N) schedule & cancel, stable handles)
+// ============================================================================
+
+function slot_event_less(slots: *const GengarEventSlot, idx_a: u32, idx_b: u32): bool
+	allocations none
+	syscalls none
+	calls none
+	local a: *const vt.VaporEvent = &slots[idx_a].ev
+	local b: *const vt.VaporEvent = &slots[idx_b].ev
+	if a.deliver_at_ns < b.deliver_at_ns then return true end
+	if a.deliver_at_ns > b.deliver_at_ns then return false end
+	return a.tie_seq < b.tie_seq
+end
+
+function event_heap_swap(k: *GengarKernel, pos_a: u32, pos_b: u32)
+	allocations none
+	syscalls none
+	calls none
+	local sa: u32 = k.event_heap[pos_a]
+	local sb: u32 = k.event_heap[pos_b]
+	k.event_heap[pos_a] = sb
+	k.event_heap[pos_b] = sa
+	k.event_slots[sb].heap_pos = pos_a
+	k.event_slots[sa].heap_pos = pos_b
+end
+
+function event_heap_sift_up(k: *GengarKernel, start_pos: u32)
+	allocations none
+	syscalls none
+	local pos: u32 = start_pos
+	while pos > 0 do
+		local parent: u32 = (pos - 1) >> 1
+		if slot_event_less(k.event_slots, k.event_heap[pos], k.event_heap[parent]) then
+			event_heap_swap(k, pos, parent)
+			pos = parent
+		else
+			break
+		end
+	end
+end
+
+function event_heap_sift_down(k: *GengarKernel, start_pos: u32)
+	allocations none
+	syscalls none
+	local idx: usize = start_pos as usize
+	local cnt: usize = k.event_count as usize
+	while true do
+		local left: usize = (idx * 2) + 1
+		if left >= cnt then
+			break
+		end
+		local best: usize = left
+		local right: usize = left + 1
+		if right < cnt and slot_event_less(k.event_slots, k.event_heap[right], k.event_heap[left]) then
+			best = right
+		end
+		if slot_event_less(k.event_slots, k.event_heap[best], k.event_heap[idx]) then
+			event_heap_swap(k, idx as u32, best as u32)
+			idx = best
+		else
+			break
+		end
+	end
+end
+
+function next_gen_u32(g: u32): u32
+	allocations none
+	syscalls none
+	calls none
+	local ng: u32 = g + 1
+	if ng == 0 then
+		ng = 1
+	end
+	return ng
+end
+
+function make_event_handle(gen: u32, slot_idx: u32): u64
+	allocations none
+	syscalls none
+	calls none
+	return ((gen as u64) << 32) | (slot_idx as u64)
+end
+
+function event_slots_reset(k: *GengarKernel)
+	allocations none
+	syscalls none
+	k.event_count = 0
+	if k.event_cap == 0 or (k.event_slots as u64) == 0 then
+		k.free_event_head = 0xFFFFFFFF
+		return
+	end
+	local i: u32 = 0
+	while i < k.event_cap do
+		k.event_slots[i].state = EVENT_SLOT_FREE
+		k.event_slots[i].gen = next_gen_u32(k.event_slots[i].gen)
+		k.event_slots[i].fault_token = 0
+		if i + 1 < k.event_cap then
+			k.event_slots[i].heap_pos = i + 1
+		else
+			k.event_slots[i].heap_pos = 0xFFFFFFFF
+		end
+		i += 1
+	end
+	k.free_event_head = 0
+end
+
+// ============================================================================
+// Kernel Initialization, Configuration & Capability Registry
+// ============================================================================
+
+export function kernel_cap_desc_init(desc: *GengarCapDesc)
+	allocations none
+	syscalls none
+	smem.zero(desc as *u8, sizeof(GengarCapDesc))
+	desc.struct_size = sizeof(GengarCapDesc) as u32
+	desc.abi_version = vt.GENGAR_CAP_ABI_VERSION
+	desc.cap_version = 1
+end
+
+export function kernel_init(
+	k: *GengarKernel,
+	caps: *GengarCapSlot,
+	cap_cap: u32,
+	event_slots: *GengarEventSlot,
+	event_heap: *u32,
+	event_cap: u32,
+	faults: *GengarFaultScope,
+	fault_cap: u32
+)
+	allocations none
+	syscalls none
+	smem.zero(k as *u8, sizeof(GengarKernel))
+	k.caps = caps
+	if (caps as u64) ~= 0 then k.cap_cap = cap_cap end
+	k.event_slots = event_slots
+	k.event_heap = event_heap
+	if (event_slots as u64) ~= 0 and (event_heap as u64) ~= 0 then
+		k.event_cap = event_cap
+	end
+	k.faults = faults
+	if (faults as u64) ~= 0 then k.fault_cap = fault_cap end
+	k.step_dt_ns = 1000000
+	k.sim_version = vt.SIM_VERSION_GENGAR_V2
+	k.state = GENGAR_STATE_INIT
+	k.free_event_head = 0xFFFFFFFF
+	// Initialize event slot generations to 1 and build free list
+	local i: u32 = 0
+	while i < k.event_cap do
+		k.event_slots[i].gen = 1
+		k.event_slots[i].state = EVENT_SLOT_FREE
+		if i + 1 < k.event_cap then
+			k.event_slots[i].heap_pos = i + 1
+		else
+			k.event_slots[i].heap_pos = 0xFFFFFFFF
+		end
+		i += 1
+	end
+	if k.event_cap > 0 then
+		k.free_event_head = 0
+	end
+end
+
+export function kernel_set_sim_version(k: *GengarKernel, sim_version: u32): i32
+	allocations none
+	syscalls none
+	calls none
+	if k.in_dispatch ~= 0 then
+		return vt.GENGAR_ERR_BUSY
+	end
+	if sim_version ~= vt.SIM_VERSION_VAPOR_V1 and sim_version ~= vt.SIM_VERSION_GENGAR_V2 then
+		return vt.GENGAR_ERR_UNSUPPORTED_VERSION
+	end
+	k.sim_version = sim_version
+	return vt.VAPOR_OK
+end
+
+export function kernel_set_step_dt(k: *GengarKernel, step_dt_ns: u64)
+	allocations none
+	syscalls none
+	calls none
+	if step_dt_ns == 0 then
+		k.step_dt_ns = 1000000
+	else
+		k.step_dt_ns = step_dt_ns
+	end
+end
+
+export function kernel_set_coverage(k: *GengarKernel, cov: *vcov.VaporCoverage)
+	allocations none
+	syscalls none
+	calls none
+	k.cov = cov
+end
+
+export function kernel_set_event_driven(k: *GengarKernel, enabled: bool)
+	allocations none
+	syscalls none
+	calls none
+	if enabled then
+		k.event_driven = 1
+	else
+		k.event_driven = 0
+	end
+end
+
+export function kernel_set_work_budget(k: *GengarKernel, max_events_per_drain: u32, same_time_limit: u32)
+	allocations none
+	syscalls none
+	calls none
+	k.max_events_per_drain = max_events_per_drain
+	k.same_time_limit = same_time_limit
+end
+
+export function kernel_set_schedule(k: *GengarKernel, sched: *const GengarSchedule): i32
+	allocations none
+	syscalls none
+	if k.in_dispatch ~= 0 then
+		return vt.GENGAR_ERR_BUSY
+	end
+	if (sched as u64) == 0 then
+		smem.zero(&k.sched as *u8, sizeof(GengarSchedule))
+		return vt.VAPOR_OK
+	end
+	smem.copy(&k.sched as *u8, sched as *const u8, sizeof(GengarSchedule))
+	return vt.VAPOR_OK
+end
+
+function find_cap_slot_idx(k: *const GengarKernel, cap_id: u32): u32
+	allocations none
+	syscalls none
+	calls none
+	local i: u32 = 0
+	while i < k.cap_count do
+		if k.caps[i].desc.id == cap_id then
+			return i
+		end
+		i += 1
+	end
+	return 0xFFFFFFFF
+end
+
+// Validate descriptor completely BEFORE mutating kernel state.
+export function kernel_register_cap(k: *GengarKernel, desc: *const GengarCapDesc): i32
+	allocations none
+	syscalls none
+	if (desc as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if k.in_dispatch ~= 0 then
+		return vt.GENGAR_ERR_BUSY
+	end
+	if desc.struct_size ~= (sizeof(GengarCapDesc) as u32) or desc.abi_version ~= vt.GENGAR_CAP_ABI_VERSION then
+		return vt.GENGAR_ERR_UNSUPPORTED_VERSION
+	end
+	if desc.id == vt.CAP_ID_ALL or desc.id >= vt.GENGAR_CAP_ID_RESERVED_MIN then
+		return vt.GENGAR_ERR_RESERVED_ID
+	end
+	if find_cap_slot_idx(k, desc.id) ~= 0xFFFFFFFF then
+		return vt.GENGAR_ERR_DUPLICATE_ID
+	end
+	if k.cap_count >= k.cap_cap then
+		return vt.VAPOR_ERR_FULL
+	end
+	if desc.kind == vt.CAP_KIND_CUSTOM then
+		local m: u32 = desc.ops_mask
+		if (m & vt.GENGAR_CAP_OP_RESET) ~= 0 and desc.reset_fn == 0 then return vt.VAPOR_ERR_INVAL end
+		if (m & vt.GENGAR_CAP_OP_APPLY_MOVE) ~= 0 and desc.apply_move_fn == 0 then return vt.VAPOR_ERR_INVAL end
+		if (m & vt.GENGAR_CAP_OP_STEP) ~= 0 and desc.step_fn == 0 then return vt.VAPOR_ERR_INVAL end
+		if (m & vt.GENGAR_CAP_OP_CHECK_INV) ~= 0 and desc.check_inv_fn == 0 then return vt.VAPOR_ERR_INVAL end
+		if (m & vt.GENGAR_CAP_OP_SNAP_HASH) ~= 0 and desc.snap_hash_fn == 0 then return vt.VAPOR_ERR_INVAL end
+		if (m & vt.GENGAR_CAP_OP_ON_EVENT) ~= 0 and desc.on_event_fn == 0 then return vt.VAPOR_ERR_INVAL end
+		if (m & vt.GENGAR_CAP_OP_ON_CRASH) ~= 0 and desc.on_crash_fn == 0 then return vt.VAPOR_ERR_INVAL end
+		if (m & vt.GENGAR_CAP_OP_ON_RESTART) ~= 0 and desc.on_restart_fn == 0 then return vt.VAPOR_ERR_INVAL end
+		if (m & vt.GENGAR_CAP_OP_SAVE_STATE) ~= 0 and desc.save_state_fn == 0 then return vt.VAPOR_ERR_INVAL end
+		if (m & vt.GENGAR_CAP_OP_LOAD_STATE) ~= 0 and desc.load_state_fn == 0 then return vt.VAPOR_ERR_INVAL end
+		if (m & vt.GENGAR_CAP_OP_NEXT_WAKEUP) ~= 0 and desc.next_wakeup_fn == 0 then return vt.VAPOR_ERR_INVAL end
+		if (m & vt.GENGAR_CAP_OP_FAULT_COUNT) ~= 0 and desc.fault_count_fn == 0 then return vt.VAPOR_ERR_INVAL end
+	elseif desc.kind == vt.CAP_KIND_NET or desc.kind == vt.CAP_KIND_STORAGE or desc.kind == vt.CAP_KIND_CLOCK then
+		if desc.user_ctx == 0 then
+			return vt.VAPOR_ERR_INVAL
+		end
+	else
+		return vt.VAPOR_ERR_INVAL
+	end
+
+	local idx: u32 = k.cap_count
+	smem.zero(&k.caps[idx] as *u8, sizeof(GengarCapSlot))
+	smem.copy(&k.caps[idx].desc as *u8, desc as *const u8, sizeof(GengarCapDesc))
+	if k.caps[idx].desc.rng_domain == 0 then
+		k.caps[idx].desc.rng_domain = vt.GENGAR_CAP_DOMAIN_CUSTOM
+	end
+	k.cap_count += 1
+	return vt.VAPOR_OK
+end
+
+export function kernel_register_net(k: *GengarKernel, id: u32, net: *vnet.VaporNet): i32
+	allocations none
+	syscalls none
+	if (net as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	local desc: GengarCapDesc
+	kernel_cap_desc_init(&desc)
+	desc.id = id
+	desc.kind = vt.CAP_KIND_NET
+	desc.ops_mask = vt.GENGAR_CAP_OP_RESET | vt.GENGAR_CAP_OP_APPLY_MOVE | vt.GENGAR_CAP_OP_STEP
+		| vt.GENGAR_CAP_OP_CHECK_INV | vt.GENGAR_CAP_OP_SNAP_HASH
+		| vt.GENGAR_CAP_OP_NEXT_WAKEUP | vt.GENGAR_CAP_OP_FAULT_COUNT
+	desc.name_hash = vt.DOMAIN_NET
+	desc.rng_domain = vt.DOMAIN_NET
+	desc.user_ctx = net as u64
+	return kernel_register_cap(k, &desc)
+end
+
+export function kernel_register_storage(k: *GengarKernel, id: u32, st: *vsto.VaporStorage): i32
+	allocations none
+	syscalls none
+	if (st as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	local desc: GengarCapDesc
+	kernel_cap_desc_init(&desc)
+	desc.id = id
+	desc.kind = vt.CAP_KIND_STORAGE
+	desc.ops_mask = vt.GENGAR_CAP_OP_RESET | vt.GENGAR_CAP_OP_APPLY_MOVE | vt.GENGAR_CAP_OP_STEP
+		| vt.GENGAR_CAP_OP_CHECK_INV | vt.GENGAR_CAP_OP_SNAP_HASH
+		| vt.GENGAR_CAP_OP_NEXT_WAKEUP | vt.GENGAR_CAP_OP_FAULT_COUNT
+	desc.name_hash = vt.DOMAIN_STORAGE
+	desc.rng_domain = vt.DOMAIN_STORAGE
+	desc.user_ctx = st as u64
+	local rc: i32 = kernel_register_cap(k, &desc)
+	if rc == vt.VAPOR_OK then
+		vsto.storage_set_cap_id(st, id)
+	end
+	return rc
+end
+
+export function kernel_register_clock(k: *GengarKernel, id: u32, clk: *vclk.VaporClock): i32
+	allocations none
+	syscalls none
+	if (clk as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	local desc: GengarCapDesc
+	kernel_cap_desc_init(&desc)
+	desc.id = id
+	desc.kind = vt.CAP_KIND_CLOCK
+	desc.ops_mask = vt.GENGAR_CAP_OP_RESET | vt.GENGAR_CAP_OP_APPLY_MOVE | vt.GENGAR_CAP_OP_STEP
+		| vt.GENGAR_CAP_OP_CHECK_INV | vt.GENGAR_CAP_OP_SNAP_HASH
+		| vt.GENGAR_CAP_OP_NEXT_WAKEUP | vt.GENGAR_CAP_OP_FAULT_COUNT
+	desc.name_hash = vt.DOMAIN_CLOCK
+	desc.rng_domain = vt.DOMAIN_CLOCK
+	desc.user_ctx = clk as u64
+	return kernel_register_cap(k, &desc)
+end
+
+// Per-capability deterministic RNG stream and explicit fault accounting
+export function kernel_cap_rng(k: *GengarKernel, cap_id: u32): *vt.VaporRng
+	allocations none
+	syscalls none
+	local idx: u32 = find_cap_slot_idx(k, cap_id)
+	if idx == 0xFFFFFFFF then
+		return 0 as *vt.VaporRng
+	end
+	return &k.caps[idx].rng
+end
+
+export function kernel_cap_report_fault(k: *GengarKernel, cap_id: u32, delta: u64): i32
+	allocations none
+	syscalls none
+	local idx: u32 = find_cap_slot_idx(k, cap_id)
+	if idx == 0xFFFFFFFF then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	k.caps[idx].reported_faults = vt.sat_add_u64(k.caps[idx].reported_faults, delta)
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// Unified Capability Lifecycle Dispatch (Direct Built-in Fast Paths + Indirect Custom)
+// ============================================================================
+
+function kcap_reset(k: *GengarKernel, slot: *GengarCapSlot, seed: u64): i32
+	local desc: *GengarCapDesc = &slot.desc
+	slot.reported_faults = 0
+	vt.rng_derive(&slot.rng, seed, desc.rng_domain, desc.id as u64)
+	if desc.kind == vt.CAP_KIND_NET then
+		local net: *vnet.VaporNet = desc.user_ctx as *vnet.VaporNet
+		vnet.net_reset(net)
+		vnet.net_set_seed(net, seed)
+		return vt.VAPOR_OK
+	elseif desc.kind == vt.CAP_KIND_STORAGE then
+		local st: *vsto.VaporStorage = desc.user_ctx as *vsto.VaporStorage
+		local rc: i32 = vsto.storage_reset(st)
+		vsto.storage_set_seed(st, seed)
+		return rc
+	elseif desc.kind == vt.CAP_KIND_CLOCK then
+		local clk: *vclk.VaporClock = desc.user_ctx as *vclk.VaporClock
+		return vclk.clock_reset(clk)
+	end
+	if (desc.ops_mask & vt.GENGAR_CAP_OP_RESET) == 0 then
+		return vt.VAPOR_OK
+	end
+	return disp.call_reset(desc.reset_fn, k as *u8, desc as *u8)
+end
+
+function kcap_apply_move(k: *GengarKernel, slot: *GengarCapSlot, mv: *const vt.VaporMove): i32
+	local desc: *GengarCapDesc = &slot.desc
+	if desc.kind == vt.CAP_KIND_NET then
+		return vnet.net_apply_move(desc.user_ctx as *vnet.VaporNet, mv)
+	elseif desc.kind == vt.CAP_KIND_STORAGE then
+		return vsto.storage_apply_move(desc.user_ctx as *vsto.VaporStorage, mv)
+	elseif desc.kind == vt.CAP_KIND_CLOCK then
+		return vclk.clock_apply_move(desc.user_ctx as *vclk.VaporClock, mv, k.now_ns)
+	end
+	if (desc.ops_mask & vt.GENGAR_CAP_OP_APPLY_MOVE) == 0 then
+		return vt.VAPOR_OK
+	end
+	return disp.call_apply_move(desc.apply_move_fn, k as *u8, desc as *u8, mv as *const u8)
+end
+
+function kcap_step(k: *GengarKernel, slot: *GengarCapSlot, now_ns: u64): i32
+	local desc: *GengarCapDesc = &slot.desc
+	if desc.kind == vt.CAP_KIND_NET then
+		return vnet.net_step(desc.user_ctx as *vnet.VaporNet, now_ns)
+	elseif desc.kind == vt.CAP_KIND_STORAGE then
+		return vsto.storage_step(desc.user_ctx as *vsto.VaporStorage, now_ns)
+	elseif desc.kind == vt.CAP_KIND_CLOCK then
+		return vclk.clock_step(desc.user_ctx as *vclk.VaporClock, now_ns)
+	end
+	if (desc.ops_mask & vt.GENGAR_CAP_OP_STEP) == 0 then
+		return vt.VAPOR_OK
+	end
+	return disp.call_step(desc.step_fn, k as *u8, desc as *u8, now_ns)
+end
+
+function kcap_check_inv(k: *GengarKernel, slot: *GengarCapSlot): i32
+	local desc: *GengarCapDesc = &slot.desc
+	if desc.kind == vt.CAP_KIND_NET then
+		return vnet.net_check_inv(desc.user_ctx as *const vnet.VaporNet)
+	elseif desc.kind == vt.CAP_KIND_STORAGE then
+		return vsto.storage_check_inv(desc.user_ctx as *const vsto.VaporStorage)
+	elseif desc.kind == vt.CAP_KIND_CLOCK then
+		return vclk.clock_check_inv(desc.user_ctx as *const vclk.VaporClock)
+	end
+	if (desc.ops_mask & vt.GENGAR_CAP_OP_CHECK_INV) == 0 then
+		return vt.VAPOR_OK
+	end
+	return disp.call_check_inv(desc.check_inv_fn, k as *u8, desc as *u8)
+end
+
+function kcap_snap_hash(k: *GengarKernel, slot: *GengarCapSlot): u64
+	local desc: *GengarCapDesc = &slot.desc
+	if desc.kind == vt.CAP_KIND_NET then
+		return vnet.net_snap_hash(desc.user_ctx as *const vnet.VaporNet)
+	elseif desc.kind == vt.CAP_KIND_STORAGE then
+		return vsto.storage_snap_hash(desc.user_ctx as *const vsto.VaporStorage)
+	elseif desc.kind == vt.CAP_KIND_CLOCK then
+		return vclk.clock_snap_hash(desc.user_ctx as *const vclk.VaporClock)
+	end
+	if (desc.ops_mask & vt.GENGAR_CAP_OP_SNAP_HASH) == 0 then
+		return 0
+	end
+	return disp.call_snap_hash(desc.snap_hash_fn, k as *u8, desc as *u8)
+end
+
+function kcap_on_event(k: *GengarKernel, slot: *GengarCapSlot, ev: *const vt.VaporEvent): i32
+	local desc: *GengarCapDesc = &slot.desc
+	if (desc.ops_mask & vt.GENGAR_CAP_OP_ON_EVENT) == 0 then
+		return vt.GENGAR_ERR_UNSUPPORTED_OP
+	end
+	return disp.call_on_event(desc.on_event_fn, k as *u8, desc as *u8, ev as *const u8)
+end
+
+function kcap_on_crash(k: *GengarKernel, slot: *GengarCapSlot, node_id: u32): i32
+	local desc: *GengarCapDesc = &slot.desc
+	if (desc.ops_mask & vt.GENGAR_CAP_OP_ON_CRASH) == 0 then
+		return vt.VAPOR_OK
+	end
+	return disp.call_on_crash(desc.on_crash_fn, k as *u8, desc as *u8, node_id)
+end
+
+function kcap_on_restart(k: *GengarKernel, slot: *GengarCapSlot, node_id: u32): i32
+	local desc: *GengarCapDesc = &slot.desc
+	if (desc.ops_mask & vt.GENGAR_CAP_OP_ON_RESTART) == 0 then
+		return vt.VAPOR_OK
+	end
+	return disp.call_on_restart(desc.on_restart_fn, k as *u8, desc as *u8, node_id)
+end
+
+function kcap_next_wakeup(k: *GengarKernel, slot: *GengarCapSlot): u64
+	local desc: *GengarCapDesc = &slot.desc
+	if desc.kind == vt.CAP_KIND_NET then
+		return vnet.net_next_wakeup_ns(desc.user_ctx as *const vnet.VaporNet, k.now_ns, k.step_dt_ns)
+	elseif desc.kind == vt.CAP_KIND_STORAGE then
+		return vsto.storage_next_wakeup_ns(desc.user_ctx as *const vsto.VaporStorage, k.now_ns, k.step_dt_ns)
+	elseif desc.kind == vt.CAP_KIND_CLOCK then
+		return vclk.clock_next_wakeup_ns(desc.user_ctx as *const vclk.VaporClock, k.now_ns, k.step_dt_ns)
+	end
+	if (desc.ops_mask & vt.GENGAR_CAP_OP_NEXT_WAKEUP) == 0 then
+		return k.now_ns
+	end
+	return disp.call_next_wakeup(desc.next_wakeup_fn, k as *u8, desc as *u8, k.now_ns)
+end
+
+function kcap_skip_idle_steps(k: *GengarKernel, slot: *GengarCapSlot, delta_steps: u32)
+	local desc: *GengarCapDesc = &slot.desc
+	if desc.kind == vt.CAP_KIND_NET then
+		vnet.net_skip_idle_steps(desc.user_ctx as *vnet.VaporNet, delta_steps, k.now_ns)
+	elseif desc.kind == vt.CAP_KIND_STORAGE then
+		vsto.storage_skip_idle_steps(desc.user_ctx as *vsto.VaporStorage, delta_steps)
+	elseif desc.kind == vt.CAP_KIND_CLOCK then
+		vclk.clock_skip_idle_steps(desc.user_ctx as *vclk.VaporClock, delta_steps, k.now_ns)
+	end
+end
+
+function kcap_fault_count(k: *GengarKernel, slot: *GengarCapSlot): u64
+	local desc: *GengarCapDesc = &slot.desc
+	local total: u64 = slot.reported_faults
+	if desc.kind == vt.CAP_KIND_NET then
+		local net: *const vnet.VaporNet = desc.user_ctx as *const vnet.VaporNet
+		total = vt.sat_add_u64(total, net.faults_injected)
+	elseif desc.kind == vt.CAP_KIND_STORAGE then
+		local st: *const vsto.VaporStorage = desc.user_ctx as *const vsto.VaporStorage
+		total = vt.sat_add_u64(total, st.faults_injected)
+	elseif desc.kind == vt.CAP_KIND_CLOCK then
+		local clk: *const vclk.VaporClock = desc.user_ctx as *const vclk.VaporClock
+		total = vt.sat_add_u64(total, clk.faults_injected)
+	elseif (desc.ops_mask & vt.GENGAR_CAP_OP_FAULT_COUNT) ~= 0 then
+		total = vt.sat_add_u64(total, disp.call_fault_count(desc.fault_count_fn, k as *u8, desc as *u8))
+	end
+	return total
+end
+
+// Explicit save/load capability hooks (rejects unsupported explicitly)
+export function kernel_cap_save_state(
+	k: *GengarKernel,
+	cap_id: u32,
+	buf: *u8,
+	cap_bytes: u32,
+	out_written: *u32
+): i32
+	local idx: u32 = find_cap_slot_idx(k, cap_id)
+	if idx == 0xFFFFFFFF then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	local desc: *GengarCapDesc = &k.caps[idx].desc
+	if (desc.ops_mask & vt.GENGAR_CAP_OP_SAVE_STATE) == 0 then
+		return vt.GENGAR_ERR_UNSUPPORTED_OP
+	end
+	return disp.call_save_state(desc.save_state_fn, k as *u8, desc as *u8, buf, cap_bytes, out_written)
+end
+
+export function kernel_cap_load_state(
+	k: *GengarKernel,
+	cap_id: u32,
+	buf: *const u8,
+	len_bytes: u32
+): i32
+	local idx: u32 = find_cap_slot_idx(k, cap_id)
+	if idx == 0xFFFFFFFF then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	local desc: *GengarCapDesc = &k.caps[idx].desc
+	if (desc.ops_mask & vt.GENGAR_CAP_OP_LOAD_STATE) == 0 then
+		return vt.GENGAR_ERR_UNSUPPORTED_OP
+	end
+	return disp.call_load_state(desc.load_state_fn, k as *u8, desc as *u8, buf, len_bytes)
+end
+
+function kernel_compute_snap(k: *GengarKernel): u64
+	local h: u64 = 0x564150534E415031 // "VAPSNAP1"
+	local i: u32 = 0
+	while i < k.cap_count do
+		local sh: u64 = kcap_snap_hash(k, &k.caps[i])
+		h = vt.hash_mix_u64(h, ((k.caps[i].desc.id as u64) << 32) ^ sh)
+		i += 1
+	end
+	return h
+end
+
+function kernel_accumulate_faults(k: *GengarKernel): u64
+	local total: u64 = k.faults_injected
+	local i: u32 = 0
+	while i < k.cap_count do
+		total = vt.sat_add_u64(total, kcap_fault_count(k, &k.caps[i]))
+		i += 1
+	end
+	return total
+end
+
+// ============================================================================
+// Event Scheduling, Peeking, Popping & Handle-Based Cancellation
+// ============================================================================
+
+function schedule_event_internal(
+	k: *GengarKernel,
+	delay_ns: u64,
+	ev: *const vt.VaporEvent,
+	fault_token: u64,
+	out_handle: *u64
+): i32
+	allocations none
+	syscalls none
+	if (ev as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if k.event_count >= k.event_cap or k.free_event_head == 0xFFFFFFFF then
+		return vt.VAPOR_ERR_FULL
+	end
+	if k.next_tie_seq == 0xFFFFFFFFFFFFFFFF then
+		return vt.GENGAR_ERR_SEQ_EXHAUSTED
+	end
+
+	local slot_idx: u32 = k.free_event_head
+	k.free_event_head = k.event_slots[slot_idx].heap_pos
+
+	smem.copy(&k.event_slots[slot_idx].ev as *u8, ev as *const u8, sizeof(vt.VaporEvent))
+	k.event_slots[slot_idx].ev.deliver_at_ns = vt.sat_add_u64(k.now_ns, delay_ns)
+	k.event_slots[slot_idx].ev.tie_seq = k.next_tie_seq
+	k.next_tie_seq += 1
+	k.event_slots[slot_idx].state = EVENT_SLOT_SCHEDULED
+	k.event_slots[slot_idx].fault_token = fault_token
+
+	local pos: u32 = k.event_count
+	k.event_heap[pos] = slot_idx
+	k.event_slots[slot_idx].heap_pos = pos
+	k.event_count += 1
+	event_heap_sift_up(k, pos)
+
+	if (out_handle as u64) ~= 0 then
+		out_handle[0] = make_event_handle(k.event_slots[slot_idx].gen, slot_idx)
+	end
+	return vt.VAPOR_OK
+end
+
+export function kernel_schedule_event(
+	k: *GengarKernel,
+	delay_ns: u64,
+	ev: *const vt.VaporEvent,
+	out_handle: *u64
+): i32
+	allocations none
+	syscalls none
+	if (ev as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	// Reject unknown event kinds up front in v2
+	if k.sim_version >= vt.SIM_VERSION_GENGAR_V2 then
+		if ev.kind > vt.EVENT_KIND_PERISH_KILL then
+			return vt.GENGAR_ERR_UNKNOWN_EVENT
+		end
+		if ev.kind == vt.EVENT_KIND_CUSTOM then
+			if ev.cap_id == vt.CAP_ID_ALL then
+				return vt.VAPOR_ERR_NOT_FOUND
+			end
+			local idx: u32 = find_cap_slot_idx(k, ev.cap_id)
+			if idx == 0xFFFFFFFF then
+				return vt.VAPOR_ERR_NOT_FOUND
+			end
+			if (k.caps[idx].desc.ops_mask & vt.GENGAR_CAP_OP_ON_EVENT) == 0 then
+				return vt.GENGAR_ERR_UNSUPPORTED_OP
+			end
+		end
+	end
+	return schedule_event_internal(k, delay_ns, ev, 0, out_handle)
+end
+
+export function kernel_peek_ns(k: *const GengarKernel): u64
+	allocations none
+	syscalls none
+	calls none
+	if k.event_count == 0 then
+		return 0xFFFFFFFFFFFFFFFF
+	end
+	local top_slot: u32 = k.event_heap[0]
+	return k.event_slots[top_slot].ev.deliver_at_ns
+end
+
+function pop_event_internal(k: *GengarKernel, out_ev: *vt.VaporEvent, out_token: *u64): bool
+	allocations none
+	syscalls none
+	if k.event_count == 0 then
+		return false
+	end
+	local top_slot: u32 = k.event_heap[0]
+	if (out_ev as u64) ~= 0 then
+		smem.copy(out_ev as *u8, &k.event_slots[top_slot].ev as *const u8, sizeof(vt.VaporEvent))
+	end
+	if (out_token as u64) ~= 0 then
+		out_token[0] = k.event_slots[top_slot].fault_token
+	end
+
+	k.event_count -= 1
+	if k.event_count > 0 then
+		local last_slot: u32 = k.event_heap[k.event_count]
+		k.event_heap[0] = last_slot
+		k.event_slots[last_slot].heap_pos = 0
+		event_heap_sift_down(k, 0)
+	end
+
+	k.event_slots[top_slot].state = EVENT_SLOT_FREE
+	k.event_slots[top_slot].gen = next_gen_u32(k.event_slots[top_slot].gen)
+	k.event_slots[top_slot].fault_token = 0
+	k.event_slots[top_slot].heap_pos = k.free_event_head
+	k.free_event_head = top_slot
+	return true
+end
+
+export function kernel_pop_event(k: *GengarKernel, out_ev: *vt.VaporEvent): bool
+	allocations none
+	syscalls none
+	return pop_event_internal(k, out_ev, 0 as *u64)
+end
+
+export function kernel_cancel_event(k: *GengarKernel, handle: u64): i32
+	allocations none
+	syscalls none
+	if handle == EVENT_HANDLE_INVALID then
+		return vt.GENGAR_ERR_INVALID_HANDLE
+	end
+	local slot_idx: u32 = (handle & 0xFFFFFFFF) as u32
+	local gen: u32 = (handle >> 32) as u32
+	if gen == 0 or slot_idx >= k.event_cap then
+		return vt.GENGAR_ERR_INVALID_HANDLE
+	end
+	if k.event_slots[slot_idx].state ~= EVENT_SLOT_SCHEDULED or k.event_slots[slot_idx].gen ~= gen then
+		return vt.GENGAR_ERR_INVALID_HANDLE
+	end
+
+	local pos: u32 = k.event_slots[slot_idx].heap_pos
+	k.event_count -= 1
+	if pos < k.event_count then
+		local last_slot: u32 = k.event_heap[k.event_count]
+		k.event_heap[pos] = last_slot
+		k.event_slots[last_slot].heap_pos = pos
+		if pos > 0 and slot_event_less(k.event_slots, last_slot, k.event_heap[(pos - 1) >> 1]) then
+			event_heap_sift_up(k, pos)
+		else
+			event_heap_sift_down(k, pos)
+		end
+	end
+
+	k.event_slots[slot_idx].state = EVENT_SLOT_FREE
+	k.event_slots[slot_idx].gen = next_gen_u32(k.event_slots[slot_idx].gen)
+	k.event_slots[slot_idx].fault_token = 0
+	k.event_slots[slot_idx].heap_pos = k.free_event_head
+	k.free_event_head = slot_idx
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// Scoped Fault Lifetime Table (SIM_VERSION_GENGAR_V2)
+// ============================================================================
+
+function fault_scopes_reset(k: *GengarKernel)
+	allocations none
+	syscalls none
+	if (k.faults as u64) == 0 or k.fault_cap == 0 then
+		return
+	end
+	smem.zero(k.faults as *u8, (k.fault_cap as usize) * sizeof(GengarFaultScope))
+end
+
+// Replace existing exact-scope timed fault (cancelling its prior expiry), or allocate a new scope.
+function fault_scope_register(
+	k: *GengarKernel,
+	cap_id: u32,
+	target_node: u32,
+	move_kind: u32,
+	delay_ns: u64,
+	ev: *const vt.VaporEvent
+): i32
+	allocations none
+	syscalls none
+	if (k.faults as u64) == 0 or k.fault_cap == 0 then
+		return vt.VAPOR_ERR_FULL
+	end
+
+	local free_idx: u32 = 0xFFFFFFFF
+	local match_idx: u32 = 0xFFFFFFFF
+	local i: u32 = 0
+	while i < k.fault_cap do
+		if k.faults[i].active ~= 0 then
+			if k.faults[i].cap_id == cap_id
+				and k.faults[i].target_node == target_node
+				and k.faults[i].move_kind == move_kind then
+				match_idx = i
+				break
+			end
+		elseif free_idx == 0xFFFFFFFF then
+			free_idx = i
+		end
+		i += 1
+	end
+
+	local slot: u32 = match_idx
+	if slot == 0xFFFFFFFF then
+		if free_idx == 0xFFFFFFFF then
+			return vt.VAPOR_ERR_FULL
+		end
+		slot = free_idx
+	else
+		// Cancel prior expiry handle before replacing with the new duration
+		if k.faults[slot].event_handle ~= EVENT_HANDLE_INVALID then
+			kernel_cancel_event(k, k.faults[slot].event_handle)
+		end
+	end
+
+	k.next_fault_token += 1
+	if k.next_fault_token == 0 then
+		k.next_fault_token = 1
+	end
+	local tok: u64 = k.next_fault_token
+	local handle: u64 = EVENT_HANDLE_INVALID
+	local rc: i32 = schedule_event_internal(k, delay_ns, ev, tok, &handle)
+	if rc ~= vt.VAPOR_OK then
+		if match_idx ~= 0xFFFFFFFF then
+			k.faults[slot].active = 0
+			k.faults[slot].event_handle = EVENT_HANDLE_INVALID
+		end
+		return rc
+	end
+
+	k.faults[slot].active = 1
+	k.faults[slot].cap_id = cap_id
+	k.faults[slot].target_node = target_node
+	k.faults[slot].move_kind = move_kind
+	k.faults[slot].fault_token = tok
+	k.faults[slot].event_handle = handle
+	return vt.VAPOR_OK
+end
+
+function fault_scope_consume_token(k: *GengarKernel, token: u64): bool
+	allocations none
+	syscalls none
+	calls none
+	if token == 0 or (k.faults as u64) == 0 then
+		return false
+	end
+	local i: u32 = 0
+	while i < k.fault_cap do
+		if k.faults[i].active ~= 0 and k.faults[i].fault_token == token then
+			k.faults[i].active = 0
+			k.faults[i].event_handle = EVENT_HANDLE_INVALID
+			return true
+		end
+		i += 1
+	end
+	return false
+end
+
+// Cancel matching active fault scopes (cap_id==CAP_ID_ALL matches all caps; target_node==NODE_ALL matches all nodes).
+function fault_scope_cure(k: *GengarKernel, cap_id: u32, target_node: u32, env_only: bool)
+	allocations none
+	syscalls none
+	if (k.faults as u64) == 0 then
+		return
+	end
+	local i: u32 = 0
+	while i < k.fault_cap do
+		if k.faults[i].active ~= 0 then
+			local cap_match: bool = (cap_id == vt.CAP_ID_ALL) or (k.faults[i].cap_id == cap_id) or (k.faults[i].cap_id == vt.CAP_ID_ALL)
+			local node_match: bool = (target_node == vt.NODE_ALL) or (k.faults[i].target_node == target_node)
+			local kind_match: bool = true
+			if env_only then
+				// Haze resets global environmental modifiers (target_node == NODE_ALL), not per-node countdowns
+				kind_match = (k.faults[i].target_node == vt.NODE_ALL)
+			end
+			if cap_match and node_match and kind_match then
+				if k.faults[i].event_handle ~= EVENT_HANDLE_INVALID then
+					kernel_cancel_event(k, k.faults[i].event_handle)
+				end
+				k.faults[i].active = 0
+				k.faults[i].event_handle = EVENT_HANDLE_INVALID
+			end
+		end
+		i += 1
+	end
+end
+
+// ============================================================================
+// Episode Reset, Move Application, Event Drain & Phased Stepping
+// ============================================================================
+
+export function kernel_reset(k: *GengarKernel, seed: u64): i32
+	if k.in_dispatch ~= 0 then
+		return vt.GENGAR_ERR_BUSY
+	end
+	if k.step_dt_ns == 0 then
+		k.step_dt_ns = 1000000
+	end
+	k.seed = seed
+	vt.rng_derive(&k.rng, seed, vt.DOMAIN_ENGINE, 0)
+	k.now_ns = 0
+	k.next_tie_seq = 0
+	k.cur_step = 0
+	k.steps_done = 0
+	k.phase = GENGAR_PHASE_DRAIN_PRIOR
+	k.trace_hash = vt.splitmix64_mix(seed ^ vt.DOMAIN_ENGINE)
+	k.events_processed = 0
+	k.moves_applied = 0
+	k.faults_injected = 0
+	k.last_move_kind = vt.MOVE_NONE
+	k.fail_kind = vt.FAIL_NONE
+	k.fail_cap_id = 0
+	k.fail_inv_code = 0
+	k.fail_step = 0
+	k.cure_gen = 0
+	k.next_fault_token = 0
+	k.finalized = 0
+	k.same_time_count = 0
+	k.last_event_ns = 0xFFFFFFFFFFFFFFFF
+	k.idle_steps_skipped = 0
+	k.sched.cursor = 0
+
+	event_slots_reset(k)
+	fault_scopes_reset(k)
+
+	k.in_dispatch = 1
+	local i: u32 = 0
+	while i < k.cap_count do
+		local rc: i32 = kcap_reset(k, &k.caps[i], seed)
+		if rc ~= 0 then
+			k.in_dispatch = 0
+			k.state = GENGAR_STATE_INIT
+			return rc
+		end
+		i += 1
+	end
+	k.in_dispatch = 0
+	k.state = GENGAR_STATE_RUNNING
+	return vt.VAPOR_OK
+end
+
+export function kernel_apply_move(k: *GengarKernel, mv: *const vt.VaporMove): i32
+	if (mv as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local is_exp: bool = (mv.flags & vt.MOVE_FLAG_EXPIRE) ~= 0
+	local is_internal: bool = (mv.flags & vt.MOVE_FLAG_INTERNAL) ~= 0
+
+	k.trace_hash = vt.hash_mix_u64(k.trace_hash, ((k.cur_step as u64) << 32) | (mv.kind as u64))
+	k.trace_hash = vt.hash_mix_u64(k.trace_hash, k.now_ns)
+	k.trace_hash = vt.hash_mix_u64(k.trace_hash, ((mv.cap_id as u64) << 32) | (mv.target_node as u64))
+	k.trace_hash = vt.hash_mix_u64(k.trace_hash, ((mv.intensity_pct as u64) << 32) | (mv.flags as u64))
+
+	if not is_exp and not is_internal then
+		k.moves_applied = vt.sat_add_u64(k.moves_applied, 1)
+		if vt.move_is_cause(mv.kind) then
+			k.faults_injected = vt.sat_add_u64(k.faults_injected, 1)
+		end
+		if k.sim_version == vt.SIM_VERSION_VAPOR_V1 then
+			if mv.kind == vt.MOVE_REFRESH or mv.kind == vt.MOVE_HEAL_BELL or mv.kind == vt.MOVE_HAZE or mv.kind == vt.MOVE_RECOVER then
+				k.cure_gen += 1
+			end
+		else
+			// Scoped fault invalidation in SIM_VERSION_GENGAR_V2
+			if mv.kind == vt.MOVE_REFRESH then
+				fault_scope_cure(k, mv.cap_id, mv.target_node, false)
+			elseif mv.kind == vt.MOVE_RECOVER then
+				fault_scope_cure(k, mv.cap_id, mv.target_node, false)
+			elseif mv.kind == vt.MOVE_HEAL_BELL then
+				fault_scope_cure(k, mv.cap_id, vt.NODE_ALL, false)
+			elseif mv.kind == vt.MOVE_HAZE then
+				fault_scope_cure(k, mv.cap_id, vt.NODE_ALL, true)
+			end
+		end
+	end
+
+	k.in_dispatch += 1
+	local i: u32 = 0
+	while i < k.cap_count do
+		if mv.cap_id == vt.CAP_ID_ALL or k.caps[i].desc.id == mv.cap_id then
+			local rc: i32 = kcap_apply_move(k, &k.caps[i], mv)
+			if rc ~= 0 then
+				k.in_dispatch -= 1
+				k.fail_kind = vt.FAIL_MOVE_ERROR
+				k.fail_cap_id = k.caps[i].desc.id
+				k.fail_inv_code = rc
+				k.fail_step = k.cur_step
+				k.trace_hash = vt.hash_mix_u64(k.trace_hash, rc as u64)
+				k.state = GENGAR_STATE_FAILED
+				return rc
+			end
+			// Notify optional on_crash / on_restart lifecycle hooks in v2
+			if k.sim_version >= vt.SIM_VERSION_GENGAR_V2 then
+				if mv.kind == vt.MOVE_PERISH_SONG and mv.duration_steps == 0 then
+					local crc: i32 = kcap_on_crash(k, &k.caps[i], mv.target_node)
+					if crc ~= 0 then
+						k.in_dispatch -= 1
+						k.fail_kind = vt.FAIL_MOVE_ERROR
+						k.fail_cap_id = k.caps[i].desc.id
+						k.fail_inv_code = crc
+						k.fail_step = k.cur_step
+						k.trace_hash = vt.hash_mix_u64(k.trace_hash, crc as u64)
+						k.state = GENGAR_STATE_FAILED
+						return crc
+					end
+				elseif not is_exp and not is_internal and mv.kind == vt.MOVE_RECOVER then
+					local rrc: i32 = kcap_on_restart(k, &k.caps[i], mv.target_node)
+					if rrc ~= 0 then
+						k.in_dispatch -= 1
+						k.fail_kind = vt.FAIL_MOVE_ERROR
+						k.fail_cap_id = k.caps[i].desc.id
+						k.fail_inv_code = rrc
+						k.fail_step = k.cur_step
+						k.trace_hash = vt.hash_mix_u64(k.trace_hash, rrc as u64)
+						k.state = GENGAR_STATE_FAILED
+						return rrc
+					end
+				end
+			end
+		end
+		i += 1
+	end
+	k.in_dispatch -= 1
+
+	if not is_exp and not is_internal and mv.kind == vt.MOVE_MIST then
+		local snap: u64 = kernel_compute_snap(k)
+		k.trace_hash = vt.hash_mix_u64(k.trace_hash, snap)
+	elseif not is_exp and not is_internal and mv.kind == vt.MOVE_SAFEGUARD then
+		k.in_dispatch += 1
+		local j: u32 = 0
+		while j < k.cap_count do
+			if mv.cap_id == vt.CAP_ID_ALL or k.caps[j].desc.id == mv.cap_id then
+				local irc: i32 = kcap_check_inv(k, &k.caps[j])
+				if irc ~= 0 then
+					k.in_dispatch -= 1
+					k.fail_kind = vt.FAIL_INVARIANT
+					k.fail_cap_id = k.caps[j].desc.id
+					k.fail_inv_code = irc
+					k.fail_step = k.cur_step
+					k.trace_hash = vt.hash_mix_u64(k.trace_hash, irc as u64)
+					k.state = GENGAR_STATE_FAILED
+					return irc
+				end
+			end
+			j += 1
+		end
+		k.in_dispatch -= 1
+	end
+
+	if not is_exp and not is_internal and mv.duration_steps > 0 and vt.move_is_cause(mv.kind) then
+		local ev: vt.VaporEvent
+		smem.zero(&ev as *u8, sizeof(vt.VaporEvent))
+		ev.cap_id = mv.cap_id
+		ev.dst_node = mv.target_node
+		ev.a3 = k.cure_gen
+		local delay_ns: u64 = vt.sat_mul_u64(mv.duration_steps as u64, k.step_dt_ns)
+		if mv.kind == vt.MOVE_PERISH_SONG then
+			ev.kind = vt.EVENT_KIND_PERISH_KILL
+			ev.src_node = vt.MOVE_PERISH_SONG
+			ev.a0 = mv.move_seed
+		else
+			ev.kind = vt.EVENT_KIND_MOVE_EXPIRE
+			ev.src_node = mv.kind
+		end
+		local src: i32 = vt.VAPOR_OK
+		if k.sim_version == vt.SIM_VERSION_VAPOR_V1 then
+			src = schedule_event_internal(k, delay_ns, &ev, 0, 0 as *u64)
+		else
+			src = fault_scope_register(k, mv.cap_id, mv.target_node, mv.kind, delay_ns, &ev)
+		end
+		if src ~= vt.VAPOR_OK then
+			k.fail_kind = vt.FAIL_MOVE_ERROR
+			k.fail_cap_id = mv.cap_id
+			k.fail_inv_code = src
+			k.fail_step = k.cur_step
+			k.trace_hash = vt.hash_mix_u64(k.trace_hash, src as u64)
+			k.state = GENGAR_STATE_FAILED
+			return src
+		end
+	end
+
+	if not is_exp and not is_internal and (k.cov as u64) ~= 0 then
+		local snap2: u64 = kernel_compute_snap(k)
+		vcov.coverage_record_transition(k.cov, k.last_move_kind, mv.kind, snap2)
+		k.last_move_kind = mv.kind
+	end
+
+	return vt.VAPOR_OK
+end
+
+function drain_due_events(k: *GengarKernel): i32
+	local drained_this_call: u32 = 0
+	while k.event_count > 0 do
+		if kernel_peek_ns(k) > k.now_ns then
+			break
+		end
+		if k.max_events_per_drain ~= 0 and drained_this_call >= k.max_events_per_drain then
+			k.state = GENGAR_STATE_PAUSED_BUDGET
+			return vt.GENGAR_ERR_BUDGET
+		end
+		if k.same_time_limit ~= 0 then
+			if k.last_event_ns == k.now_ns then
+				if k.same_time_count >= k.same_time_limit then
+					k.state = GENGAR_STATE_PAUSED_BUDGET
+					return vt.GENGAR_ERR_BUDGET
+				end
+			else
+				k.last_event_ns = k.now_ns
+				k.same_time_count = 0
+			end
+		end
+
+		local ev: vt.VaporEvent
+		local ftok: u64 = 0
+		if not pop_event_internal(k, &ev, &ftok) then
+			break
+		end
+		drained_this_call += 1
+		if k.same_time_limit ~= 0 then
+			k.same_time_count += 1
+		end
+		k.events_processed = vt.sat_add_u64(k.events_processed, 1)
+		k.trace_hash = vt.hash_mix_u64(k.trace_hash, ((ev.kind as u64) << 32) | (ev.cap_id as u64))
+		k.trace_hash = vt.hash_mix_u64(k.trace_hash, ev.deliver_at_ns)
+
+		if ev.kind == vt.EVENT_KIND_MOVE_EXPIRE then
+			if k.sim_version == vt.SIM_VERSION_VAPOR_V1 then
+				if ev.a3 ~= k.cure_gen then
+					continue
+				end
+			else
+				if not fault_scope_consume_token(k, ftok) then
+					continue
+				end
+			end
+			local emv: vt.VaporMove
+			vt.move_init(&emv)
+			emv.kind = ev.src_node
+			emv.cap_id = ev.cap_id
+			emv.target_node = ev.dst_node
+			emv.flags = vt.MOVE_FLAG_EXPIRE
+			local rc: i32 = kernel_apply_move(k, &emv)
+			if rc ~= 0 then
+				return rc
+			end
+		elseif ev.kind == vt.EVENT_KIND_PERISH_KILL then
+			if k.sim_version == vt.SIM_VERSION_VAPOR_V1 then
+				if ev.a3 ~= k.cure_gen then
+					continue
+				end
+			else
+				if not fault_scope_consume_token(k, ftok) then
+					continue
+				end
+			end
+			local kmv: vt.VaporMove
+			vt.move_init(&kmv)
+			kmv.kind = vt.MOVE_PERISH_SONG
+			kmv.cap_id = ev.cap_id
+			kmv.target_node = ev.dst_node
+			kmv.duration_steps = 0
+			kmv.move_seed = ev.a0
+			kmv.flags = vt.MOVE_FLAG_INTERNAL
+			local rc: i32 = kernel_apply_move(k, &kmv)
+			if rc ~= 0 then
+				return rc
+			end
+		elseif ev.kind == vt.EVENT_KIND_CUSTOM then
+			if k.sim_version >= vt.SIM_VERSION_GENGAR_V2 then
+				local cidx: u32 = find_cap_slot_idx(k, ev.cap_id)
+				if cidx == 0xFFFFFFFF then
+					k.fail_kind = vt.FAIL_STEP_ERROR
+					k.fail_cap_id = ev.cap_id
+					k.fail_inv_code = vt.VAPOR_ERR_NOT_FOUND
+					k.fail_step = k.cur_step
+					k.state = GENGAR_STATE_FAILED
+					return vt.VAPOR_ERR_NOT_FOUND
+				end
+				k.in_dispatch += 1
+				local erc: i32 = kcap_on_event(k, &k.caps[cidx], &ev)
+				k.in_dispatch -= 1
+				if erc ~= 0 then
+					k.fail_kind = vt.FAIL_STEP_ERROR
+					k.fail_cap_id = ev.cap_id
+					k.fail_inv_code = erc
+					k.fail_step = k.cur_step
+					k.trace_hash = vt.hash_mix_u64(k.trace_hash, ((ev.cap_id as u64) << 32) | (erc as u32 as u64))
+					k.state = GENGAR_STATE_FAILED
+					return erc
+				end
+			end
+		elseif ev.kind == vt.EVENT_KIND_NET_DELIVER then
+			// Network packets are owned solely by VaporNet's packet queue; custom caps may opt in via ON_EVENT.
+			if k.sim_version >= vt.SIM_VERSION_GENGAR_V2 then
+				local cidx: u32 = find_cap_slot_idx(k, ev.cap_id)
+				if cidx == 0xFFFFFFFF then
+					k.fail_kind = vt.FAIL_STEP_ERROR
+					k.fail_cap_id = ev.cap_id
+					k.fail_inv_code = vt.VAPOR_ERR_NOT_FOUND
+					k.fail_step = k.cur_step
+					k.state = GENGAR_STATE_FAILED
+					return vt.VAPOR_ERR_NOT_FOUND
+				end
+				k.in_dispatch += 1
+				local erc: i32 = kcap_on_event(k, &k.caps[cidx], &ev)
+				k.in_dispatch -= 1
+				if erc ~= 0 then
+					k.fail_kind = vt.FAIL_STEP_ERROR
+					k.fail_cap_id = ev.cap_id
+					k.fail_inv_code = erc
+					k.fail_step = k.cur_step
+					k.state = GENGAR_STATE_FAILED
+					return erc
+				end
+			end
+		else
+			if k.sim_version >= vt.SIM_VERSION_GENGAR_V2 then
+				k.fail_kind = vt.FAIL_STEP_ERROR
+				k.fail_cap_id = ev.cap_id
+				k.fail_inv_code = vt.GENGAR_ERR_UNKNOWN_EVENT
+				k.fail_step = k.cur_step
+				k.state = GENGAR_STATE_FAILED
+				return vt.GENGAR_ERR_UNKNOWN_EVENT
+			end
+		end
+	end
+	return vt.VAPOR_OK
+end
+
+function apply_compiled_step_moves(k: *GengarKernel): i32
+	if (k.sched.moves as u64) == 0 or (k.sched.order_buf as u64) == 0 or k.sched.move_count == 0 then
+		return vt.VAPOR_OK
+	end
+	// Advance past any moves scheduled for steps earlier than cur_step (shouldn't happen normally)
+	while k.sched.cursor < k.sched.move_count do
+		local idx: u32 = k.sched.order_buf[k.sched.cursor]
+		local mstep: u32 = k.sched.moves[idx].at_step
+		if mstep < k.cur_step then
+			k.sched.cursor += 1
+			continue
+		end
+		if mstep > k.cur_step then
+			break
+		end
+		k.sched.cursor += 1
+		local rc: i32 = kernel_apply_move(k, &k.sched.moves[idx])
+		if rc ~= 0 then
+			return rc
+		end
+	end
+	return vt.VAPOR_OK
+end
+
+// Execute one fixed-step phase. Pausing at any phase boundary never resets state or double-folds hash.
+export function kernel_step_phase(k: *GengarKernel): i32
+	if k.state == GENGAR_STATE_UNINIT or k.state == GENGAR_STATE_INIT then
+		return vt.GENGAR_ERR_NOT_READY
+	end
+	if k.state == GENGAR_STATE_FAILED or k.state == GENGAR_STATE_FINALIZED then
+		return vt.VAPOR_OK
+	end
+	if k.state == GENGAR_STATE_PAUSED_BUDGET then
+		k.state = GENGAR_STATE_RUNNING
+		// Reset same_time_count on explicit caller resume so caller can continue after inspecting
+		k.same_time_count = 0
+	end
+
+	if k.phase == GENGAR_PHASE_DRAIN_PRIOR then
+		k.steps_done = k.cur_step + 1
+		local erc0: i32 = drain_due_events(k)
+		if erc0 == vt.GENGAR_ERR_BUDGET then
+			return vt.GENGAR_ERR_BUDGET
+		end
+		if erc0 ~= 0 then
+			return erc0
+		end
+		k.phase = GENGAR_PHASE_APPLY_MOVES
+		return vt.VAPOR_OK
+	elseif k.phase == GENGAR_PHASE_APPLY_MOVES then
+		local mrc: i32 = apply_compiled_step_moves(k)
+		if mrc ~= 0 then
+			return mrc
+		end
+		k.phase = GENGAR_PHASE_DRAIN_ZERO
+		return vt.VAPOR_OK
+	elseif k.phase == GENGAR_PHASE_DRAIN_ZERO then
+		local erc: i32 = drain_due_events(k)
+		if erc == vt.GENGAR_ERR_BUDGET then
+			return vt.GENGAR_ERR_BUDGET
+		end
+		if erc ~= 0 then
+			return erc
+		end
+		k.phase = GENGAR_PHASE_STEP_CAPS
+		return vt.VAPOR_OK
+	elseif k.phase == GENGAR_PHASE_STEP_CAPS then
+		k.in_dispatch += 1
+		local i: u32 = 0
+		while i < k.cap_count do
+			local src: i32 = kcap_step(k, &k.caps[i], k.now_ns)
+			if src ~= 0 then
+				k.in_dispatch -= 1
+				k.fail_kind = vt.FAIL_STEP_ERROR
+				k.fail_cap_id = k.caps[i].desc.id
+				k.fail_inv_code = src
+				k.fail_step = k.cur_step
+				k.trace_hash = vt.hash_mix_u64(k.trace_hash, ((k.caps[i].desc.id as u64) << 32) | (src as u32 as u64))
+				k.state = GENGAR_STATE_FAILED
+				return src
+			end
+			i += 1
+		end
+		k.in_dispatch -= 1
+		k.phase = GENGAR_PHASE_CHECK_INV
+		return vt.VAPOR_OK
+	elseif k.phase == GENGAR_PHASE_CHECK_INV then
+		k.in_dispatch += 1
+		local j: u32 = 0
+		while j < k.cap_count do
+			local irc: i32 = kcap_check_inv(k, &k.caps[j])
+			if irc ~= 0 then
+				k.in_dispatch -= 1
+				k.fail_kind = vt.FAIL_INVARIANT
+				k.fail_cap_id = k.caps[j].desc.id
+				k.fail_inv_code = irc
+				k.fail_step = k.cur_step
+				k.trace_hash = vt.hash_mix_u64(k.trace_hash, ((k.caps[j].desc.id as u64) << 32) | (irc as u32 as u64))
+				k.state = GENGAR_STATE_FAILED
+				return irc
+			end
+			j += 1
+		end
+		k.in_dispatch -= 1
+		k.phase = GENGAR_PHASE_SAMPLE_COV
+		return vt.VAPOR_OK
+	elseif k.phase == GENGAR_PHASE_SAMPLE_COV then
+		if (k.cov as u64) ~= 0 then
+			local snap: u64 = kernel_compute_snap(k)
+			vcov.coverage_record_state(k.cov, snap)
+		end
+		k.phase = GENGAR_PHASE_ADVANCE_TIME
+		return vt.VAPOR_OK
+	end
+
+	// GENGAR_PHASE_ADVANCE_TIME
+	k.now_ns = vt.sat_add_u64(k.now_ns, k.step_dt_ns)
+	k.cur_step = vt.sat_add_u32(k.cur_step, 1)
+	k.phase = GENGAR_PHASE_DRAIN_PRIOR
+	return vt.VAPOR_OK
+end
+
+export function kernel_step(k: *GengarKernel): i32
+	if k.state == GENGAR_STATE_UNINIT or k.state == GENGAR_STATE_INIT then
+		return vt.GENGAR_ERR_NOT_READY
+	end
+	if k.state == GENGAR_STATE_FAILED or k.state == GENGAR_STATE_FINALIZED then
+		return vt.VAPOR_OK
+	end
+	while true do
+		local rc: i32 = kernel_step_phase(k)
+		if rc == vt.GENGAR_ERR_BUDGET then
+			return vt.GENGAR_ERR_BUDGET
+		end
+		if k.state == GENGAR_STATE_FAILED or k.state == GENGAR_STATE_FINALIZED then
+			return vt.VAPOR_OK
+		end
+		if k.phase == GENGAR_PHASE_DRAIN_PRIOR then
+			break
+		end
+	end
+	return vt.VAPOR_OK
+end
+
+// Opt-in event-driven idle skip: only skips when every active capability declares NEXT_WAKEUP
+// and no per-step coverage observation is active.
+function try_skip_idle_steps(k: *GengarKernel, target_ns: u64, max_steps: u32)
+	if k.event_driven == 0 or (k.cov as u64) ~= 0 or k.phase ~= GENGAR_PHASE_DRAIN_PRIOR or k.step_dt_ns == 0 then
+		return
+	end
+	local i: u32 = 0
+	while i < k.cap_count do
+		if (k.caps[i].desc.ops_mask & vt.GENGAR_CAP_OP_NEXT_WAKEUP) == 0 then
+			return
+		end
+		i += 1
+	end
+
+	local wake_ns: u64 = 0xFFFFFFFFFFFFFFFF
+	if k.event_count > 0 then
+		local pe: u64 = kernel_peek_ns(k)
+		if pe < wake_ns then wake_ns = pe end
+	end
+	if k.sched.cursor < k.sched.move_count and (k.sched.moves as u64) ~= 0 and (k.sched.order_buf as u64) ~= 0 then
+		local midx: u32 = k.sched.order_buf[k.sched.cursor]
+		local mstep: u32 = k.sched.moves[midx].at_step
+		if mstep <= k.cur_step then
+			return
+		end
+		local ds: u64 = (mstep - k.cur_step) as u64
+		local mns: u64 = vt.sat_add_u64(k.now_ns, vt.sat_mul_u64(ds, k.step_dt_ns))
+		if mns < wake_ns then wake_ns = mns end
+	end
+	i = 0
+	while i < k.cap_count do
+		local cw: u64 = kcap_next_wakeup(k, &k.caps[i])
+		if cw < wake_ns then wake_ns = cw end
+		i += 1
+	end
+	if target_ns ~= 0 and target_ns < wake_ns then
+		wake_ns = target_ns
+	end
+	if max_steps ~= 0 and max_steps ~= 0xFFFFFFFF then
+		if max_steps <= k.cur_step then
+			return
+		end
+		local rem: u64 = (max_steps - k.cur_step) as u64
+		local mlim: u64 = vt.sat_add_u64(k.now_ns, vt.sat_mul_u64(rem, k.step_dt_ns))
+		if mlim < wake_ns then wake_ns = mlim end
+	end
+	if wake_ns <= k.now_ns then
+		return
+	end
+	local delta_steps: u64 = (wake_ns - k.now_ns) / k.step_dt_ns
+	if max_steps ~= 0 and max_steps ~= 0xFFFFFFFF then
+		local rem: u64 = (max_steps - k.cur_step) as u64
+		if delta_steps > rem then delta_steps = rem end
+	end
+	if delta_steps == 0 then
+		return
+	end
+	if delta_steps > 0xFFFFFFFF then
+		delta_steps = 0xFFFFFFFF
+	end
+	local ds32: u32 = delta_steps as u32
+	k.cur_step = vt.sat_add_u32(k.cur_step, ds32)
+	k.now_ns = vt.sat_add_u64(k.now_ns, vt.sat_mul_u64(delta_steps, k.step_dt_ns))
+	k.idle_steps_skipped = vt.sat_add_u64(k.idle_steps_skipped, delta_steps)
+	i = 0
+	while i < k.cap_count do
+		kcap_skip_idle_steps(k, &k.caps[i], ds32)
+		i += 1
+	end
+end
+
+export function kernel_advance_to(k: *GengarKernel, target_ns: u64): i32
+	if k.state == GENGAR_STATE_UNINIT or k.state == GENGAR_STATE_INIT then
+		return vt.GENGAR_ERR_NOT_READY
+	end
+	while k.now_ns < target_ns and (k.state == GENGAR_STATE_RUNNING or k.state == GENGAR_STATE_PAUSED_BUDGET) do
+		if k.state == GENGAR_STATE_RUNNING and k.event_driven ~= 0 and k.phase == GENGAR_PHASE_DRAIN_PRIOR then
+			try_skip_idle_steps(k, target_ns, 0xFFFFFFFF)
+			if k.now_ns >= target_ns then
+				break
+			end
+		end
+		local rc: i32 = kernel_step(k)
+		if rc == vt.GENGAR_ERR_BUDGET then
+			return vt.GENGAR_ERR_BUDGET
+		end
+		if k.state ~= GENGAR_STATE_RUNNING then
+			break
+		end
+	end
+	return vt.VAPOR_OK
+end
+
+export function kernel_run_until(
+	k: *GengarKernel,
+	max_steps: u32,
+	max_ns: u64,
+	pred_fn: u64,
+	pred_ctx: u64
+): i32
+	if k.state == GENGAR_STATE_UNINIT or k.state == GENGAR_STATE_INIT then
+		return vt.GENGAR_ERR_NOT_READY
+	end
+	while k.state == GENGAR_STATE_RUNNING or k.state == GENGAR_STATE_PAUSED_BUDGET do
+		if max_steps ~= 0 and k.cur_step >= max_steps then
+			break
+		end
+		if max_ns ~= 0 and k.now_ns >= max_ns then
+			break
+		end
+		if pred_fn ~= 0 and k.state == GENGAR_STATE_RUNNING then
+			if disp.call_run_pred(pred_fn, k as *u8, pred_ctx) ~= 0 then
+				break
+			end
+		end
+		if pred_fn == 0 and k.state == GENGAR_STATE_RUNNING and k.event_driven ~= 0 and k.phase == GENGAR_PHASE_DRAIN_PRIOR then
+			try_skip_idle_steps(k, max_ns, max_steps)
+			if max_steps ~= 0 and k.cur_step >= max_steps then
+				break
+			end
+			if max_ns ~= 0 and k.now_ns >= max_ns then
+				break
+			end
+		end
+		local rc: i32 = kernel_step(k)
+		if rc == vt.GENGAR_ERR_BUDGET then
+			return vt.GENGAR_ERR_BUDGET
+		end
+		if k.state ~= GENGAR_STATE_RUNNING then
+			break
+		end
+	end
+	return vt.VAPOR_OK
+end
+
+// Idempotent episode finalization: drains remaining due events at final now_ns and folds
+// final snapshot hash into trace_hash exactly once.
+export function kernel_finalize(k: *GengarKernel, out_result: *vt.VaporResult): i32
+	if k.state == GENGAR_STATE_UNINIT or k.state == GENGAR_STATE_INIT then
+		return vt.GENGAR_ERR_NOT_READY
+	end
+	if k.finalized == 0 then
+		if k.state == GENGAR_STATE_RUNNING or k.state == GENGAR_STATE_PAUSED_BUDGET then
+			k.state = GENGAR_STATE_RUNNING
+			local erc_end: i32 = drain_due_events(k)
+			if erc_end == vt.GENGAR_ERR_BUDGET then
+				return vt.GENGAR_ERR_BUDGET
+			end
+		end
+		k.trace_hash = vt.hash_mix_u64(k.trace_hash, kernel_compute_snap(k))
+		k.finalized = 1
+		if k.state ~= GENGAR_STATE_FAILED then
+			k.state = GENGAR_STATE_FINALIZED
+		end
+	end
+
+	if (out_result as u64) ~= 0 then
+		if k.fail_kind ~= vt.FAIL_NONE then
+			out_result.passed = 0
+		else
+			out_result.passed = 1
+		end
+		out_result.fail_kind = k.fail_kind
+		out_result.fail_cap_id = k.fail_cap_id
+		out_result.fail_inv_code = k.fail_inv_code
+		out_result.fail_step = k.fail_step
+		out_result.steps_run = k.steps_done
+		if k.moves_applied > 0xFFFFFFFF then
+			out_result.moves_applied = 0xFFFFFFFF
+		else
+			out_result.moves_applied = k.moves_applied as u32
+		end
+		if k.events_processed > 0xFFFFFFFF then
+			out_result.events_processed = 0xFFFFFFFF
+		else
+			out_result.events_processed = k.events_processed as u32
+		end
+		out_result.trace_hash = k.trace_hash
+		out_result.final_now_ns = k.now_ns
+		out_result.seed = k.seed
+		out_result.faults_injected = kernel_accumulate_faults(k)
+	end
+	return vt.VAPOR_OK
+end
+
+// Convenience wrapper: compile schedule -> reset -> run steps -> finalize.
+export function kernel_run_steps(
+	k: *GengarKernel,
+	seed: u64,
+	steps: u32,
+	moves: *const vt.VaporMove,
+	move_count: u32,
+	order_buf: *u32,
+	order_cap: u32,
+	out_result: *vt.VaporResult
+): i32
+	local sched: GengarSchedule
+	local crc: i32 = schedule_compile(moves, move_count, order_buf, order_cap, &sched)
+	if crc ~= vt.VAPOR_OK then
+		return crc
+	end
+	local src: i32 = kernel_set_schedule(k, &sched)
+	if src ~= vt.VAPOR_OK then
+		return src
+	end
+	local rrc: i32 = kernel_reset(k, seed)
+	if rrc ~= vt.VAPOR_OK then
+		return rrc
+	end
+	if steps > 0 then
+		local urc: i32 = kernel_run_until(k, steps, 0, 0, 0)
+		if urc ~= vt.VAPOR_OK then
+			return urc
+		end
+	end
+	return kernel_finalize(k, out_result)
+end
+
+end

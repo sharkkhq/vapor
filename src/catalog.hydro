@@ -1,0 +1,195 @@
+// src/catalog.hydro — Single Authoritative Gengar / VAPOR Move Catalog
+// Shared by scenario parsing, TOML formatting, validation, CLI help and C ABI.
+// Descriptive aliases never misrepresent compound moves (e.g. Sandstorm -> net.chaos).
+
+module_version 2, 0, 0
+
+import "src/types.hydro" as vt
+
+export const CATALOG_MOVE_COUNT: u32 = 18
+
+region text
+
+function ascii_lower(b: u8): u8
+	allocations none
+	syscalls none
+	calls none
+	if b >= 65 and b <= 90 then
+		return b + 32
+	end
+	return b
+end
+
+// Normalized case-insensitive comparison ignoring '_' and '-' (preserving '.').
+function norm_eq(a: *const u8, alen: usize, target: *const u8, tlen: usize): bool
+	allocations none
+	syscalls none
+	local ai: usize = 0
+	local ti: usize = 0
+	while ai < alen do
+		local c: u8 = a[ai]
+		ai += 1
+		if c == 95 or c == 45 then // '_' or '-'
+			continue
+		end
+		if ti >= tlen then
+			return false
+		end
+		if ascii_lower(c) ~= target[ti] then
+			return false
+		end
+		ti += 1
+	end
+	return ti == tlen
+end
+
+export function catalog_move_count(): u32
+	allocations none
+	syscalls none
+	calls none
+	return CATALOG_MOVE_COUNT
+end
+
+export function catalog_move_kind_at(idx: u32): u32
+	allocations none
+	syscalls none
+	calls none
+	if idx < 12 then
+		return idx + 1
+	elseif idx < 18 then
+		return 101 + (idx - 12)
+	end
+	return vt.MOVE_NONE
+end
+
+export function catalog_move_is_valid(kind: u32): bool
+	allocations none
+	syscalls none
+	return vt.move_is_cause(kind) or vt.move_is_cure(kind)
+end
+
+// Resolve move kind from legacy name, legacy alias (Aromatherapy), or descriptive alias.
+export function catalog_move_from_name(name: *const u8, len: usize): u32
+	allocations none
+	syscalls none
+	if (name as usize) == 0 or len == 0 then
+		return vt.MOVE_NONE
+	end
+	if norm_eq(name, len, "smokescreen", 11) or norm_eq(name, len, "net.drop", 8) then return vt.MOVE_SMOKESCREEN end
+	if norm_eq(name, len, "confuseray", 10) or norm_eq(name, len, "net.reorder", 11) then return vt.MOVE_CONFUSE_RAY end
+	if norm_eq(name, len, "doubleteam", 10) or norm_eq(name, len, "net.duplicate", 13) then return vt.MOVE_DOUBLE_TEAM end
+	if norm_eq(name, len, "trickroom", 9) or norm_eq(name, len, "clock.skew", 10) then return vt.MOVE_TRICK_ROOM end
+	if norm_eq(name, len, "sandstorm", 9) or norm_eq(name, len, "net.chaos", 9) then return vt.MOVE_SANDSTORM end
+	if norm_eq(name, len, "spikes", 6) or norm_eq(name, len, "net.latencyspike", 16) then return vt.MOVE_SPIKES end
+	if norm_eq(name, len, "thunderwave", 11) or norm_eq(name, len, "node.stall", 10) then return vt.MOVE_THUNDER_WAVE end
+	if norm_eq(name, len, "toxic", 5) or norm_eq(name, len, "fault.escalate", 14) then return vt.MOVE_TOXIC end
+	if norm_eq(name, len, "willowisp", 9) or norm_eq(name, len, "data.corrupt", 12) then return vt.MOVE_WILL_O_WISP end
+	if norm_eq(name, len, "whirlpool", 9) or norm_eq(name, len, "net.partition", 13) then return vt.MOVE_WHIRLPOOL end
+	if norm_eq(name, len, "disable", 7) or norm_eq(name, len, "cap.disable", 11) then return vt.MOVE_DISABLE end
+	if norm_eq(name, len, "perishsong", 10) or norm_eq(name, len, "node.crashafter", 15) then return vt.MOVE_PERISH_SONG end
+	if norm_eq(name, len, "refresh", 7) or norm_eq(name, len, "node.cure", 9) then return vt.MOVE_REFRESH end
+	if norm_eq(name, len, "healbell", 8) or norm_eq(name, len, "aromatherapy", 12) or norm_eq(name, len, "global.cure", 11) then return vt.MOVE_HEAL_BELL end
+	if norm_eq(name, len, "haze", 4) or norm_eq(name, len, "env.reset", 9) then return vt.MOVE_HAZE end
+	if norm_eq(name, len, "safeguard", 9) or norm_eq(name, len, "inv.check", 9) then return vt.MOVE_SAFEGUARD end
+	if norm_eq(name, len, "recover", 7) or norm_eq(name, len, "node.restart", 12) then return vt.MOVE_RECOVER end
+	if norm_eq(name, len, "mist", 4) or norm_eq(name, len, "state.checkpoint", 16) then return vt.MOVE_MIST end
+	return vt.MOVE_NONE
+end
+
+// Canonical legacy name (preserves 100% M0 vapor_move_name parity).
+export function catalog_move_name(kind: u32, out_len: *usize): *const u8
+	allocations none
+	syscalls none
+	calls none
+	local s: *const u8 = "None"
+	local n: usize = 4
+	if kind == vt.MOVE_SMOKESCREEN then s = "Smokescreen"; n = 11
+	elseif kind == vt.MOVE_CONFUSE_RAY then s = "ConfuseRay"; n = 10
+	elseif kind == vt.MOVE_DOUBLE_TEAM then s = "DoubleTeam"; n = 10
+	elseif kind == vt.MOVE_TRICK_ROOM then s = "TrickRoom"; n = 9
+	elseif kind == vt.MOVE_SANDSTORM then s = "Sandstorm"; n = 9
+	elseif kind == vt.MOVE_SPIKES then s = "Spikes"; n = 6
+	elseif kind == vt.MOVE_THUNDER_WAVE then s = "ThunderWave"; n = 11
+	elseif kind == vt.MOVE_TOXIC then s = "Toxic"; n = 5
+	elseif kind == vt.MOVE_WILL_O_WISP then s = "WillOWisp"; n = 9
+	elseif kind == vt.MOVE_WHIRLPOOL then s = "Whirlpool"; n = 9
+	elseif kind == vt.MOVE_DISABLE then s = "Disable"; n = 7
+	elseif kind == vt.MOVE_PERISH_SONG then s = "PerishSong"; n = 10
+	elseif kind == vt.MOVE_REFRESH then s = "Refresh"; n = 7
+	elseif kind == vt.MOVE_HEAL_BELL then s = "HealBell"; n = 8
+	elseif kind == vt.MOVE_HAZE then s = "Haze"; n = 4
+	elseif kind == vt.MOVE_SAFEGUARD then s = "Safeguard"; n = 9
+	elseif kind == vt.MOVE_RECOVER then s = "Recover"; n = 7
+	elseif kind == vt.MOVE_MIST then s = "Mist"; n = 4
+	end
+	if (out_len as usize) ~= 0 then
+		out_len[0] = n
+	end
+	return s
+end
+
+// Descriptive alias (Gengar v2).
+export function catalog_move_descriptive_name(kind: u32, out_len: *usize): *const u8
+	allocations none
+	syscalls none
+	calls none
+	local s: *const u8 = "unknown"
+	local n: usize = 7
+	if kind == vt.MOVE_SMOKESCREEN then s = "net.drop"; n = 8
+	elseif kind == vt.MOVE_CONFUSE_RAY then s = "net.reorder"; n = 11
+	elseif kind == vt.MOVE_DOUBLE_TEAM then s = "net.duplicate"; n = 13
+	elseif kind == vt.MOVE_TRICK_ROOM then s = "clock.skew"; n = 10
+	elseif kind == vt.MOVE_SANDSTORM then s = "net.chaos"; n = 9
+	elseif kind == vt.MOVE_SPIKES then s = "net.latency_spike"; n = 17
+	elseif kind == vt.MOVE_THUNDER_WAVE then s = "node.stall"; n = 10
+	elseif kind == vt.MOVE_TOXIC then s = "fault.escalate"; n = 14
+	elseif kind == vt.MOVE_WILL_O_WISP then s = "data.corrupt"; n = 12
+	elseif kind == vt.MOVE_WHIRLPOOL then s = "net.partition"; n = 13
+	elseif kind == vt.MOVE_DISABLE then s = "cap.disable"; n = 11
+	elseif kind == vt.MOVE_PERISH_SONG then s = "node.crash_after"; n = 16
+	elseif kind == vt.MOVE_REFRESH then s = "node.cure"; n = 9
+	elseif kind == vt.MOVE_HEAL_BELL then s = "global.cure"; n = 11
+	elseif kind == vt.MOVE_HAZE then s = "env.reset"; n = 9
+	elseif kind == vt.MOVE_SAFEGUARD then s = "inv.check"; n = 9
+	elseif kind == vt.MOVE_RECOVER then s = "node.restart"; n = 12
+	elseif kind == vt.MOVE_MIST then s = "state.checkpoint"; n = 16
+	end
+	if (out_len as usize) ~= 0 then
+		out_len[0] = n
+	end
+	return s
+end
+
+// Human-readable move summary for CLI help and docs.
+export function catalog_move_summary(kind: u32, out_len: *usize): *const u8
+	allocations none
+	syscalls none
+	calls none
+	local s: *const u8 = "unknown move"
+	local n: usize = 12
+	if kind == vt.MOVE_SMOKESCREEN then s = "packet drop / visibility loss"; n = 29
+	elseif kind == vt.MOVE_CONFUSE_RAY then s = "packet reorder and jitter"; n = 25
+	elseif kind == vt.MOVE_DOUBLE_TEAM then s = "packet duplication storm"; n = 24
+	elseif kind == vt.MOVE_TRICK_ROOM then s = "clock skew / time warp"; n = 22
+	elseif kind == vt.MOVE_SANDSTORM then s = "compound chaos: drop + reorder + dup + latency burst"; n = 52
+	elseif kind == vt.MOVE_SPIKES then s = "tail latency spikes"; n = 19
+	elseif kind == vt.MOVE_THUNDER_WAVE then s = "node stall / freeze / EAGAIN backpressure"; n = 41
+	elseif kind == vt.MOVE_TOXIC then s = "escalating fault intensity per step"; n = 35
+	elseif kind == vt.MOVE_WILL_O_WISP then s = "payload bit-flip corruption or torn write / crash"; n = 49
+	elseif kind == vt.MOVE_WHIRLPOOL then s = "asymmetric network partition"; n = 28
+	elseif kind == vt.MOVE_DISABLE then s = "targeted capability / syscall error injection"; n = 45
+	elseif kind == vt.MOVE_PERISH_SONG then s = "bounded countdown to forced node kill / crash"; n = 44
+	elseif kind == vt.MOVE_REFRESH then s = "cure faults on single target_node"; n = 34
+	elseif kind == vt.MOVE_HEAL_BELL then s = "cure node status/partition faults globally (alias: Aromatherapy)"; n = 64
+	elseif kind == vt.MOVE_HAZE then s = "reset global environmental modifiers"; n = 36
+	elseif kind == vt.MOVE_SAFEGUARD then s = "enforce invariants immediately + arm immunity shield"; n = 52
+	elseif kind == vt.MOVE_RECOVER then s = "reboot crashed target_node from durable storage"; n = 47
+	elseif kind == vt.MOVE_MIST then s = "fold capability snapshot_hash digests into trace_hash"; n = 55
+	end
+	if (out_len as usize) ~= 0 then
+		out_len[0] = n
+	end
+	return s
+end
+
+end

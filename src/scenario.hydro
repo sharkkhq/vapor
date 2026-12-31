@@ -6,6 +6,7 @@ module_version 1, 0, 0
 import "std/mem.hydro" as smem
 import "std/toml.hydro" as toml
 import "src/types.hydro" as vt
+import "src/catalog.hydro" as vcat
 import "src/engine.hydro" as veng
 
 export const SCENARIO_NAME_CAP: usize = 32
@@ -22,6 +23,15 @@ export struct VaporScenarioConfig
 end
 
 const assert(sizeof(VaporScenarioConfig) == 64)
+
+export struct GengarScenarioMeta
+	schema_version:    u32 // SCENARIO_VERSION_V1 (1) or SCENARIO_VERSION_V2 (2)
+	sim_version:       u32 // SIM_VERSION_VAPOR_V1 (1) or SIM_VERSION_GENGAR_V2 (2)
+	source_table_kind: u32 // 0 = [vapor], 1 = [gengar]
+	use_descriptive:   u32 // 0 = legacy move names, 1 = descriptive aliases when formatting
+end
+
+const assert(sizeof(GengarScenarioMeta) == 16)
 
 export struct VaporShrinkPlan
 	in_moves:      *const vt.VaporMove
@@ -297,58 +307,15 @@ end
 // ============================================================================
 
 export function move_from_name(name: *const u8, len: usize): u32
-	if (name as u64) == 0 or len == 0 then
-		return vt.MOVE_NONE
-	end
-	if norm_eq_lower(name, len, "smokescreen", 11) then return vt.MOVE_SMOKESCREEN
-	elseif norm_eq_lower(name, len, "confuseray", 10) then return vt.MOVE_CONFUSE_RAY
-	elseif norm_eq_lower(name, len, "doubleteam", 10) then return vt.MOVE_DOUBLE_TEAM
-	elseif norm_eq_lower(name, len, "trickroom", 9) then return vt.MOVE_TRICK_ROOM
-	elseif norm_eq_lower(name, len, "sandstorm", 9) then return vt.MOVE_SANDSTORM
-	elseif norm_eq_lower(name, len, "spikes", 6) then return vt.MOVE_SPIKES
-	elseif norm_eq_lower(name, len, "thunderwave", 11) then return vt.MOVE_THUNDER_WAVE
-	elseif norm_eq_lower(name, len, "toxic", 5) then return vt.MOVE_TOXIC
-	elseif norm_eq_lower(name, len, "willowisp", 9) then return vt.MOVE_WILL_O_WISP
-	elseif norm_eq_lower(name, len, "whirlpool", 9) then return vt.MOVE_WHIRLPOOL
-	elseif norm_eq_lower(name, len, "disable", 7) then return vt.MOVE_DISABLE
-	elseif norm_eq_lower(name, len, "perishsong", 10) then return vt.MOVE_PERISH_SONG
-	elseif norm_eq_lower(name, len, "refresh", 7) then return vt.MOVE_REFRESH
-	elseif norm_eq_lower(name, len, "healbell", 8) then return vt.MOVE_HEAL_BELL
-	elseif norm_eq_lower(name, len, "aromatherapy", 12) then return vt.MOVE_HEAL_BELL
-	elseif norm_eq_lower(name, len, "haze", 4) then return vt.MOVE_HAZE
-	elseif norm_eq_lower(name, len, "safeguard", 9) then return vt.MOVE_SAFEGUARD
-	elseif norm_eq_lower(name, len, "recover", 7) then return vt.MOVE_RECOVER
-	elseif norm_eq_lower(name, len, "mist", 4) then return vt.MOVE_MIST
-	end
-	return vt.MOVE_NONE
+	return vcat.catalog_move_from_name(name, len)
 end
 
 export function move_name(kind: u32, out_len: *usize): *const u8
-	local p: *const u8 = "None"
-	local n: usize = 4
-	if kind == vt.MOVE_SMOKESCREEN then p = "Smokescreen"; n = 11
-	elseif kind == vt.MOVE_CONFUSE_RAY then p = "ConfuseRay"; n = 10
-	elseif kind == vt.MOVE_DOUBLE_TEAM then p = "DoubleTeam"; n = 10
-	elseif kind == vt.MOVE_TRICK_ROOM then p = "TrickRoom"; n = 9
-	elseif kind == vt.MOVE_SANDSTORM then p = "Sandstorm"; n = 9
-	elseif kind == vt.MOVE_SPIKES then p = "Spikes"; n = 6
-	elseif kind == vt.MOVE_THUNDER_WAVE then p = "ThunderWave"; n = 11
-	elseif kind == vt.MOVE_TOXIC then p = "Toxic"; n = 5
-	elseif kind == vt.MOVE_WILL_O_WISP then p = "WillOWisp"; n = 9
-	elseif kind == vt.MOVE_WHIRLPOOL then p = "Whirlpool"; n = 9
-	elseif kind == vt.MOVE_DISABLE then p = "Disable"; n = 7
-	elseif kind == vt.MOVE_PERISH_SONG then p = "PerishSong"; n = 10
-	elseif kind == vt.MOVE_REFRESH then p = "Refresh"; n = 7
-	elseif kind == vt.MOVE_HEAL_BELL then p = "HealBell"; n = 8
-	elseif kind == vt.MOVE_HAZE then p = "Haze"; n = 4
-	elseif kind == vt.MOVE_SAFEGUARD then p = "Safeguard"; n = 9
-	elseif kind == vt.MOVE_RECOVER then p = "Recover"; n = 7
-	elseif kind == vt.MOVE_MIST then p = "Mist"; n = 4
-	end
-	if (out_len as u64) ~= 0 then
-		out_len[0] = n
-	end
-	return p
+	return vcat.catalog_move_name(kind, out_len)
+end
+
+export function move_descriptive_name(kind: u32, out_len: *usize): *const u8
+	return vcat.catalog_move_descriptive_name(kind, out_len)
 end
 
 export function move_is_cure(kind: u32): bool
@@ -356,7 +323,7 @@ export function move_is_cure(kind: u32): bool
 end
 
 // ============================================================================
-// Declarative vapor.toml Parser (via std/toml.asm)
+// Declarative vapor.toml / gengar.toml Parser (via std/toml.hydro)
 // ============================================================================
 
 export function scenario_config_init(cfg: *VaporScenarioConfig)
@@ -368,10 +335,21 @@ export function scenario_config_init(cfg: *VaporScenarioConfig)
 	cfg.shrink = 1
 end
 
-export function scenario_parse_toml(
+export function scenario_meta_init(meta: *GengarScenarioMeta)
+	if (meta as u64) == 0 then
+		return
+	end
+	meta.schema_version = vt.SCENARIO_VERSION_V1
+	meta.sim_version = vt.SIM_VERSION_VAPOR_V1
+	meta.source_table_kind = 0
+	meta.use_descriptive = 0
+end
+
+export function scenario_parse_toml_v2(
 	src: *const u8,
 	slen: usize,
 	cfg: *VaporScenarioConfig,
+	out_meta: *GengarScenarioMeta,
 	moves: *vt.VaporMove,
 	move_cap: u32
 ): i32
@@ -379,12 +357,16 @@ export function scenario_parse_toml(
 		return vt.VAPOR_ERR_INVAL
 	end
 	scenario_config_init(cfg)
+	local meta: GengarScenarioMeta
+	scenario_meta_init(&meta)
+	local saw_schema_ver: bool = false
+	local saw_sim_ver: bool = false
 
 	local p: toml.TomlParser
 	local ev: toml.TomlEvent
 	toml.init(&p, src, slen)
 
-	// section: 0 = root, 1 = [vapor], 2 = [[move]], 3 = other
+	// section: 0 = root, 1 = [vapor] or [gengar], 2 = [[move]], 3 = other
 	local section: u32 = 0
 	local container_depth: u32 = 0
 	local cur_idx: u32 = 0xFFFFFFFF
@@ -403,7 +385,7 @@ export function scenario_parse_toml(
 			return vt.VAPOR_ERR_FLOAT_REJECTED
 		end
 
-		// Track container nesting depth and reject unexpected arrays / inline tables in root, [vapor], [[move]]
+		// Track container nesting depth and reject unexpected arrays / inline tables in root, [vapor]/[gengar], [[move]]
 		if kind == (toml.TOML_ARRAY_BEGIN as i64) or kind == (toml.TOML_INLINE_TABLE_BEGIN as i64) then
 			if section ~= 3 then
 				return vt.VAPOR_ERR_PARSE
@@ -428,6 +410,14 @@ export function scenario_parse_toml(
 		if kind == (toml.TOML_TABLE as i64) then
 			if span_eq_lit(kp, kl, "vapor", 5) then
 				section = 1
+				meta.source_table_kind = 0
+				if not saw_schema_ver then meta.schema_version = vt.SCENARIO_VERSION_V1 end
+				if not saw_sim_ver then meta.sim_version = vt.SIM_VERSION_VAPOR_V1 end
+			elseif span_eq_lit(kp, kl, "gengar", 6) then
+				section = 1
+				meta.source_table_kind = 1
+				if not saw_schema_ver then meta.schema_version = vt.SCENARIO_VERSION_V2 end
+				if not saw_sim_ver then meta.sim_version = vt.SIM_VERSION_GENGAR_V2 end
 			else
 				section = 3
 			end
@@ -446,10 +436,10 @@ export function scenario_parse_toml(
 				section = 3
 			end
 		elseif section == 0 then
-			// Reject unexpected root-level keys outside [vapor] / [[move]]
+			// Reject unexpected root-level keys outside [vapor] / [gengar] / [[move]]
 			return vt.VAPOR_ERR_PARSE
 		elseif section == 1 then
-			// [vapor] section
+			// [vapor] or [gengar] section
 			if kind == (toml.TOML_KV_STR as i64) and span_eq_lit(kp, kl, "name", 4) then
 				local s: StrSpan
 				if not decode_toml_str(src, ev.val_ptr as *const u8, ev.val_len as usize, &unesc[0], 128, &s) then
@@ -475,6 +465,18 @@ export function scenario_parse_toml(
 				elseif span_eq_lit(kp, kl, "step_ms", 7) then
 					if ev.int_val <= 0 or ev.int_val > 0xFFFFFFFF then return vt.VAPOR_ERR_PARSE end
 					cfg.step_ms = ev.int_val as u32
+				elseif span_eq_lit(kp, kl, "schema_version", 14) then
+					if ev.int_val ~= 1 and ev.int_val ~= 2 then
+						return vt.GENGAR_ERR_UNSUPPORTED_VERSION
+					end
+					meta.schema_version = ev.int_val as u32
+					saw_schema_ver = true
+				elseif span_eq_lit(kp, kl, "sim_version", 11) then
+					if ev.int_val ~= 1 and ev.int_val ~= 2 then
+						return vt.GENGAR_ERR_UNSUPPORTED_VERSION
+					end
+					meta.sim_version = ev.int_val as u32
+					saw_sim_ver = true
 				else
 					return vt.VAPOR_ERR_PARSE
 				end
@@ -583,7 +585,20 @@ export function scenario_parse_toml(
 		i += 1
 	end
 
+	if (out_meta as u64) ~= 0 then
+		smem.copy(out_meta as *u8, &meta as *const u8, sizeof(GengarScenarioMeta))
+	end
 	return vt.VAPOR_OK
+end
+
+export function scenario_parse_toml(
+	src: *const u8,
+	slen: usize,
+	cfg: *VaporScenarioConfig,
+	moves: *vt.VaporMove,
+	move_cap: u32
+): i32
+	return scenario_parse_toml_v2(src, slen, cfg, 0 as *GengarScenarioMeta, moves, move_cap)
 end
 
 // ============================================================================
@@ -1047,6 +1062,148 @@ export function scenario_format_toml(
 		end
 		// Always emit explicit move_seed (including 0) for exact reproducibility
 		// Emit as signed i64 so values with bit 63 set round-trip through strict TOML v1.0 parsers.
+		fw_bytes(&w, "move_seed = ", 12)
+		fw_i64(&w, mv.move_seed as i64)
+		fw_bytes(&w, "\n", 1)
+		i += 1
+	end
+
+	if w.overflow then
+		return 0
+	end
+	return w.pos
+end
+
+// Versioned Gengar v2 TOML formatter ([gengar], schema_version, sim_version, optional descriptive aliases).
+export function scenario_format_toml_v2(
+	cfg: *const VaporScenarioConfig,
+	meta: *const GengarScenarioMeta,
+	moves: *const vt.VaporMove,
+	move_count: u32,
+	dst: *u8,
+	cap: usize
+): usize
+	if (cfg as u64) == 0 or (dst as u64) == 0 or cap == 0 then
+		return 0
+	end
+	local schema_ver: u32 = vt.SCENARIO_VERSION_V2
+	local sim_ver: u32 = vt.SIM_VERSION_GENGAR_V2
+	local use_desc: bool = false
+	if (meta as u64) ~= 0 then
+		if meta.schema_version ~= 0 then schema_ver = meta.schema_version end
+		if meta.sim_version ~= 0 then sim_ver = meta.sim_version end
+		use_desc = meta.use_descriptive ~= 0
+	end
+	if schema_ver == vt.SCENARIO_VERSION_V1 then
+		return scenario_format_toml(cfg, moves, move_count, dst, cap)
+	end
+
+	local w: FmtWriter
+	fw_init(&w, dst, cap)
+
+	fw_bytes(&w, "# Gengar Scenario (v2)\n[gengar]\nschema_version = ", 50)
+	fw_u64(&w, schema_ver as u64)
+	fw_bytes(&w, "\nsim_version = ", 15)
+	fw_u64(&w, sim_ver as u64)
+	fw_bytes(&w, "\nname = \"", 9)
+	if cfg.name_len > 0 then
+		local nl: usize = cfg.name_len as usize
+		if nl > SCENARIO_NAME_CAP then nl = SCENARIO_NAME_CAP end
+		fw_escaped_str(&w, &cfg.name[0] as *const u8, nl)
+	else
+		fw_bytes(&w, "repro", 5)
+	end
+	fw_bytes(&w, "\"\nseed = ", 9)
+	fw_i64(&w, cfg.seed as i64)
+	fw_bytes(&w, "\nseeds = ", 9)
+	local sds: u64 = cfg.seeds as u64
+	if sds == 0 then sds = 1 end
+	fw_u64(&w, sds)
+	fw_bytes(&w, "\nsteps = ", 9)
+	fw_u64(&w, cfg.steps as u64)
+	fw_bytes(&w, "\nstep_ms = ", 11)
+	local sms: u64 = cfg.step_ms as u64
+	if sms == 0 then sms = 1 end
+	fw_u64(&w, sms)
+	fw_bytes(&w, "\nshrink = ", 10)
+	if cfg.shrink ~= 0 then
+		fw_bytes(&w, "true\n", 5)
+	else
+		fw_bytes(&w, "false\n", 6)
+	end
+
+	local i: u32 = 0
+	while i < move_count and not w.overflow do
+		local mv: *const vt.VaporMove = &moves[i]
+		fw_bytes(&w, "\n[[move]]\nat_step = ", 20)
+		fw_u64(&w, mv.at_step as u64)
+		fw_bytes(&w, "\nname = \"", 9)
+		local mlen: usize = 0
+		local mptr: *const u8 = 0 as *const u8
+		if use_desc then
+			mptr = move_descriptive_name(mv.kind, &mlen)
+		else
+			mptr = move_name(mv.kind, &mlen)
+		end
+		fw_bytes(&w, mptr, mlen)
+		fw_bytes(&w, "\"\n", 2)
+
+		if mv.target_node ~= vt.NODE_ALL then
+			fw_bytes(&w, "target = ", 9)
+			fw_u64(&w, mv.target_node as u64)
+			fw_bytes(&w, "\n", 1)
+		end
+		if mv.cap_id ~= vt.CAP_ID_ALL then
+			fw_bytes(&w, "cap = ", 6)
+			fw_u64(&w, mv.cap_id as u64)
+			fw_bytes(&w, "\n", 1)
+		end
+		if mv.intensity_pct > 0 then
+			fw_bytes(&w, "intensity = ", 12)
+			fw_u64(&w, mv.intensity_pct as u64)
+			fw_bytes(&w, "\n", 1)
+		end
+		if mv.duration_steps > 0 then
+			fw_bytes(&w, "duration = ", 11)
+			fw_u64(&w, mv.duration_steps as u64)
+			fw_bytes(&w, "\n", 1)
+		end
+		if mv.kind == vt.MOVE_TRICK_ROOM and mv.param_i64 ~= 0 then
+			if (mv.param_i64 % 1000000) == 0 then
+				fw_bytes(&w, "skew_ms = ", 10)
+				fw_i64(&w, mv.param_i64 / 1000000)
+			else
+				fw_bytes(&w, "skew_ns = ", 10)
+				fw_i64(&w, mv.param_i64)
+			end
+			fw_bytes(&w, "\n", 1)
+		elseif (mv.kind == vt.MOVE_CONFUSE_RAY or mv.kind == vt.MOVE_SPIKES or mv.kind == vt.MOVE_SANDSTORM) and mv.param_i64 > 0 then
+			if (mv.param_i64 % 1000000) == 0 then
+				fw_bytes(&w, "latency_ms = ", 13)
+				fw_i64(&w, mv.param_i64 / 1000000)
+			else
+				fw_bytes(&w, "latency_ns = ", 13)
+				fw_i64(&w, mv.param_i64)
+			end
+			fw_bytes(&w, "\n", 1)
+		elseif mv.kind == vt.MOVE_WHIRLPOOL and mv.param_i64 ~= 0 then
+			fw_bytes(&w, "mask = ", 7)
+			fw_i64(&w, mv.param_i64)
+			fw_bytes(&w, "\n", 1)
+		elseif mv.kind == vt.MOVE_DISABLE and mv.param_i64 ~= 0 then
+			fw_bytes(&w, "err_code = ", 11)
+			fw_i64(&w, mv.param_i64)
+			fw_bytes(&w, "\n", 1)
+		end
+		if mv.kind == vt.MOVE_DOUBLE_TEAM and mv.param_u32 > 0 then
+			fw_bytes(&w, "copies = ", 9)
+			fw_u64(&w, mv.param_u32 as u64)
+			fw_bytes(&w, "\n", 1)
+		elseif mv.kind == vt.MOVE_WILL_O_WISP and mv.param_u32 > 0 then
+			fw_bytes(&w, "crash_write = ", 14)
+			fw_u64(&w, mv.param_u32 as u64)
+			fw_bytes(&w, "\n", 1)
+		end
 		fw_bytes(&w, "move_seed = ", 12)
 		fw_i64(&w, mv.move_seed as i64)
 		fw_bytes(&w, "\n", 1)

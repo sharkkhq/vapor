@@ -199,6 +199,37 @@ export function clock_step(clk: *VaporClock, now_ns: u64): i32
 	return vt.VAPOR_OK
 end
 
+export function clock_next_wakeup_ns(clk: *const VaporClock, now_ns: u64, step_dt_ns: u64): u64
+	allocations none
+	syscalls none
+	local best: u64 = 0xFFFFFFFFFFFFFFFF
+	if clk.safeguard_until_step > clk.cur_step then
+		local ds: u64 = (clk.safeguard_until_step - clk.cur_step) as u64
+		local wt: u64 = vt.sat_add_u64(now_ns, vt.sat_mul_u64(ds, step_dt_ns))
+		if wt < best then best = wt end
+	end
+	local i: u32 = 0
+	while i < clk.node_cap do
+		if clk.nodes[i].freeze_until_step ~= 0 then
+			if clk.nodes[i].freeze_until_step <= clk.cur_step then
+				return now_ns
+			end
+			local ds: u64 = (clk.nodes[i].freeze_until_step - clk.cur_step) as u64
+			local wt: u64 = vt.sat_add_u64(now_ns, vt.sat_mul_u64(ds, step_dt_ns))
+			if wt < best then best = wt end
+		end
+		i += 1
+	end
+	return best
+end
+
+export function clock_skip_idle_steps(clk: *VaporClock, delta_steps: u32, new_now_ns: u64)
+	allocations none
+	syscalls none
+	clk.cur_step = vt.sat_add_u32(clk.cur_step, delta_steps)
+	clk.last_now_ns = new_now_ns
+end
+
 export function clock_check_inv(clk: *const VaporClock): i32
 	allocations none
 	syscalls none
