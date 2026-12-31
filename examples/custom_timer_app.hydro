@@ -1,0 +1,105 @@
+// A standalone custom capability: timers and node lifecycle notifications.
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/kernel.hydro" as gk
+
+struct Observations
+	first:   u32
+	second:  u32
+	crashes: u32
+end
+
+region text
+
+export function on_event(k: *gk.GengarKernel, cap: *gk.GengarCapDesc, ev: *const vt.VaporEvent): i32
+	local seen: *Observations = cap.user_ctx as *Observations
+	if ev.kind ~= vt.EVENT_KIND_CUSTOM or ev.deliver_at_ns ~= k.now_ns then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if ev.a0 == 1 and k.cur_step == 1 then
+		seen.first += 1
+	elseif ev.a0 == 2 then
+		seen.second += 1
+	else
+		return vt.VAPOR_ERR_INVAL
+	end
+	return vt.VAPOR_OK
+end
+
+export function on_crash(k: *gk.GengarKernel, cap: *gk.GengarCapDesc, node: u32): i32
+	local seen: *Observations = cap.user_ctx as *Observations
+	if node ~= 1 or k.cur_step ~= 3 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	seen.crashes += 1
+	return vt.VAPOR_OK
+end
+
+export function run(event_fn: u64, crash_fn: u64, hex: *u8): i32
+	local k: gk.GengarKernel
+	local slot: gk.GengarCapSlot
+	local events: [4]gk.GengarEventSlot
+	local heap: [4]u32
+	local faults: [2]gk.GengarFaultScope
+	gk.kernel_init(&k, &slot, 1, &events[0], &heap[0], 4, &faults[0], 2)
+
+	local seen: Observations
+	smem.zero(&seen as *u8, sizeof(Observations))
+	local cap: gk.GengarCapDesc
+	gk.kernel_cap_desc_init(&cap)
+	cap.id = 1
+	cap.kind = vt.CAP_KIND_CUSTOM
+	cap.user_ctx = &seen as u64
+	cap.ops_mask = vt.GENGAR_CAP_OP_ON_EVENT | vt.GENGAR_CAP_OP_ON_CRASH
+	cap.on_event_fn = event_fn
+	cap.on_crash_fn = crash_fn
+	if gk.kernel_register_cap(&k, &cap) ~= vt.VAPOR_OK then return 1 end
+	if gk.kernel_reset(&k, 42) ~= vt.VAPOR_OK then return 2 end
+
+	local ev: vt.VaporEvent
+	smem.zero(&ev as *u8, sizeof(vt.VaporEvent))
+	ev.kind = vt.EVENT_KIND_CUSTOM
+	ev.cap_id = cap.id
+	ev.a0 = 1
+	local handle: u64 = 0
+	if gk.kernel_schedule_event(&k, k.step_dt_ns, &ev, &handle) ~= vt.VAPOR_OK then return 3 end
+	ev.a0 = 2
+	if gk.kernel_schedule_event(&k, 2 * k.step_dt_ns, &ev, &handle) ~= vt.VAPOR_OK then return 4 end
+
+	// Arm both countdowns before cancelling the second timer and curing only node 0.
+	local mv: vt.VaporMove
+	vt.move_init(&mv)
+	mv.cap_id = cap.id
+	mv.kind = vt.MOVE_PERISH_SONG
+	mv.duration_steps = 3
+	mv.target_node = 0
+	if gk.kernel_apply_move(&k, &mv) ~= vt.VAPOR_OK then return 5 end
+	mv.target_node = 1
+	if gk.kernel_apply_move(&k, &mv) ~= vt.VAPOR_OK then return 6 end
+	if gk.kernel_cancel_event(&k, handle) ~= vt.VAPOR_OK then return 7 end
+	if gk.kernel_step(&k) ~= vt.VAPOR_OK then return 8 end
+	mv.kind = vt.MOVE_REFRESH
+	mv.duration_steps = 0
+	mv.target_node = 0
+	if gk.kernel_apply_move(&k, &mv) ~= vt.VAPOR_OK then return 9 end
+
+	local result: vt.VaporResult
+	if gk.kernel_run_until(&k, 4, 0, 0, 0) ~= vt.VAPOR_OK then return 10 end
+	if gk.kernel_finalize(&k, &result) ~= vt.VAPOR_OK or result.passed == 0 then return 11 end
+	if seen.first ~= 1 or seen.second ~= 0 or seen.crashes ~= 1 then return 12 end
+
+	local digits: *const u8 = "0123456789ABCDEF"
+	local hash: u64 = result.trace_hash
+	local i: u32 = 0
+	while i < 16 do
+		hex[i] = digits[hash >> 60]
+		hash = hash << 4
+		i += 1
+	end
+	hex[16] = 10
+	return 0
+end
+
+end
