@@ -1,0 +1,329 @@
+// examples/interleaving_bank.hydro — M5 Tutorial Model: Known Interleaving Failure & Fixed Implementation
+// Two concurrent transfer tasks (T1: A->B 60, T2: A->C 60) with initial A=100, B=100, C=0 (total=200).
+// Under default sequential schedule, T1 completes (A=40, B=160) then T2 sees A<60 and aborts cleanly (total=200).
+// Under interleaved schedules in BANK_MODE_BUGGY, both tasks pass the balance check reading A=100 and
+// both debit from stale cached_a=100 -> A=40, B=160, C=60 -> total=260 != 200 (INV_BANK_CONSERVATION).
+// In BANK_MODE_FIXED, lock_owner serializes the critical section so EVERY schedule in the finite space preserves total=200.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+
+export const BANK_MODE_BUGGY: u32 = 0
+export const BANK_MODE_FIXED: u32 = 1
+
+export const INV_BANK_CONSERVATION: u32 = 3001
+export const INV_BANK_NON_NEGATIVE: u32 = 3002
+
+export const BANK_PHASE_READ_CHECK: u32 = 0
+export const BANK_PHASE_DEBIT_A:    u32 = 1
+export const BANK_PHASE_CREDIT_DST: u32 = 2
+export const BANK_PHASE_DONE:       u32 = 3
+
+export const BANK_INIT_A:   i64 = 100
+export const BANK_INIT_B:   i64 = 100
+export const BANK_INIT_C:   i64 = 0
+export const BANK_TOTAL:    i64 = 200
+export const BANK_XFER_AMT: i64 = 60
+
+export struct BankTaskState
+	phase:    u32
+	aborted:  u32
+	cached_a: i64
+	amount:   i64
+	dst_acct: u32 // 1 = B, 2 = C
+	_pad:     u32
+end
+
+const assert(sizeof(BankTaskState) == 32)
+
+export struct BankModelState
+	mode:        u32
+	lock_owner:  u32 // 0 = unlocked, 1 = task 1, 2 = task 2
+	steps_done:  u32
+	fail_inv:    u32
+	bal_a:       i64
+	bal_b:       i64
+	bal_c:       i64
+	tasks:       [2]BankTaskState
+end
+
+const assert(sizeof(BankModelState) == 104)
+
+export struct BankRunResult
+	passed:        u32
+	fail_inv_code: u32
+	steps_done:    u32
+	choice_count:  u32
+	final_a:       i64
+	final_b:       i64
+	final_c:       i64
+	snap_hash:     u64
+end
+
+const assert(sizeof(BankRunResult) == 48)
+
+region text
+
+export function bank_init(st: *BankModelState, mode: u32)
+	allocations none
+	syscalls none
+	smem.zero(st as *u8, sizeof(BankModelState))
+	st.mode = mode
+	st.lock_owner = 0
+	st.steps_done = 0
+	st.fail_inv = 0
+	st.bal_a = BANK_INIT_A
+	st.bal_b = BANK_INIT_B
+	st.bal_c = BANK_INIT_C
+	st.tasks[0].phase = BANK_PHASE_READ_CHECK
+	st.tasks[0].amount = BANK_XFER_AMT
+	st.tasks[0].dst_acct = 1
+	st.tasks[1].phase = BANK_PHASE_READ_CHECK
+	st.tasks[1].amount = BANK_XFER_AMT
+	st.tasks[1].dst_acct = 2
+end
+
+export function bank_list_runnable(st: *const BankModelState, out_tasks: *u32): u32
+	allocations none
+	syscalls none
+	calls none
+	local n: u32 = 0
+	if st.tasks[0].phase ~= BANK_PHASE_DONE then
+		// In fixed mode, a task waiting for the lock at READ_CHECK is still runnable (will yield)
+		// unless the other task holds the lock; excluding lock-blocked tasks avoids futile spin cycles.
+		if st.mode == BANK_MODE_FIXED and st.tasks[0].phase == BANK_PHASE_READ_CHECK and st.lock_owner ~= 0 and st.lock_owner ~= 1 then
+			// blocked on lock
+		else
+			if (out_tasks as u64) ~= 0 then
+				out_tasks[n] = 1
+			end
+			n += 1
+		end
+	end
+	if st.tasks[1].phase ~= BANK_PHASE_DONE then
+		if st.mode == BANK_MODE_FIXED and st.tasks[1].phase == BANK_PHASE_READ_CHECK and st.lock_owner ~= 0 and st.lock_owner ~= 2 then
+			// blocked on lock
+		else
+			if (out_tasks as u64) ~= 0 then
+				out_tasks[n] = 2
+			end
+			n += 1
+		end
+	end
+	return n
+end
+
+export function bank_check_invariants(st: *const BankModelState): u32
+	allocations none
+	syscalls none
+	calls none
+	if st.bal_a < 0 or st.bal_b < 0 or st.bal_c < 0 then
+		return INV_BANK_NON_NEGATIVE
+	end
+	// Check conservation whenever no task is mid-transfer (between DEBIT_A and CREDIT_DST)
+	// OR after all tasks complete. Also check upper bound: total can never exceed BANK_TOTAL!
+	local sum: i64 = st.bal_a + st.bal_b + st.bal_c
+	if sum > BANK_TOTAL then
+		return INV_BANK_CONSERVATION
+	end
+	if st.tasks[0].phase == BANK_PHASE_DONE and st.tasks[1].phase == BANK_PHASE_DONE then
+		if sum ~= BANK_TOTAL then
+			return INV_BANK_CONSERVATION
+		end
+	end
+	return 0
+end
+
+export function bank_step_task(st: *BankModelState, task_id: u32): i32
+	allocations none
+	syscalls none
+	if task_id ~= 1 and task_id ~= 2 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local idx: usize = (task_id - 1) as usize
+	local t: *BankTaskState = &st.tasks[idx]
+	if t.phase == BANK_PHASE_DONE then
+		return vt.VAPOR_ERR_INVAL
+	end
+
+	st.steps_done += 1
+
+	if t.phase == BANK_PHASE_READ_CHECK then
+		if st.mode == BANK_MODE_FIXED then
+			if st.lock_owner ~= 0 and st.lock_owner ~= task_id then
+				return vt.VAPOR_OK
+			end
+			st.lock_owner = task_id
+		end
+		t.cached_a = st.bal_a
+		if t.cached_a < t.amount then
+			t.aborted = 1
+			t.phase = BANK_PHASE_DONE
+			if st.mode == BANK_MODE_FIXED and st.lock_owner == task_id then
+				st.lock_owner = 0
+			end
+		else
+			t.phase = BANK_PHASE_DEBIT_A
+		end
+	elseif t.phase == BANK_PHASE_DEBIT_A then
+		// Buggy mode writes stale cached_a - amount without holding a lock
+		st.bal_a = t.cached_a - t.amount
+		t.phase = BANK_PHASE_CREDIT_DST
+	elseif t.phase == BANK_PHASE_CREDIT_DST then
+		if t.dst_acct == 1 then
+			st.bal_b += t.amount
+		else
+			st.bal_c += t.amount
+		end
+		t.phase = BANK_PHASE_DONE
+		if st.mode == BANK_MODE_FIXED and st.lock_owner == task_id then
+			st.lock_owner = 0
+		end
+	end
+
+	local inv: u32 = bank_check_invariants(st)
+	if inv ~= 0 and st.fail_inv == 0 then
+		st.fail_inv = inv
+	end
+	return vt.VAPOR_OK
+end
+
+export function bank_snap_hash(st: *const BankModelState): u64
+	allocations none
+	syscalls none
+	local h: u64 = 0x42414E4B4D355631 // "BANKM5V1"
+	h = vt.hash_mix_u64(h, (st.mode as u64) | ((st.lock_owner as u64) << 32))
+	h = vt.hash_mix_u64(h, st.bal_a as u64)
+	h = vt.hash_mix_u64(h, st.bal_b as u64)
+	h = vt.hash_mix_u64(h, st.bal_c as u64)
+	h = vt.hash_mix_u64(h, (st.tasks[0].phase as u64) | ((st.tasks[1].phase as u64) << 32))
+	h = vt.hash_mix_u64(h, (st.tasks[0].aborted as u64) | ((st.tasks[1].aborted as u64) << 32))
+	return h
+end
+
+export function bank_run_choice_seq(
+	mode: u32,
+	choices: *const u32,
+	choice_len: u32,
+	out_res: *BankRunResult
+): i32
+	allocations none
+	syscalls none
+	if (out_res as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local st: BankModelState
+	bank_init(&st, mode)
+
+	local runnable: [2]u32
+	local step: u32 = 0
+	local decisions: u32 = 0
+	while step < 16 do
+		local n: u32 = bank_list_runnable(&st, &runnable[0])
+		if n == 0 then
+			break
+		end
+		local pick_idx: u32 = 0
+		if (choices as u64) ~= 0 and step < choice_len then
+			pick_idx = choices[step] % n
+		end
+		if n > 1 then
+			decisions += 1
+		end
+		local rc: i32 = bank_step_task(&st, runnable[pick_idx])
+		if rc ~= vt.VAPOR_OK then
+			return rc
+		end
+		if st.fail_inv ~= 0 then
+			break
+		end
+		step += 1
+	end
+
+	local final_inv: u32 = st.fail_inv
+	if final_inv == 0 then
+		final_inv = bank_check_invariants(&st)
+	end
+	if final_inv == 0 then
+		out_res.passed = 1
+	else
+		out_res.passed = 0
+	end
+	out_res.fail_inv_code = final_inv
+	out_res.steps_done = st.steps_done
+	out_res.choice_count = decisions
+	out_res.final_a = st.bal_a
+	out_res.final_b = st.bal_b
+	out_res.final_c = st.bal_c
+	out_res.snap_hash = bank_snap_hash(&st)
+	return vt.VAPOR_OK
+end
+
+function hex_digit(v: u8): u8
+	allocations none
+	syscalls none
+	calls none
+	if v < 10 then
+		return 48 + v
+	end
+	return 65 + (v - 10)
+end
+
+export function bank_demo_run(out_hex16: *u8): i32
+	allocations none
+	syscalls none
+	local res_seq: BankRunResult
+	local res_bug: BankRunResult
+	local res_fix: BankRunResult
+
+	local seq_choices: [6]u32
+	seq_choices[0] = 0
+	seq_choices[1] = 0
+	seq_choices[2] = 0
+	seq_choices[3] = 0
+	seq_choices[4] = 0
+	seq_choices[5] = 0
+
+	local bug_choices: [6]u32
+	bug_choices[0] = 0 // T1 READ_CHECK (A=100)
+	bug_choices[1] = 1 // T2 READ_CHECK (A=100)
+	bug_choices[2] = 0 // T1 DEBIT_A (A=40)
+	bug_choices[3] = 0 // T1 CREDIT_DST (B=160)
+	bug_choices[4] = 0 // T2 DEBIT_A (A=40)
+	bug_choices[5] = 0 // T2 CREDIT_DST (C=60 -> total=260!)
+
+	if bank_run_choice_seq(BANK_MODE_BUGGY, &seq_choices[0], 6, &res_seq) ~= vt.VAPOR_OK then
+		return 1
+	end
+	if res_seq.passed ~= 1 or (res_seq.final_a + res_seq.final_b + res_seq.final_c) ~= BANK_TOTAL then
+		return 2
+	end
+
+	if bank_run_choice_seq(BANK_MODE_BUGGY, &bug_choices[0], 6, &res_bug) ~= vt.VAPOR_OK then
+		return 3
+	end
+	if res_bug.passed ~= 0 or res_bug.fail_inv_code ~= INV_BANK_CONSERVATION then
+		return 4
+	end
+
+	if bank_run_choice_seq(BANK_MODE_FIXED, &bug_choices[0], 6, &res_fix) ~= vt.VAPOR_OK then
+		return 5
+	end
+	if res_fix.passed ~= 1 or (res_fix.final_a + res_fix.final_b + res_fix.final_c) ~= BANK_TOTAL then
+		return 6
+	end
+
+	local h: u64 = vt.hash_mix_u64(res_seq.snap_hash, res_bug.snap_hash)
+	h = vt.hash_mix_u64(h, res_fix.snap_hash)
+	local i: usize = 0
+	while i < 16 do
+		local shift: u64 = ((15 - i) * 4) as u64
+		out_hex16[i] = hex_digit(((h >> shift) & 0xF) as u8)
+		i += 1
+	end
+	return 0
+end
+
+end

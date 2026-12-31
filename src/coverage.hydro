@@ -107,3 +107,406 @@ export function coverage_record_transition(
 end
 
 end
+
+// M5 Coverage v2: caller-owned bitsets, telemetry only (never state equivalence).
+export const GENGAR_COV_SCHEMA_V2: u32 = 2
+export const GENGAR_COV_MAGIC: u32 = 0x564F4347 // "GCOV"
+export const GENGAR_COV_HDR_SIZE: usize = 48
+
+export struct GengarCovV2Config
+	state_bits: *u64
+	trans_bits: *u64
+	op_bits:    *u64
+	inv_bits:   *u64
+	state_words: u32
+	trans_words: u32
+	op_words:    u32
+	inv_words:   u32
+end
+
+const assert(sizeof(GengarCovV2Config) == 48)
+
+export struct GengarCoverageV2
+	state_bits:         *u64
+	trans_bits:         *u64
+	op_bits:            *u64
+	inv_bits:           *u64
+	unique_states:      u64
+	unique_transitions: u64
+	unique_ops:         u64
+	unique_invs:        u64
+	total_samples:      u64
+	schema_version:     u32
+	state_words:        u32
+	trans_words:        u32
+	op_words:           u32
+	inv_words:          u32
+	last_move_kind:     u32
+end
+
+const assert(sizeof(GengarCoverageV2) == 96)
+
+region text
+
+function cov_v2_valid(bits: *const u64, words: u32): bool
+	allocations none
+	syscalls none
+	return words == 0 or (bits as u64) ~= 0
+end
+
+function cov_v2_clear(bits: *u64, words: u32)
+	allocations none
+	syscalls none
+	if (bits as u64) ~= 0 and words > 0 then
+		smem.zero(bits as *u8, (words as usize) * 8)
+	end
+end
+
+function cov_v2_set(bits: *u64, words: u32, hash: u64): bool
+	allocations none
+	syscalls none
+	if (bits as u64) == 0 or words == 0 then return false end
+	local idx: u64 = hash % ((words as u64) * 64)
+	local word: usize = (idx >> 6) as usize
+	local bit: u64 = (1 as u64) << (idx & 63)
+	if (bits[word] & bit) ~= 0 then return false end
+	bits[word] = bits[word] | bit
+	return true
+end
+
+function cov_v2_popcount(value: u64): u64
+	allocations none
+	syscalls none
+	calls none
+	value -= (value >> 1) & 0x5555555555555555
+	value = (value & 0x3333333333333333) + ((value >> 2) & 0x3333333333333333)
+	value = (value + (value >> 4)) & 0x0F0F0F0F0F0F0F0F
+	return (value * 0x0101010101010101) >> 56
+end
+
+function cov_v2_count(bits: *const u64, words: u32): u64
+	allocations none
+	syscalls none
+	local count: u64 = 0
+	if (bits as u64) == 0 then return count end
+	for i in 0 ..< words do
+		count += cov_v2_popcount(bits[i])
+	end
+	return count
+end
+
+function cov_v2_or(dst: *u64, src: *const u64, words: u32)
+	allocations none
+	syscalls none
+	if (dst as u64) == 0 or (src as u64) == 0 then return end
+	for i in 0 ..< words do
+		dst[i] = dst[i] | src[i]
+	end
+end
+
+function cov_v2_hash_bits(h: u64, bits: *const u64, words: u32): u64
+	allocations none
+	syscalls none
+	if (bits as u64) == 0 then return h end
+	for i in 0 ..< words do
+		h = vt.hash_mix_u64(h, bits[i])
+	end
+	return h
+end
+
+function cov_v2_size(sw: u32, tw: u32, ow: u32, iw: u32): usize
+	allocations none
+	syscalls none
+	calls none
+	return GENGAR_COV_HDR_SIZE + 8 * ((sw as usize) + (tw as usize) + (ow as usize) + (iw as usize))
+end
+
+function cov_v2_put32(dst: *u8, value: u32)
+	allocations none
+	syscalls none
+	calls none
+	for i in 0 ..< 4 do
+		dst[i] = (value >> ((i * 8) as u32)) as u8
+	end
+end
+
+function cov_v2_get32(src: *const u8): u32
+	allocations none
+	syscalls none
+	calls none
+	local value: u32 = 0
+	for i in 0 ..< 4 do
+		value = value | ((src[i] as u32) << ((i * 8) as u32))
+	end
+	return value
+end
+
+function cov_v2_put64(dst: *u8, value: u64)
+	allocations none
+	syscalls none
+	calls none
+	for i in 0 ..< 8 do
+		dst[i] = (value >> ((i * 8) as u64)) as u8
+	end
+end
+
+function cov_v2_get64(src: *const u8): u64
+	allocations none
+	syscalls none
+	calls none
+	local value: u64 = 0
+	for i in 0 ..< 8 do
+		value = value | ((src[i] as u64) << ((i * 8) as u64))
+	end
+	return value
+end
+
+function cov_v2_encode_bits(dst: *u8, off: usize, bits: *const u64, words: u32): usize
+	allocations none
+	syscalls none
+	if (bits as u64) == 0 then return off end
+	for i in 0 ..< words do
+		cov_v2_put64(&dst[off], bits[i])
+		off += 8
+	end
+	return off
+end
+
+function cov_v2_decode_bits(dst: *u64, src: *const u8, off: usize, words: u32): usize
+	allocations none
+	syscalls none
+	if (dst as u64) == 0 then return off end
+	for i in 0 ..< words do
+		dst[i] = cov_v2_get64(&src[off])
+		off += 8
+	end
+	return off
+end
+
+function cov_v2_integrity(data: *const u8, size: usize): u64
+	allocations none
+	syscalls none
+	// Exclude only the integrity field itself; the reserved field is covered.
+	local h: u64 = vt.hash_mix_u64(GENGAR_COV_MAGIC as u64, vt.hash_bytes(data, 40))
+	local payload: usize = size - GENGAR_COV_HDR_SIZE
+	h = vt.hash_mix_u64(h, payload as u64)
+	if payload > 0 then
+		h = vt.hash_mix_u64(h, vt.hash_bytes(&data[GENGAR_COV_HDR_SIZE], payload))
+	end
+	return h
+end
+
+export function cov_v2_init(cov: *GengarCoverageV2, cfg: *const GengarCovV2Config): i32
+	allocations none
+	syscalls none
+	if (cov as u64) == 0 or (cfg as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	if not cov_v2_valid(cfg.state_bits, cfg.state_words) or not cov_v2_valid(cfg.trans_bits, cfg.trans_words) or
+	   not cov_v2_valid(cfg.op_bits, cfg.op_words) or not cov_v2_valid(cfg.inv_bits, cfg.inv_words) then
+		return vt.VAPOR_ERR_INVAL
+	end
+	smem.zero(cov as *u8, sizeof(GengarCoverageV2))
+	cov.state_bits = cfg.state_bits
+	cov.trans_bits = cfg.trans_bits
+	cov.op_bits = cfg.op_bits
+	cov.inv_bits = cfg.inv_bits
+	cov.state_words = cfg.state_words
+	cov.trans_words = cfg.trans_words
+	cov.op_words = cfg.op_words
+	cov.inv_words = cfg.inv_words
+	cov.schema_version = GENGAR_COV_SCHEMA_V2
+	cov_v2_reset(cov)
+	return vt.VAPOR_OK
+end
+
+export function cov_v2_reset(cov: *GengarCoverageV2)
+	allocations none
+	syscalls none
+	if (cov as u64) == 0 then return end
+	cov_v2_clear(cov.state_bits, cov.state_words)
+	cov_v2_clear(cov.trans_bits, cov.trans_words)
+	cov_v2_clear(cov.op_bits, cov.op_words)
+	cov_v2_clear(cov.inv_bits, cov.inv_words)
+	cov.unique_states = 0
+	cov.unique_transitions = 0
+	cov.unique_ops = 0
+	cov.unique_invs = 0
+	cov.total_samples = 0
+	cov.last_move_kind = vt.MOVE_NONE
+end
+
+export function cov_v2_record_state(cov: *GengarCoverageV2, state_hash: u64): bool
+	allocations none
+	syscalls none
+	if (cov as u64) == 0 then return false end
+	// A sample is a state observation, even when state bits are disabled or repeat.
+	cov.total_samples += 1
+	if cov_v2_set(cov.state_bits, cov.state_words, vt.splitmix64_mix(state_hash)) then
+		cov.unique_states += 1
+		return true
+	end
+	return false
+end
+
+export function cov_v2_record_transition(cov: *GengarCoverageV2, prev_move_kind: u32, cur_move_kind: u32, state_hash: u64): bool
+	allocations none
+	syscalls none
+	if (cov as u64) == 0 then return false end
+	cov.last_move_kind = cur_move_kind
+	local edge: u64 = vt.hash_mix_u64(((prev_move_kind as u64) << 32) | (cur_move_kind as u64), state_hash)
+	if cov_v2_set(cov.trans_bits, cov.trans_words, edge) then
+		cov.unique_transitions += 1
+		return true
+	end
+	return false
+end
+
+export function cov_v2_record_op(cov: *GengarCoverageV2, op_kind: u32, op_subkind: u32, decision_action: u32, outcome_status: i32): bool
+	allocations none
+	syscalls none
+	if (cov as u64) == 0 then return false end
+	local op: u64 = ((op_kind as u64) << 32) | (op_subkind as u64)
+	local outcome: u64 = ((decision_action as u64) << 32) | ((outcome_status as u32) as u64)
+	if cov_v2_set(cov.op_bits, cov.op_words, vt.hash_mix_u64(op, outcome)) then
+		cov.unique_ops += 1
+		return true
+	end
+	return false
+end
+
+export function cov_v2_record_inv(cov: *GengarCoverageV2, inv_id: u32, inv_status: i32, component_id: u32): bool
+	allocations none
+	syscalls none
+	if (cov as u64) == 0 then return false end
+	local inv: u64 = ((inv_id as u64) << 32) | (component_id as u64)
+	if cov_v2_set(cov.inv_bits, cov.inv_words, vt.hash_mix_u64(inv, (inv_status as u32) as u64)) then
+		cov.unique_invs += 1
+		return true
+	end
+	return false
+end
+
+export function cov_v2_merge(dst: *GengarCoverageV2, src: *const GengarCoverageV2): i32
+	allocations none
+	syscalls none
+	if (dst as u64) == 0 or (src as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	if dst.schema_version ~= GENGAR_COV_SCHEMA_V2 or src.schema_version ~= GENGAR_COV_SCHEMA_V2 then
+		return vt.GENGAR_ERR_UNSUPPORTED_VERSION
+	end
+	if dst.state_words ~= src.state_words or dst.trans_words ~= src.trans_words or
+	   dst.op_words ~= src.op_words or dst.inv_words ~= src.inv_words then
+		return vt.GENGAR_ERR_INCOMPATIBLE
+	end
+	if not cov_v2_valid(dst.state_bits, dst.state_words) or not cov_v2_valid(src.state_bits, src.state_words) or
+	   not cov_v2_valid(dst.trans_bits, dst.trans_words) or not cov_v2_valid(src.trans_bits, src.trans_words) or
+	   not cov_v2_valid(dst.op_bits, dst.op_words) or not cov_v2_valid(src.op_bits, src.op_words) or
+	   not cov_v2_valid(dst.inv_bits, dst.inv_words) or not cov_v2_valid(src.inv_bits, src.inv_words) then
+		return vt.VAPOR_ERR_INVAL
+	end
+	cov_v2_or(dst.state_bits, src.state_bits, dst.state_words)
+	cov_v2_or(dst.trans_bits, src.trans_bits, dst.trans_words)
+	cov_v2_or(dst.op_bits, src.op_bits, dst.op_words)
+	cov_v2_or(dst.inv_bits, src.inv_bits, dst.inv_words)
+	dst.unique_states = cov_v2_count(dst.state_bits, dst.state_words)
+	dst.unique_transitions = cov_v2_count(dst.trans_bits, dst.trans_words)
+	dst.unique_ops = cov_v2_count(dst.op_bits, dst.op_words)
+	dst.unique_invs = cov_v2_count(dst.inv_bits, dst.inv_words)
+	dst.total_samples += src.total_samples
+	return vt.VAPOR_OK
+end
+
+export function cov_v2_digest(cov: *const GengarCoverageV2): u64
+	allocations none
+	syscalls none
+	if (cov as u64) == 0 then return 0 end
+	local h: u64 = vt.hash_mix_u64(GENGAR_COV_MAGIC as u64, cov.schema_version as u64)
+	h = vt.hash_mix_u64(h, cov.state_words as u64)
+	h = vt.hash_mix_u64(h, cov.trans_words as u64)
+	h = vt.hash_mix_u64(h, cov.op_words as u64)
+	h = vt.hash_mix_u64(h, cov.inv_words as u64)
+	h = cov_v2_hash_bits(h, cov.state_bits, cov.state_words)
+	h = cov_v2_hash_bits(h, cov.trans_bits, cov.trans_words)
+	h = cov_v2_hash_bits(h, cov.op_bits, cov.op_words)
+	h = cov_v2_hash_bits(h, cov.inv_bits, cov.inv_words)
+	return h
+end
+
+export function cov_v2_serialized_size(cov: *const GengarCoverageV2): usize
+	allocations none
+	syscalls none
+	if (cov as u64) == 0 then return 0 end
+	return cov_v2_size(cov.state_words, cov.trans_words, cov.op_words, cov.inv_words)
+end
+
+export function cov_v2_serialize(cov: *const GengarCoverageV2, out_buf: *u8, out_cap: usize, out_written: *usize): i32
+	allocations none
+	syscalls none
+	if (cov as u64) == 0 or (out_written as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	if cov.schema_version ~= GENGAR_COV_SCHEMA_V2 then return vt.GENGAR_ERR_UNSUPPORTED_VERSION end
+	if not cov_v2_valid(cov.state_bits, cov.state_words) or not cov_v2_valid(cov.trans_bits, cov.trans_words) or
+	   not cov_v2_valid(cov.op_bits, cov.op_words) or not cov_v2_valid(cov.inv_bits, cov.inv_words) then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local needed: usize = cov_v2_serialized_size(cov)
+	if out_cap < needed then
+		out_written[0] = needed
+		return vt.GENGAR_ERR_BUF_TOO_SMALL
+	end
+	if (out_buf as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	cov_v2_put32(&out_buf[0], GENGAR_COV_MAGIC)
+	cov_v2_put32(&out_buf[4], cov.schema_version)
+	cov_v2_put32(&out_buf[8], cov.state_words)
+	cov_v2_put32(&out_buf[12], cov.trans_words)
+	cov_v2_put32(&out_buf[16], cov.op_words)
+	cov_v2_put32(&out_buf[20], cov.inv_words)
+	cov_v2_put64(&out_buf[24], cov.total_samples)
+	cov_v2_put32(&out_buf[32], cov.last_move_kind)
+	cov_v2_put32(&out_buf[36], 0)
+	local off: usize = GENGAR_COV_HDR_SIZE
+	off = cov_v2_encode_bits(out_buf, off, cov.state_bits, cov.state_words)
+	off = cov_v2_encode_bits(out_buf, off, cov.trans_bits, cov.trans_words)
+	off = cov_v2_encode_bits(out_buf, off, cov.op_bits, cov.op_words)
+	off = cov_v2_encode_bits(out_buf, off, cov.inv_bits, cov.inv_words)
+	cov_v2_put64(&out_buf[40], cov_v2_integrity(out_buf as *const u8, off))
+	out_written[0] = off
+	return vt.VAPOR_OK
+end
+
+export function cov_v2_deserialize(cov: *GengarCoverageV2, data: *const u8, data_len: usize): i32
+	allocations none
+	syscalls none
+	if (cov as u64) == 0 or (data as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	if data_len < GENGAR_COV_HDR_SIZE then return vt.GENGAR_ERR_TRUNCATED end
+	if cov_v2_get32(&data[0]) ~= GENGAR_COV_MAGIC then return vt.GENGAR_ERR_CORRUPT end
+	if cov_v2_get32(&data[4]) ~= GENGAR_COV_SCHEMA_V2 then return vt.GENGAR_ERR_UNSUPPORTED_VERSION end
+	local sw: u32 = cov_v2_get32(&data[8])
+	local tw: u32 = cov_v2_get32(&data[12])
+	local ow: u32 = cov_v2_get32(&data[16])
+	local iw: u32 = cov_v2_get32(&data[20])
+	if sw ~= cov.state_words or tw ~= cov.trans_words or ow ~= cov.op_words or iw ~= cov.inv_words then
+		return vt.GENGAR_ERR_INCOMPATIBLE
+	end
+	if not cov_v2_valid(cov.state_bits, sw) or not cov_v2_valid(cov.trans_bits, tw) or
+	   not cov_v2_valid(cov.op_bits, ow) or not cov_v2_valid(cov.inv_bits, iw) then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local needed: usize = cov_v2_size(sw, tw, ow, iw)
+	if data_len < needed then return vt.GENGAR_ERR_TRUNCATED end
+	if data_len > needed then return vt.GENGAR_ERR_CORRUPT end
+	if cov_v2_get32(&data[36]) ~= 0 then return vt.GENGAR_ERR_CORRUPT end
+	if cov_v2_get64(&data[40]) ~= cov_v2_integrity(data, needed) then return vt.GENGAR_ERR_CORRUPT end
+	local off: usize = GENGAR_COV_HDR_SIZE
+	off = cov_v2_decode_bits(cov.state_bits, data, off, sw)
+	off = cov_v2_decode_bits(cov.trans_bits, data, off, tw)
+	off = cov_v2_decode_bits(cov.op_bits, data, off, ow)
+	off = cov_v2_decode_bits(cov.inv_bits, data, off, iw)
+	cov.unique_states = cov_v2_count(cov.state_bits, sw)
+	cov.unique_transitions = cov_v2_count(cov.trans_bits, tw)
+	cov.unique_ops = cov_v2_count(cov.op_bits, ow)
+	cov.unique_invs = cov_v2_count(cov.inv_bits, iw)
+	cov.total_samples = cov_v2_get64(&data[24])
+	cov.last_move_kind = cov_v2_get32(&data[32])
+	cov.schema_version = GENGAR_COV_SCHEMA_V2
+	return vt.VAPOR_OK
+end
+
+end

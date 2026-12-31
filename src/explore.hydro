@@ -1,0 +1,1212 @@
+// src/explore.hydro — Gengar M5 Deterministic Exploration Engine
+// Seed sweeps, deterministic schedule enumeration, checkpoint branching, coverage-guided search,
+// caller-selected limits, honest stop/exhaustive reporting, "GEXP" v1 frontier persist/resume,
+// reproducible corpus with exact state-evidence deduplication, deterministic parallel partitioning
+// & canonical merging, and M4 replay confirmation/divergent classification.
+// Zero libc, zero heap, zero float/SIMD, 100% deterministic across x86_64 and aarch64.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/coverage.hydro" as vcov
+
+export const EXPLORE_MAGIC:        u32 = 0x50584547 // "GEXP"
+export const EXPLORE_VERSION:      u32 = 1
+export const EXPLORE_MAX_PATH:     u32 = 16
+export const EXPLORE_HDR_SIZE:     usize = 216
+
+export const EXPLORE_STRAT_SEED_SWEEP:  u32 = 1
+export const EXPLORE_STRAT_SCHED_ENUM:  u32 = 2
+export const EXPLORE_STRAT_CKPT_BRANCH: u32 = 3
+export const EXPLORE_STRAT_COV_GUIDED:  u32 = 4
+
+export const EXPLORE_PRUNE_NONE:           u32 = 0
+export const EXPLORE_PRUNE_EXACT_EVIDENCE: u32 = 1
+
+export const EXPLORE_STOP_RUNNING:     u32 = 0
+export const EXPLORE_STOP_EXHAUSTED:   u32 = 1
+export const EXPLORE_STOP_WORK_LIMIT:  u32 = 2
+export const EXPLORE_STOP_DEPTH_LIMIT: u32 = 3
+export const EXPLORE_STOP_MEM_LIMIT:   u32 = 4
+export const EXPLORE_STOP_VTIME_LIMIT: u32 = 5
+export const EXPLORE_STOP_FIRST_FAIL:  u32 = 6
+export const EXPLORE_STOP_ERROR:       u32 = 7
+
+export const EXPLORE_FAIL_UNVERIFIED: u32 = 0
+export const EXPLORE_FAIL_CONFIRMED:  u32 = 1
+export const EXPLORE_FAIL_DIVERGENT:  u32 = 2
+
+export const EXPLORE_NEXT_ITEM: i32 = 0
+export const EXPLORE_DONE:      i32 = 1
+
+export const DOMAIN_EXPLORE: u64 = 0x47454E4745585035 // "GENGEXP5"
+
+// Full comparable state evidence tuple (never relies solely on a coverage hash collision).
+export struct GengarStateEvidence
+	step:            u32
+	live_nodes:      u32
+	pending_io:      u32
+	faults:          u32
+	events:          u64
+	virtual_time_ns: u64
+	snap_hash:       u64
+	app_digest:      u64
+end
+
+const assert(sizeof(GengarStateEvidence) == 48)
+
+export struct GengarFrontierItem
+	work_id:         u64
+	seed:            u64
+	virtual_time_ns: u64
+	depth:           u32
+	path_len:        u32
+	choices:         [16]u32
+end
+
+const assert(sizeof(GengarFrontierItem) == 96)
+
+export struct GengarCorpusEntry
+	work_id:        u64
+	seed:           u64
+	cov_gain:       u64
+	evidence:       GengarStateEvidence
+	fail_kind:      u32
+	fail_cap_id:    u32
+	fail_inv_code:  u32
+	confirm_status: u32
+	path_len:       u32
+	depth:          u32
+	choices:        [16]u32
+end
+
+const assert(sizeof(GengarCorpusEntry) == 160)
+
+export struct GengarExploreConfig
+	strategy:            u32
+	prune_mode:          u32
+	stop_on_first_fail:  u32
+	worker_id:           u32
+	worker_count:        u32
+	max_depth:           u32
+	max_executions:      u64
+	max_frontier_bytes:  u64
+	max_virtual_time_ns: u64
+	base_seed:           u64
+	branch_factor:       u32
+	total_work:          u32
+	flags:               u32
+	_pad:                u32
+end
+
+const assert(sizeof(GengarExploreConfig) == 72)
+
+export struct GengarExploreStats
+	executions:          u64
+	failures_found:      u64
+	failures_confirmed:  u64
+	failures_divergent:  u64
+	corpus_count:        u64
+	pruned_count:        u64
+	unexplored_frontier: u64
+	max_depth_reached:   u32
+	stop_reason:         u32
+	exhaustive_claim:    u32
+	dedup_dropped:       u32
+	virtual_time_ns:     u64
+	cov_digest:          u64
+	work_cursor:         u64
+end
+
+const assert(sizeof(GengarExploreStats) == 96)
+
+export struct GengarExploreEvalOut
+	passed:             u32
+	fail_kind:          u32
+	fail_cap_id:        u32
+	fail_inv_code:      u32
+	next_choices_count: u32
+	cov_new_hits:       u32
+	evidence:           GengarStateEvidence
+	next_option_mask:   u64
+end
+
+const assert(sizeof(GengarExploreEvalOut) == 80)
+
+export struct GengarExplorer
+	cfg:           GengarExploreConfig
+	stats:         GengarExploreStats
+	rng:           vt.VaporRng
+	frontier:      *GengarFrontierItem
+	corpus:        *GengarCorpusEntry
+	visited:       *GengarStateEvidence
+	cov:           *vcov.GengarCoverageV2
+	frontier_cap:  u32
+	frontier_head: u32
+	frontier_tail: u32
+	frontier_len:  u32
+	corpus_cap:    u32
+	corpus_len:    u32
+	visited_cap:   u32
+	visited_len:   u32
+	work_start:    u64
+	work_end:      u64
+	next_work_idx: u64
+	truncated:     u32
+	seeded:        u32
+end
+
+const assert(sizeof(GengarExplorer) == 296)
+
+region text
+
+// ============================================================================
+// Pure Integer Little-Endian Serialization Helpers
+// ============================================================================
+
+function put_le32(dst: *u8, off: usize, v: u32)
+	allocations none
+	syscalls none
+	calls none
+	dst[off]     = (v & 0xFF) as u8
+	dst[off + 1] = ((v >> 8) & 0xFF) as u8
+	dst[off + 2] = ((v >> 16) & 0xFF) as u8
+	dst[off + 3] = ((v >> 24) & 0xFF) as u8
+end
+
+function put_le64(dst: *u8, off: usize, v: u64)
+	allocations none
+	syscalls none
+	put_le32(dst, off, (v & 0xFFFFFFFF) as u32)
+	put_le32(dst, off + 4, ((v >> 32) & 0xFFFFFFFF) as u32)
+end
+
+function get_le32(src: *const u8, off: usize): u32
+	allocations none
+	syscalls none
+	calls none
+	local b0: u32 = src[off] as u32
+	local b1: u32 = src[off + 1] as u32
+	local b2: u32 = src[off + 2] as u32
+	local b3: u32 = src[off + 3] as u32
+	return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+function get_le64(src: *const u8, off: usize): u64
+	allocations none
+	syscalls none
+	local lo: u64 = get_le32(src, off) as u64
+	local hi: u64 = get_le32(src, off + 4) as u64
+	return lo | (hi << 32)
+end
+
+function hash_bytes_fnv(data: *const u8, len: usize): u64
+	allocations none
+	syscalls none
+	calls none
+	local h: u64 = 0xCBF29CE484222325
+	local i: usize = 0
+	while i < len do
+		h = (h ^ (data[i] as u64)) * 0x100000001B3
+		i += 1
+	end
+	return h
+end
+
+// ============================================================================
+// Comparable State Evidence & Failure Identity Predicates
+// ============================================================================
+
+export function explore_evidence_eq(a: *const GengarStateEvidence, b: *const GengarStateEvidence): bool
+	allocations none
+	syscalls none
+	calls none
+	if (a as u64) == 0 or (b as u64) == 0 then
+		return false
+	end
+	return a.step == b.step and
+		a.live_nodes == b.live_nodes and
+		a.pending_io == b.pending_io and
+		a.faults == b.faults and
+		a.events == b.events and
+		a.virtual_time_ns == b.virtual_time_ns and
+		a.snap_hash == b.snap_hash and
+		a.app_digest == b.app_digest
+end
+
+export function explore_fail_id_eq(a: *const GengarCorpusEntry, b: *const GengarCorpusEntry): bool
+	allocations none
+	syscalls none
+	calls none
+	if (a as u64) == 0 or (b as u64) == 0 then
+		return false
+	end
+	return a.fail_kind == b.fail_kind and
+		a.fail_cap_id == b.fail_cap_id and
+		a.fail_inv_code == b.fail_inv_code
+end
+
+export function explore_work_id(base_seed: u64, work_idx: u64): u64
+	allocations none
+	syscalls none
+	return vt.hash_mix_u64(base_seed ^ DOMAIN_EXPLORE, work_idx + 1)
+end
+
+export function explore_partition_work(
+	total_work: u64,
+	worker_id: u32,
+	worker_count: u32,
+	out_start: *u64,
+	out_count: *u64
+): i32
+	allocations none
+	syscalls none
+	calls none
+	if worker_count == 0 or worker_id >= worker_count then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local wc: u64 = worker_count as u64
+	local wid: u64 = worker_id as u64
+	local base: u64 = total_work / wc
+	local rem: u64 = total_work % wc
+	local extra_start: u64 = rem
+	local extra_cnt: u64 = 0
+	if wid < rem then
+		extra_start = wid
+		extra_cnt = 1
+	end
+	local start: u64 = wid * base + extra_start
+	local count: u64 = base + extra_cnt
+	if (out_start as u64) ~= 0 then
+		out_start[0] = start
+	end
+	if (out_count as u64) ~= 0 then
+		out_count[0] = count
+	end
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// Explorer Lifecycle & Frontier Queue Operations
+// ============================================================================
+
+function frontier_push(exp: *GengarExplorer, item: *const GengarFrontierItem): i32
+	allocations none
+	syscalls none
+	if exp.frontier_cap == 0 or (exp.frontier as u64) == 0 then
+		exp.truncated = 1
+		return vt.VAPOR_ERR_FULL
+	end
+	local next_bytes: u64 = ((exp.frontier_len as u64) + 1) * (sizeof(GengarFrontierItem) as u64)
+	if exp.cfg.max_frontier_bytes > 0 and next_bytes > exp.cfg.max_frontier_bytes then
+		exp.truncated = 1
+		exp.stats.stop_reason = EXPLORE_STOP_MEM_LIMIT
+		return vt.VAPOR_ERR_FULL
+	end
+	if exp.frontier_len >= exp.frontier_cap then
+		exp.truncated = 1
+		exp.stats.stop_reason = EXPLORE_STOP_MEM_LIMIT
+		return vt.VAPOR_ERR_FULL
+	end
+	smem.copy(&exp.frontier[exp.frontier_tail] as *u8, item as *const u8, sizeof(GengarFrontierItem))
+	exp.frontier_tail = (exp.frontier_tail + 1) % exp.frontier_cap
+	exp.frontier_len += 1
+	exp.stats.unexplored_frontier = exp.frontier_len as u64
+	return vt.VAPOR_OK
+end
+
+function frontier_pop(exp: *GengarExplorer, out_item: *GengarFrontierItem): bool
+	allocations none
+	syscalls none
+	if exp.frontier_len == 0 then
+		return false
+	end
+	smem.copy(out_item as *u8, &exp.frontier[exp.frontier_head] as *const u8, sizeof(GengarFrontierItem))
+	exp.frontier_head = (exp.frontier_head + 1) % exp.frontier_cap
+	exp.frontier_len -= 1
+	exp.stats.unexplored_frontier = exp.frontier_len as u64
+	return true
+end
+
+export function explore_init(
+	exp: *GengarExplorer,
+	cfg: *const GengarExploreConfig,
+	frontier: *GengarFrontierItem,
+	frontier_cap: u32,
+	corpus: *GengarCorpusEntry,
+	corpus_cap: u32
+): i32
+	allocations none
+	syscalls none
+	if (exp as u64) == 0 or (cfg as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if cfg.strategy < EXPLORE_STRAT_SEED_SWEEP or cfg.strategy > EXPLORE_STRAT_COV_GUIDED then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if cfg.prune_mode > EXPLORE_PRUNE_EXACT_EVIDENCE then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local wc: u32 = cfg.worker_count
+	if wc == 0 then
+		wc = 1
+	end
+	if cfg.worker_id >= wc then
+		return vt.VAPOR_ERR_INVAL
+	end
+
+	smem.zero(exp as *u8, sizeof(GengarExplorer))
+	smem.copy(&exp.cfg as *u8, cfg as *const u8, sizeof(GengarExploreConfig))
+	exp.cfg.worker_count = wc
+	if exp.cfg.max_depth > EXPLORE_MAX_PATH then
+		exp.cfg.max_depth = EXPLORE_MAX_PATH
+	end
+	exp.frontier = frontier
+	if (frontier as u64) == 0 then
+		exp.frontier_cap = 0
+	else
+		exp.frontier_cap = frontier_cap
+	end
+	exp.corpus = corpus
+	if (corpus as u64) == 0 then
+		exp.corpus_cap = 0
+	else
+		exp.corpus_cap = corpus_cap
+	end
+
+	vt.rng_seed(&exp.rng, vt.hash_mix_u64(cfg.base_seed ^ DOMAIN_EXPLORE, cfg.worker_id as u64))
+
+	local total: u64 = cfg.max_executions
+	if cfg.total_work > 0 then
+		total = cfg.total_work as u64
+	end
+	local start: u64 = 0
+	local count: u64 = 0
+	local prc: i32 = explore_partition_work(total, cfg.worker_id, wc, &start, &count)
+	if prc ~= vt.VAPOR_OK then
+		return prc
+	end
+	exp.work_start = start
+	exp.work_end = start + count
+	exp.next_work_idx = start
+	exp.stats.work_cursor = start
+	return vt.VAPOR_OK
+end
+
+export function explore_attach_cov(exp: *GengarExplorer, cov: *vcov.GengarCoverageV2)
+	allocations none
+	syscalls none
+	calls none
+	if (exp as u64) == 0 then
+		return
+	end
+	exp.cov = cov
+end
+
+export function explore_attach_visited(
+	exp: *GengarExplorer,
+	visited: *GengarStateEvidence,
+	visited_cap: u32
+)
+	allocations none
+	syscalls none
+	calls none
+	if (exp as u64) == 0 then
+		return
+	end
+	exp.visited = visited
+	if (visited as u64) == 0 then
+		exp.visited_cap = 0
+	else
+		exp.visited_cap = visited_cap
+	end
+	exp.visited_len = 0
+end
+
+export function explore_seed_frontier(exp: *GengarExplorer): i32
+	allocations none
+	syscalls none
+	if (exp as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if exp.seeded ~= 0 then
+		return vt.VAPOR_OK
+	end
+	exp.seeded = 1
+
+	if exp.cfg.strategy == EXPLORE_STRAT_SEED_SWEEP or exp.cfg.strategy == EXPLORE_STRAT_COV_GUIDED then
+		// Seed frontier lazily in explore_next_item for seed sweeps so huge sweeps never overflow frontier_cap.
+		return vt.VAPOR_OK
+	end
+
+	// For SCHED_ENUM / CKPT_BRANCH: seed initial root(s) partitioned by worker_id.
+	// If branch_factor > 0 and worker_count > 1, partition top-level branches across workers!
+	local bf: u32 = exp.cfg.branch_factor
+	if bf == 0 then
+		bf = 1
+	end
+	if exp.cfg.worker_count == 1 then
+		local root: GengarFrontierItem
+		smem.zero(&root as *u8, sizeof(GengarFrontierItem))
+		root.work_id = explore_work_id(exp.cfg.base_seed, 0)
+		root.seed = exp.cfg.base_seed
+		root.depth = 0
+		root.path_len = 0
+		return frontier_push(exp, &root)
+	end
+
+	local bstart: u64 = 0
+	local bcount: u64 = 0
+	local rc: i32 = explore_partition_work(bf as u64, exp.cfg.worker_id, exp.cfg.worker_count, &bstart, &bcount)
+	if rc ~= vt.VAPOR_OK then
+		return rc
+	end
+	local i: u64 = 0
+	while i < bcount do
+		local idx: u32 = (bstart + i) as u32
+		local item: GengarFrontierItem
+		smem.zero(&item as *u8, sizeof(GengarFrontierItem))
+		item.work_id = explore_work_id(exp.cfg.base_seed, idx as u64)
+		item.seed = exp.cfg.base_seed
+		item.depth = 1
+		item.path_len = 1
+		item.choices[0] = idx
+		local prc: i32 = frontier_push(exp, &item)
+		if prc ~= vt.VAPOR_OK then
+			return prc
+		end
+		i += 1
+	end
+	return vt.VAPOR_OK
+end
+
+function finalize_exhaustive_claim(exp: *GengarExplorer)
+	allocations none
+	syscalls none
+	calls none
+	if exp.stats.stop_reason == EXPLORE_STOP_EXHAUSTED and
+		exp.stats.pruned_count == 0 and
+		exp.stats.unexplored_frontier == 0 and
+		exp.truncated == 0 then
+		exp.stats.exhaustive_claim = 1
+	else
+		exp.stats.exhaustive_claim = 0
+	end
+end
+
+export function explore_next_item(exp: *GengarExplorer, out_item: *GengarFrontierItem): i32
+	allocations none
+	syscalls none
+	if (exp as u64) == 0 or (out_item as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if exp.seeded == 0 then
+		local src: i32 = explore_seed_frontier(exp)
+		if src ~= vt.VAPOR_OK then
+			exp.stats.stop_reason = EXPLORE_STOP_MEM_LIMIT
+			finalize_exhaustive_claim(exp)
+			return EXPLORE_DONE
+		end
+	end
+
+	// Check caller-selected limits before vending next work item
+	if exp.cfg.stop_on_first_fail ~= 0 and exp.stats.failures_found > 0 then
+		exp.stats.stop_reason = EXPLORE_STOP_FIRST_FAIL
+		finalize_exhaustive_claim(exp)
+		return EXPLORE_DONE
+	end
+	if exp.cfg.max_executions > 0 and exp.stats.executions >= exp.cfg.max_executions then
+		exp.stats.stop_reason = EXPLORE_STOP_WORK_LIMIT
+		finalize_exhaustive_claim(exp)
+		return EXPLORE_DONE
+	end
+	if exp.cfg.max_virtual_time_ns > 0 and exp.stats.virtual_time_ns >= exp.cfg.max_virtual_time_ns then
+		exp.stats.stop_reason = EXPLORE_STOP_VTIME_LIMIT
+		finalize_exhaustive_claim(exp)
+		return EXPLORE_DONE
+	end
+
+	// Pop queued frontier item first (covers SCHED_ENUM, CKPT_BRANCH, and COV_GUIDED mutations)
+	if frontier_pop(exp, out_item) then
+		return EXPLORE_NEXT_ITEM
+	end
+
+	// For SEED_SWEEP and COV_GUIDED, vend next deterministic work_idx in [work_start, work_end)
+	if exp.cfg.strategy == EXPLORE_STRAT_SEED_SWEEP or exp.cfg.strategy == EXPLORE_STRAT_COV_GUIDED then
+		if exp.next_work_idx < exp.work_end then
+			local widx: u64 = exp.next_work_idx
+			exp.next_work_idx += 1
+			exp.stats.work_cursor = exp.next_work_idx
+			smem.zero(out_item as *u8, sizeof(GengarFrontierItem))
+			out_item.work_id = explore_work_id(exp.cfg.base_seed, widx)
+			out_item.seed = exp.cfg.base_seed + widx
+			out_item.depth = 0
+			out_item.path_len = 0
+			return EXPLORE_NEXT_ITEM
+		end
+	end
+
+	// Queue empty and work partition complete
+	if exp.stats.stop_reason == EXPLORE_STOP_RUNNING then
+		if exp.truncated ~= 0 then
+			exp.stats.stop_reason = EXPLORE_STOP_MEM_LIMIT
+		else
+			exp.stats.stop_reason = EXPLORE_STOP_EXHAUSTED
+		end
+	end
+	finalize_exhaustive_claim(exp)
+	return EXPLORE_DONE
+end
+
+function visited_contains_or_add(exp: *GengarExplorer, ev: *const GengarStateEvidence): bool
+	allocations none
+	syscalls none
+	if (exp.visited as u64) == 0 or exp.visited_cap == 0 then
+		return false
+	end
+	local i: u32 = 0
+	while i < exp.visited_len do
+		if explore_evidence_eq(&exp.visited[i], ev) then
+			return true
+		end
+		i += 1
+	end
+	if exp.visited_len < exp.visited_cap then
+		smem.copy(&exp.visited[exp.visited_len] as *u8, ev as *const u8, sizeof(GengarStateEvidence))
+		exp.visited_len += 1
+	else
+		exp.truncated = 1
+	end
+	return false
+end
+
+function corpus_contains_duplicate(exp: *const GengarExplorer, cand: *const GengarCorpusEntry): bool
+	allocations none
+	syscalls none
+	local i: u32 = 0
+	while i < exp.corpus_len do
+		local cur: *const GengarCorpusEntry = &exp.corpus[i]
+		// Deduplicate strictly by BOTH failure identity AND comparable state evidence
+		// (never treating a hash collision as state equivalence!)
+		if explore_fail_id_eq(cur, cand) and explore_evidence_eq(&cur.evidence, &cand.evidence) then
+			return true
+		end
+		i += 1
+	end
+	return false
+end
+
+function corpus_try_retain(exp: *GengarExplorer, cand: *const GengarCorpusEntry): bool
+	allocations none
+	syscalls none
+	if (exp.corpus as u64) == 0 or exp.corpus_cap == 0 then
+		return false
+	end
+	if corpus_contains_duplicate(exp, cand) then
+		exp.stats.dedup_dropped += 1
+		return false
+	end
+	if exp.corpus_len >= exp.corpus_cap then
+		return false
+	end
+	smem.copy(&exp.corpus[exp.corpus_len] as *u8, cand as *const u8, sizeof(GengarCorpusEntry))
+	exp.corpus_len += 1
+	exp.stats.corpus_count = exp.corpus_len as u64
+	return true
+end
+
+export function explore_report_result(
+	exp: *GengarExplorer,
+	item: *const GengarFrontierItem,
+	ev: *const GengarExploreEvalOut
+): i32
+	allocations none
+	syscalls none
+	if (exp as u64) == 0 or (item as u64) == 0 or (ev as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+
+	exp.stats.executions += 1
+	if item.depth > exp.stats.max_depth_reached then
+		exp.stats.max_depth_reached = item.depth
+	end
+	exp.stats.virtual_time_ns += ev.evidence.virtual_time_ns
+
+	local new_cov: u64 = ev.cov_new_hits as u64
+	if (exp.cov as u64) ~= 0 then
+		if vcov.cov_v2_record_state(exp.cov, ev.evidence.snap_hash) then
+			new_cov += 1
+		end
+		if ev.passed == 0 then
+			if vcov.cov_v2_record_inv(exp.cov, ev.fail_inv_code, -1, ev.fail_cap_id) then
+				new_cov += 1
+			end
+		end
+		exp.stats.cov_digest = vcov.cov_v2_digest(exp.cov)
+	end
+
+	// Retain interesting inputs (failures OR new coverage) with exact-evidence deduplication
+	local is_fail: bool = ev.passed == 0
+	if is_fail then
+		exp.stats.failures_found += 1
+	end
+	if is_fail or new_cov > 0 then
+		local entry: GengarCorpusEntry
+		smem.zero(&entry as *u8, sizeof(GengarCorpusEntry))
+		entry.work_id = item.work_id
+		entry.seed = item.seed
+		entry.cov_gain = new_cov
+		smem.copy(&entry.evidence as *u8, &ev.evidence as *const u8, sizeof(GengarStateEvidence))
+		entry.fail_kind = ev.fail_kind
+		entry.fail_cap_id = ev.fail_cap_id
+		entry.fail_inv_code = ev.fail_inv_code
+		entry.confirm_status = EXPLORE_FAIL_UNVERIFIED
+		entry.path_len = item.path_len
+		entry.depth = item.depth
+		local k: u32 = 0
+		while k < item.path_len and k < EXPLORE_MAX_PATH do
+			entry.choices[k] = item.choices[k]
+			k += 1
+		end
+		corpus_try_retain(exp, &entry)
+	end
+
+	if is_fail then
+		// Do not expand children past a terminal failure state
+		return vt.VAPOR_OK
+	end
+
+	// Optional exact-evidence state pruning (explicitly tracked in pruned_count -> clears exhaustive_claim)
+	if exp.cfg.prune_mode == EXPLORE_PRUNE_EXACT_EVIDENCE then
+		if visited_contains_or_add(exp, &ev.evidence) then
+			exp.stats.pruned_count += 1
+			return vt.VAPOR_OK
+		end
+	end
+
+	// Expand frontier for schedule enumeration & checkpoint branching
+	if exp.cfg.strategy == EXPLORE_STRAT_SCHED_ENUM or exp.cfg.strategy == EXPLORE_STRAT_CKPT_BRANCH then
+		if ev.next_choices_count > 0 then
+			local max_d: u32 = exp.cfg.max_depth
+			if max_d == 0 then
+				max_d = EXPLORE_MAX_PATH
+			end
+			if item.depth >= max_d or item.path_len >= EXPLORE_MAX_PATH then
+				exp.truncated = 1
+				if exp.stats.stop_reason == EXPLORE_STOP_RUNNING then
+					exp.stats.stop_reason = EXPLORE_STOP_DEPTH_LIMIT
+				end
+				return vt.VAPOR_OK
+			end
+			local c: u32 = 0
+			while c < ev.next_choices_count do
+				local child: GengarFrontierItem
+				smem.copy(&child as *u8, item as *const u8, sizeof(GengarFrontierItem))
+				child.depth = item.depth + 1
+				child.choices[item.path_len] = c
+				child.path_len = item.path_len + 1
+				child.work_id = vt.hash_mix_u64(item.work_id, (c as u64) + ((child.depth as u64) << 32))
+				local prc: i32 = frontier_push(exp, &child)
+				if prc ~= vt.VAPOR_OK then
+					break
+				end
+				c += 1
+			end
+		end
+	elseif exp.cfg.strategy == EXPLORE_STRAT_COV_GUIDED and new_cov > 0 then
+		// Enqueue a deterministic mutated descendant seed when new coverage is discovered
+		if item.depth < exp.cfg.max_depth and item.path_len < EXPLORE_MAX_PATH then
+			local child: GengarFrontierItem
+			smem.copy(&child as *u8, item as *const u8, sizeof(GengarFrontierItem))
+			child.depth = item.depth + 1
+			child.seed = vt.rng_next_u64(&exp.rng)
+			child.choices[item.path_len] = (child.seed & 0xFFFFFFFF) as u32
+			child.path_len = item.path_len + 1
+			child.work_id = vt.hash_mix_u64(item.work_id, child.seed)
+			frontier_push(exp, &child)
+		end
+	end
+
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// M4 Replay Confirmation & Divergent Classification
+// ============================================================================
+
+export function explore_confirm_failure(
+	exp: *GengarExplorer,
+	entry: *GengarCorpusEntry,
+	replay_passed: u32,
+	replay_fail_kind: u32,
+	replay_fail_cap: u32,
+	replay_fail_inv: u32,
+	replay_snap_hash: u64
+): i32
+	allocations none
+	syscalls none
+	calls none
+	if (entry as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if replay_passed == 0 and
+		replay_fail_kind == entry.fail_kind and
+		replay_fail_cap == entry.fail_cap_id and
+		replay_fail_inv == entry.fail_inv_code and
+		replay_snap_hash == entry.evidence.snap_hash then
+		entry.confirm_status = EXPLORE_FAIL_CONFIRMED
+		if (exp as u64) ~= 0 then
+			exp.stats.failures_confirmed += 1
+		end
+		return vt.VAPOR_OK
+	end
+	entry.confirm_status = EXPLORE_FAIL_DIVERGENT
+	if (exp as u64) ~= 0 then
+		exp.stats.failures_divergent += 1
+	end
+	return vt.GENGAR_ERR_DIVERGENCE
+end
+
+// ============================================================================
+// Deterministic Parallel Result Merging (Canonical Sort by work_id / seed / fail)
+// ============================================================================
+
+function corpus_less(a: *const GengarCorpusEntry, b: *const GengarCorpusEntry): bool
+	allocations none
+	syscalls none
+	calls none
+	if a.work_id ~= b.work_id then
+		return a.work_id < b.work_id
+	end
+	if a.seed ~= b.seed then
+		return a.seed < b.seed
+	end
+	if a.fail_kind ~= b.fail_kind then
+		return a.fail_kind < b.fail_kind
+	end
+	if a.fail_inv_code ~= b.fail_inv_code then
+		return a.fail_inv_code < b.fail_inv_code
+	end
+	return a.evidence.snap_hash < b.evidence.snap_hash
+end
+
+export function explore_sort_corpus(exp: *GengarExplorer)
+	allocations none
+	syscalls none
+	if (exp as u64) == 0 or (exp.corpus as u64) == 0 or exp.corpus_len <= 1 then
+		return
+	end
+	// Deterministic insertion sort (stable, O(N^2) with small corpus, zero allocations)
+	local i: u32 = 1
+	while i < exp.corpus_len do
+		local key: GengarCorpusEntry
+		smem.copy(&key as *u8, &exp.corpus[i] as *const u8, sizeof(GengarCorpusEntry))
+		local j: u32 = i
+		while j > 0 and corpus_less(&key, &exp.corpus[j - 1]) do
+			smem.copy(&exp.corpus[j] as *u8, &exp.corpus[j - 1] as *const u8, sizeof(GengarCorpusEntry))
+			j -= 1
+		end
+		smem.copy(&exp.corpus[j] as *u8, &key as *const u8, sizeof(GengarCorpusEntry))
+		i += 1
+	end
+end
+
+export function explore_merge_results(dst: *GengarExplorer, src: *const GengarExplorer): i32
+	allocations none
+	syscalls none
+	if (dst as u64) == 0 or (src as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	dst.stats.executions += src.stats.executions
+	dst.stats.failures_found += src.stats.failures_found
+	dst.stats.failures_confirmed += src.stats.failures_confirmed
+	dst.stats.failures_divergent += src.stats.failures_divergent
+	dst.stats.pruned_count += src.stats.pruned_count
+	dst.stats.unexplored_frontier += src.stats.unexplored_frontier
+	dst.stats.virtual_time_ns += src.stats.virtual_time_ns
+	if src.stats.max_depth_reached > dst.stats.max_depth_reached then
+		dst.stats.max_depth_reached = src.stats.max_depth_reached
+	end
+	if src.truncated ~= 0 then
+		dst.truncated = 1
+	end
+	if src.stats.exhaustive_claim == 0 then
+		dst.stats.exhaustive_claim = 0
+	end
+
+	if (dst.cov as u64) ~= 0 and (src.cov as u64) ~= 0 then
+		local crc: i32 = vcov.cov_v2_merge(dst.cov, src.cov)
+		if crc ~= vt.VAPOR_OK then
+			return crc
+		end
+		dst.stats.cov_digest = vcov.cov_v2_digest(dst.cov)
+	end
+
+	local i: u32 = 0
+	while i < src.corpus_len do
+		corpus_try_retain(dst, &src.corpus[i])
+		i += 1
+	end
+	explore_sort_corpus(dst)
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// Frontier, RNG & Corpus Persistence / Resume ("GEXP" v1 Little-Endian Format)
+// ============================================================================
+
+function write_evidence(dst: *u8, off: usize, ev: *const GengarStateEvidence)
+	allocations none
+	syscalls none
+	put_le32(dst, off + 0, ev.step)
+	put_le32(dst, off + 4, ev.live_nodes)
+	put_le32(dst, off + 8, ev.pending_io)
+	put_le32(dst, off + 12, ev.faults)
+	put_le64(dst, off + 16, ev.events)
+	put_le64(dst, off + 24, ev.virtual_time_ns)
+	put_le64(dst, off + 32, ev.snap_hash)
+	put_le64(dst, off + 40, ev.app_digest)
+end
+
+function read_evidence(src: *const u8, off: usize, ev: *GengarStateEvidence)
+	allocations none
+	syscalls none
+	ev.step = get_le32(src, off + 0)
+	ev.live_nodes = get_le32(src, off + 4)
+	ev.pending_io = get_le32(src, off + 8)
+	ev.faults = get_le32(src, off + 12)
+	ev.events = get_le64(src, off + 16)
+	ev.virtual_time_ns = get_le64(src, off + 24)
+	ev.snap_hash = get_le64(src, off + 32)
+	ev.app_digest = get_le64(src, off + 40)
+end
+
+function write_frontier_item(dst: *u8, off: usize, it: *const GengarFrontierItem)
+	allocations none
+	syscalls none
+	put_le64(dst, off + 0, it.work_id)
+	put_le64(dst, off + 8, it.seed)
+	put_le64(dst, off + 16, it.virtual_time_ns)
+	put_le32(dst, off + 24, it.depth)
+	put_le32(dst, off + 28, it.path_len)
+	local k: usize = 0
+	while k < 16 do
+		put_le32(dst, off + 32 + k * 4, it.choices[k])
+		k += 1
+	end
+end
+
+function read_frontier_item(src: *const u8, off: usize, it: *GengarFrontierItem)
+	allocations none
+	syscalls none
+	it.work_id = get_le64(src, off + 0)
+	it.seed = get_le64(src, off + 8)
+	it.virtual_time_ns = get_le64(src, off + 16)
+	it.depth = get_le32(src, off + 24)
+	it.path_len = get_le32(src, off + 28)
+	local k: usize = 0
+	while k < 16 do
+		it.choices[k] = get_le32(src, off + 32 + k * 4)
+		k += 1
+	end
+end
+
+function write_corpus_entry(dst: *u8, off: usize, ce: *const GengarCorpusEntry)
+	allocations none
+	syscalls none
+	put_le64(dst, off + 0, ce.work_id)
+	put_le64(dst, off + 8, ce.seed)
+	put_le64(dst, off + 16, ce.cov_gain)
+	write_evidence(dst, off + 24, &ce.evidence)
+	put_le32(dst, off + 72, ce.fail_kind)
+	put_le32(dst, off + 76, ce.fail_cap_id)
+	put_le32(dst, off + 80, ce.fail_inv_code)
+	put_le32(dst, off + 84, ce.confirm_status)
+	put_le32(dst, off + 88, ce.path_len)
+	put_le32(dst, off + 92, ce.depth)
+	local k: usize = 0
+	while k < 16 do
+		put_le32(dst, off + 96 + k * 4, ce.choices[k])
+		k += 1
+	end
+end
+
+function read_corpus_entry(src: *const u8, off: usize, ce: *GengarCorpusEntry)
+	allocations none
+	syscalls none
+	ce.work_id = get_le64(src, off + 0)
+	ce.seed = get_le64(src, off + 8)
+	ce.cov_gain = get_le64(src, off + 16)
+	read_evidence(src, off + 24, &ce.evidence)
+	ce.fail_kind = get_le32(src, off + 72)
+	ce.fail_cap_id = get_le32(src, off + 76)
+	ce.fail_inv_code = get_le32(src, off + 80)
+	ce.confirm_status = get_le32(src, off + 84)
+	ce.path_len = get_le32(src, off + 88)
+	ce.depth = get_le32(src, off + 92)
+	local k: usize = 0
+	while k < 16 do
+		ce.choices[k] = get_le32(src, off + 96 + k * 4)
+		k += 1
+	end
+end
+
+export function explore_state_serialized_size(exp: *const GengarExplorer): usize
+	allocations none
+	syscalls none
+	if (exp as u64) == 0 then
+		return 0
+	end
+	local cov_sz: usize = 0
+	if (exp.cov as u64) ~= 0 then
+		cov_sz = vcov.cov_v2_serialized_size(exp.cov)
+	end
+	return EXPLORE_HDR_SIZE +
+		(exp.frontier_len as usize) * 96 +
+		(exp.corpus_len as usize) * 160 +
+		(exp.visited_len as usize) * 48 +
+		cov_sz
+end
+
+export function explore_state_save(
+	exp: *const GengarExplorer,
+	out_buf: *u8,
+	out_cap: usize,
+	out_written: *usize
+): i32
+	allocations none
+	syscalls none
+	if (exp as u64) == 0 or (out_buf as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local need: usize = explore_state_serialized_size(exp)
+	if (out_written as u64) ~= 0 then
+		out_written[0] = need
+	end
+	if out_cap < need then
+		return vt.GENGAR_ERR_BUF_TOO_SMALL
+	end
+	smem.zero(out_buf, EXPLORE_HDR_SIZE)
+
+	// Header (216 bytes, integrity_hash stored at offset 208)
+	put_le32(out_buf, 0, EXPLORE_MAGIC)
+	put_le32(out_buf, 4, EXPLORE_VERSION)
+	put_le32(out_buf, 8, exp.cfg.strategy)
+	put_le32(out_buf, 12, exp.cfg.prune_mode)
+	put_le32(out_buf, 16, exp.cfg.stop_on_first_fail)
+	put_le32(out_buf, 20, exp.cfg.worker_id)
+	put_le32(out_buf, 24, exp.cfg.worker_count)
+	put_le32(out_buf, 28, exp.cfg.max_depth)
+	put_le64(out_buf, 32, exp.cfg.max_executions)
+	put_le64(out_buf, 40, exp.cfg.max_frontier_bytes)
+	put_le64(out_buf, 48, exp.cfg.max_virtual_time_ns)
+	put_le64(out_buf, 56, exp.cfg.base_seed)
+	put_le32(out_buf, 64, exp.cfg.branch_factor)
+	put_le32(out_buf, 68, exp.cfg.total_work)
+	put_le64(out_buf, 72, exp.stats.executions)
+	put_le64(out_buf, 80, exp.stats.failures_found)
+	put_le64(out_buf, 88, exp.stats.failures_confirmed)
+	put_le64(out_buf, 96, exp.stats.failures_divergent)
+	put_le64(out_buf, 104, exp.stats.pruned_count)
+	put_le64(out_buf, 112, exp.stats.virtual_time_ns)
+	put_le32(out_buf, 120, exp.stats.max_depth_reached)
+	put_le32(out_buf, 124, exp.stats.stop_reason)
+	put_le32(out_buf, 128, exp.stats.dedup_dropped)
+	put_le32(out_buf, 132, exp.truncated | (exp.seeded << 1))
+	put_le64(out_buf, 136, exp.rng.s0)
+	put_le64(out_buf, 144, exp.rng.s1)
+	put_le64(out_buf, 152, exp.rng.s2)
+	put_le64(out_buf, 160, exp.rng.s3)
+	put_le64(out_buf, 168, exp.work_start)
+	put_le64(out_buf, 176, exp.work_end)
+	put_le64(out_buf, 184, exp.next_work_idx)
+	put_le32(out_buf, 192, exp.frontier_len)
+	put_le32(out_buf, 196, exp.corpus_len)
+	put_le32(out_buf, 200, exp.visited_len)
+
+	local cov_sz: usize = 0
+	if (exp.cov as u64) ~= 0 then
+		cov_sz = vcov.cov_v2_serialized_size(exp.cov)
+	end
+	put_le32(out_buf, 204, cov_sz as u32)
+
+	local pos: usize = EXPLORE_HDR_SIZE
+	// Frontier items in logical FIFO order (head -> tail)
+	local i: u32 = 0
+	while i < exp.frontier_len do
+		local slot: u32 = (exp.frontier_head + i) % exp.frontier_cap
+		write_frontier_item(out_buf, pos, &exp.frontier[slot])
+		pos += 96
+		i += 1
+	end
+	// Corpus entries
+	i = 0
+	while i < exp.corpus_len do
+		write_corpus_entry(out_buf, pos, &exp.corpus[i])
+		pos += 160
+		i += 1
+	end
+	// Visited evidence entries
+	i = 0
+	while i < exp.visited_len do
+		write_evidence(out_buf, pos, &exp.visited[i])
+		pos += 48
+		i += 1
+	end
+	// Optional coverage v2 blob
+	if cov_sz > 0 then
+		local written: usize = 0
+		local crc: i32 = vcov.cov_v2_serialize(exp.cov, &out_buf[pos], out_cap - pos, &written)
+		if crc ~= vt.VAPOR_OK then
+			return crc
+		end
+		pos += written
+	end
+
+	// Compute integrity hash over header[0..208] + payload[216..pos]
+	local h1: u64 = hash_bytes_fnv(out_buf, 208)
+	local h2: u64 = hash_bytes_fnv(&out_buf[EXPLORE_HDR_SIZE], pos - EXPLORE_HDR_SIZE)
+	put_le64(out_buf, 208, vt.hash_mix_u64(h1, h2))
+	return vt.VAPOR_OK
+end
+
+export function explore_state_load(
+	exp: *GengarExplorer,
+	data: *const u8,
+	data_len: usize
+): i32
+	allocations none
+	syscalls none
+	if (exp as u64) == 0 or (data as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if data_len < EXPLORE_HDR_SIZE then
+		return vt.GENGAR_ERR_TRUNCATED
+	end
+	if get_le32(data, 0) ~= EXPLORE_MAGIC then
+		return vt.GENGAR_ERR_CORRUPT
+	end
+	if get_le32(data, 4) ~= EXPLORE_VERSION then
+		return vt.GENGAR_ERR_UNSUPPORTED_VERSION
+	end
+
+	local flen: u32 = get_le32(data, 192)
+	local clen: u32 = get_le32(data, 196)
+	local vlen: u32 = get_le32(data, 200)
+	local cov_sz: usize = get_le32(data, 204) as usize
+
+	local expected_len: usize = EXPLORE_HDR_SIZE +
+		(flen as usize) * 96 +
+		(clen as usize) * 160 +
+		(vlen as usize) * 48 +
+		cov_sz
+	if data_len < expected_len then
+		return vt.GENGAR_ERR_TRUNCATED
+	end
+	if data_len ~= expected_len then
+		return vt.GENGAR_ERR_CORRUPT
+	end
+
+	// Validate integrity hash BEFORE mutating exp
+	local stored_hash: u64 = get_le64(data, 208)
+	local h1: u64 = hash_bytes_fnv(data, 208)
+	local h2: u64 = hash_bytes_fnv(&data[EXPLORE_HDR_SIZE], expected_len - EXPLORE_HDR_SIZE)
+	if vt.hash_mix_u64(h1, h2) ~= stored_hash then
+		return vt.GENGAR_ERR_CORRUPT
+	end
+
+	// Validate caller buffer capacities BEFORE mutating exp
+	if flen > exp.frontier_cap or clen > exp.corpus_cap or vlen > exp.visited_cap then
+		return vt.GENGAR_ERR_BUF_TOO_SMALL
+	end
+	if cov_sz > 0 and (exp.cov as u64) == 0 then
+		return vt.GENGAR_ERR_INCOMPATIBLE
+	end
+
+	// Restore coverage first (it validates before mutating itself)
+	local cov_off: usize = EXPLORE_HDR_SIZE + (flen as usize) * 96 + (clen as usize) * 160 + (vlen as usize) * 48
+	if cov_sz > 0 then
+		local crc: i32 = vcov.cov_v2_deserialize(exp.cov, &data[cov_off], cov_sz)
+		if crc ~= vt.VAPOR_OK then
+			return crc
+		end
+	end
+
+	// Restore config, stats, rng, cursors
+	exp.cfg.strategy = get_le32(data, 8)
+	exp.cfg.prune_mode = get_le32(data, 12)
+	exp.cfg.stop_on_first_fail = get_le32(data, 16)
+	exp.cfg.worker_id = get_le32(data, 20)
+	exp.cfg.worker_count = get_le32(data, 24)
+	exp.cfg.max_depth = get_le32(data, 28)
+	exp.cfg.max_executions = get_le64(data, 32)
+	exp.cfg.max_frontier_bytes = get_le64(data, 40)
+	exp.cfg.max_virtual_time_ns = get_le64(data, 48)
+	exp.cfg.base_seed = get_le64(data, 56)
+	exp.cfg.branch_factor = get_le32(data, 64)
+	exp.cfg.total_work = get_le32(data, 68)
+
+	exp.stats.executions = get_le64(data, 72)
+	exp.stats.failures_found = get_le64(data, 80)
+	exp.stats.failures_confirmed = get_le64(data, 88)
+	exp.stats.failures_divergent = get_le64(data, 96)
+	exp.stats.pruned_count = get_le64(data, 104)
+	exp.stats.virtual_time_ns = get_le64(data, 112)
+	exp.stats.max_depth_reached = get_le32(data, 120)
+	exp.stats.stop_reason = get_le32(data, 124)
+	exp.stats.dedup_dropped = get_le32(data, 128)
+	local flags_word: u32 = get_le32(data, 132)
+	exp.truncated = flags_word & 1
+	exp.seeded = (flags_word >> 1) & 1
+
+	exp.rng.s0 = get_le64(data, 136)
+	exp.rng.s1 = get_le64(data, 144)
+	exp.rng.s2 = get_le64(data, 152)
+	exp.rng.s3 = get_le64(data, 160)
+	exp.work_start = get_le64(data, 168)
+	exp.work_end = get_le64(data, 176)
+	exp.next_work_idx = get_le64(data, 184)
+	exp.stats.work_cursor = exp.next_work_idx
+
+	local pos: usize = EXPLORE_HDR_SIZE
+	exp.frontier_head = 0
+	if exp.frontier_cap > 0 then
+		exp.frontier_tail = flen % exp.frontier_cap
+	else
+		exp.frontier_tail = 0
+	end
+	exp.frontier_len = flen
+	exp.stats.unexplored_frontier = flen as u64
+	local i: u32 = 0
+	while i < flen do
+		read_frontier_item(data, pos, &exp.frontier[i])
+		pos += 96
+		i += 1
+	end
+
+	exp.corpus_len = clen
+	exp.stats.corpus_count = clen as u64
+	i = 0
+	while i < clen do
+		read_corpus_entry(data, pos, &exp.corpus[i])
+		pos += 160
+		i += 1
+	end
+
+	exp.visited_len = vlen
+	i = 0
+	while i < vlen do
+		read_evidence(data, pos, &exp.visited[i])
+		pos += 48
+		i += 1
+	end
+
+	if (exp.cov as u64) ~= 0 then
+		exp.stats.cov_digest = vcov.cov_v2_digest(exp.cov)
+	end
+	finalize_exhaustive_claim(exp)
+	return vt.VAPOR_OK
+end
+
+end

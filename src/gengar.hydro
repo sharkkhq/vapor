@@ -27,3 +27,5 @@ export import "service.hydro" as service
 export import "replay.hydro" as replay
 export import "checkpoint.hydro" as checkpoint
 export import "shrink.hydro" as shrink
+export import "choice.hydro" as choice
+export import "explore.hydro" as explore

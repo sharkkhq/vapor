@@ -1,0 +1,433 @@
+// Gengar M5 deterministic choices and scenario exploration.
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/catalog.hydro" as cat
+import "src/scheduler.hydro" as sched
+import "src/net_v2.hydro" as net2
+
+export const CHOICE_DOMAIN_TASK:      u32 = 1
+export const CHOICE_DOMAIN_DELIVERY:  u32 = 2
+export const CHOICE_DOMAIN_FAULT:     u32 = 3
+export const CHOICE_DOMAIN_APP_INPUT: u32 = 4
+export const CHOICE_MAX_OPTIONS:      u32 = 64
+
+export struct GengarChoiceOption
+	option_id:  u64
+	causal_key: u64
+	tag:        u32
+	flags:      u32
+end
+
+const assert(sizeof(GengarChoiceOption) == 24)
+
+export struct GengarChoicePoint
+	domain:          u32
+	count:           u32
+	default_index:   u32
+	step:            u32
+	virtual_time_ns: u64
+	options:         [64]GengarChoiceOption
+end
+
+const assert(sizeof(GengarChoicePoint) == 1560)
+
+export struct GengarChoiceRecord
+	seq:              u64
+	domain:           u32
+	step:             u32
+	chosen_index:     u32
+	option_count:     u32
+	chosen_option_id: u64
+end
+
+const assert(sizeof(GengarChoiceRecord) == 32)
+
+export struct GengarChoiceLog
+	records:  *GengarChoiceRecord
+	cap:      u32
+	len:      u32
+	dropped:  u32
+	_pad:     u32
+	next_seq: u64
+end
+
+const assert(sizeof(GengarChoiceLog) == 32)
+
+export const GEN_MUT_TIMING:    u32 = 1
+export const GEN_MUT_TARGET:    u32 = 2
+export const GEN_MUT_ORDER:     u32 = 3
+export const GEN_MUT_ADD_MOVE:  u32 = 4
+export const GEN_MUT_DEL_MOVE:  u32 = 5
+export const GEN_MUT_SWAP_KIND: u32 = 6
+export const GEN_MUT_PARAMS:    u32 = 7
+export const GEN_MUT_APP_INPUT: u32 = 8
+
+export struct GengarGenConfig
+	seed:           u64
+	step_dt_ns:     u64
+	app_input_seed: u64
+	node_count:     u32
+	max_steps:      u32
+	cap_mask:       u32 // Bit N enables capability ID N; zero is unrestricted.
+	min_moves:      u32
+	max_moves:      u32
+	flags:          u32
+end
+
+const assert(sizeof(GengarGenConfig) == 48)
+
+export struct GengarGenResult
+	move_count:        u32
+	mutations_applied: u32
+	invalid_rejected:  u32
+	last_mutation:     u32
+	app_input_seed:    u64
+end
+
+const assert(sizeof(GengarGenResult) == 24)
+
+// The TOML config stores milliseconds and has no node count or application seed.
+export struct GengarGenScenario
+	schema_version: u32
+	sim_version:    u32
+	seed:           u64
+	step_dt_ns:     u64
+	app_input_seed: u64
+	node_count:     u32
+	max_steps:      u32
+end
+
+const assert(sizeof(GengarGenScenario) == 40)
+
+region text
+
+export function choice_point_init(cp: *GengarChoicePoint, domain: u32, step: u32, vtime_ns: u64)
+	allocations none
+	syscalls none
+	calls none
+	cp.domain = domain
+	cp.count = 0
+	cp.default_index = 0
+	cp.step = step
+	cp.virtual_time_ns = vtime_ns
+end
+
+export function choice_point_add(cp: *GengarChoicePoint, option_id: u64, causal_key: u64, tag: u32, flags: u32): i32
+	allocations none
+	syscalls none
+	if (cp as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	if cp.count >= CHOICE_MAX_OPTIONS then return vt.VAPOR_ERR_FULL end
+	local pos: u32 = 0
+	for i in 0 ..< cp.count do
+		local opt: *const GengarChoiceOption = &cp.options[i]
+		if opt.option_id == option_id then return vt.GENGAR_ERR_DUPLICATE_ID end
+		if opt.causal_key < causal_key or (opt.causal_key == causal_key and opt.option_id < option_id) then
+			pos += 1
+		end
+	end
+	if pos < cp.count then
+		smem.move(&cp.options[pos + 1] as *u8, &cp.options[pos] as *const u8, ((cp.count - pos) as usize) * sizeof(GengarChoiceOption))
+	end
+	local dst: *GengarChoiceOption = &cp.options[pos]
+	dst.option_id = option_id
+	dst.causal_key = causal_key
+	dst.tag = tag
+	dst.flags = flags
+	cp.count += 1
+	return vt.VAPOR_OK
+end
+
+export function choice_enum_tasks(scheduler: *const sched.GengarScheduler, step: u32, vtime_ns: u64, out_cp: *GengarChoicePoint): i32
+	allocations none
+	syscalls none
+	if (scheduler as u64) == 0 or (out_cp as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	choice_point_init(out_cp, CHOICE_DOMAIN_TASK, step, vtime_ns)
+	if scheduler.task_cap > 0 and (scheduler.tasks as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	for i in 0 ..< scheduler.task_cap do
+		local task: *const sched.GengarTask = &scheduler.tasks[i]
+		if task.state == sched.TASK_READY then
+			local rc: i32 = choice_point_add(out_cp, task.task_id as u64, task.priority as u64, i as u32, 0)
+			if rc ~= vt.VAPOR_OK then return rc end
+		end
+	end
+	return vt.VAPOR_OK
+end
+
+function is_link_head(net: *const net2.GengarNetV2, pkt: *const net2.GengarNetV2Pkt): bool
+	allocations none
+	syscalls none
+	calls none
+	// A predecessor blocks this packet even when its delivery time is in the future.
+	for j in 0 ..< net.pkt_cap do
+		local other: *const net2.GengarNetV2Pkt = &net.pkts[j]
+		if (other.flags & net2.NET2_PKT_OCCUPIED) ~= 0 and other.link_seq < pkt.link_seq
+			and other.src_node == pkt.src_node and other.dst_node == pkt.dst_node then
+			return false
+		end
+	end
+	return true
+end
+
+export function choice_enum_deliveries(net: *const net2.GengarNetV2, now_ns: u64, step: u32, out_cp: *GengarChoicePoint): i32
+	allocations none
+	syscalls none
+	if (net as u64) == 0 or (out_cp as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	choice_point_init(out_cp, CHOICE_DOMAIN_DELIVERY, step, now_ns)
+	if net.pkt_cap > 0 and (net.pkts as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	for i in 0 ..< net.pkt_cap do
+		local pkt: *const net2.GengarNetV2Pkt = &net.pkts[i]
+		if (pkt.flags & net2.NET2_PKT_OCCUPIED) ~= 0 and pkt.deliver_at_ns <= now_ns and is_link_head(net, pkt) then
+			local rc: i32 = choice_point_add(out_cp, pkt.pkt_seq, pkt.deliver_at_ns, i as u32, 0)
+			if rc ~= vt.VAPOR_OK then return rc end
+		end
+	end
+	return vt.VAPOR_OK
+end
+
+export function choice_log_reset(log: *GengarChoiceLog)
+	allocations none
+	syscalls none
+	calls none
+	log.len = 0
+	log.dropped = 0
+	log.next_seq = 1
+end
+
+export function choice_log_init(log: *GengarChoiceLog, records: *GengarChoiceRecord, cap: u32)
+	allocations none
+	syscalls none
+	log.records = records
+	log.cap = cap
+	log._pad = 0
+	choice_log_reset(log)
+end
+
+export function choice_select(cp: *const GengarChoicePoint, index: u32, log: *GengarChoiceLog, out_opt: *GengarChoiceOption): i32
+	allocations none
+	syscalls none
+	if (cp as u64) == 0 or (out_opt as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	if index >= cp.count or cp.count > CHOICE_MAX_OPTIONS then return vt.VAPOR_ERR_INVAL end
+	smem.copy(out_opt as *u8, &cp.options[index] as *const u8, sizeof(GengarChoiceOption))
+	if (log as u64) ~= 0 then
+		if log.len < log.cap and (log.records as u64) ~= 0 then
+			local rec: *GengarChoiceRecord = &log.records[log.len]
+			rec.seq = log.next_seq
+			rec.domain = cp.domain
+			rec.step = cp.step
+			rec.chosen_index = index
+			rec.option_count = cp.count
+			rec.chosen_option_id = out_opt.option_id
+			log.len += 1
+		else
+			log.dropped += 1
+		end
+		log.next_seq += 1
+	end
+	return vt.VAPOR_OK
+end
+
+export function choice_select_prng(cp: *const GengarChoicePoint, rng: *vt.VaporRng, log: *GengarChoiceLog, out_opt: *GengarChoiceOption): i32
+	allocations none
+	syscalls none
+	if (cp as u64) == 0 or (rng as u64) == 0 or (out_opt as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	if cp.count == 0 or cp.count > CHOICE_MAX_OPTIONS then return vt.VAPOR_ERR_INVAL end
+	return choice_select(cp, vt.rng_range(rng, cp.count as u64) as u32, log, out_opt)
+end
+
+export function gen_validate_move(mv: *const vt.VaporMove, node_count: u32, max_steps: u32, cap_mask: u32): i32
+	allocations none
+	syscalls none
+	if (mv as u64) == 0 or node_count == 0 then return vt.VAPOR_ERR_INVAL end
+	if not cat.catalog_move_is_valid(mv.kind) or mv.at_step >= max_steps or mv.intensity_pct > 100 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if mv.target_node ~= vt.NODE_ALL and mv.target_node >= node_count then return vt.VAPOR_ERR_INVAL end
+	if cap_mask ~= 0 then
+		if mv.cap_id >= 32 or (cap_mask & ((1 as u32) << mv.cap_id)) == 0 then return vt.VAPOR_ERR_INVAL end
+	end
+	return vt.VAPOR_OK
+end
+
+export function gen_validate_scenario(scn: *const GengarGenScenario, moves: *const vt.VaporMove, move_count: u32, cap_mask: u32): i32
+	allocations none
+	syscalls none
+	if (scn as u64) == 0 or (move_count > 0 and (moves as u64) == 0) then return vt.VAPOR_ERR_INVAL end
+	if scn.schema_version ~= vt.SCENARIO_VERSION_V2 or scn.sim_version ~= vt.SIM_VERSION_GENGAR_V2 then
+		return vt.GENGAR_ERR_UNSUPPORTED_VERSION
+	end
+	if scn.node_count == 0 or scn.max_steps == 0 or scn.step_dt_ns == 0 then return vt.VAPOR_ERR_INVAL end
+	local cause: u32 = scn.max_steps
+	local cure: u32 = scn.max_steps
+	for i in 0 ..< move_count do
+		local mv: *const vt.VaporMove = &moves[i]
+		local rc: i32 = gen_validate_move(mv, scn.node_count, scn.max_steps, cap_mask)
+		if rc ~= vt.VAPOR_OK then return rc end
+		if vt.move_is_cause(mv.kind) then
+			if mv.at_step < cause then cause = mv.at_step end
+		elseif mv.at_step < cure then
+			cure = mv.at_step
+		end
+	end
+	if cause < scn.max_steps and cure < cause then return vt.GENGAR_ERR_INVALID_CANDIDATE end
+	return vt.VAPOR_OK
+end
+
+function pick_cap(mask: u32, rng: *vt.VaporRng): u32
+	allocations none
+	syscalls none
+	if mask == 0 then return vt.CAP_ID_ALL end
+	local left: u32 = mask
+	local count: u32 = 0
+	while left ~= 0 do
+		left = left & (left - 1)
+		count += 1
+	end
+	local rank: u32 = vt.rng_range(rng, count as u64) as u32
+	local id: u32 = 0
+	while true do
+		if (mask & ((1 as u32) << id)) ~= 0 then
+			if rank == 0 then return id end
+			rank -= 1
+		end
+		id += 1
+	end
+end
+
+function make_move(mv: *vt.VaporMove, scn: *const GengarGenScenario, mask: u32, order: u32, rng: *vt.VaporRng)
+	allocations none
+	syscalls none
+	vt.move_init(mv)
+	mv.kind = cat.catalog_move_kind_at(vt.rng_range(rng, cat.CATALOG_MOVE_COUNT as u64) as u32)
+	mv.cap_id = pick_cap(mask, rng)
+	mv.at_step = vt.rng_range(rng, scn.max_steps as u64) as u32
+	mv.target_node = vt.rng_range(rng, scn.node_count as u64) as u32
+	mv.order_idx = order
+	mv.move_seed = vt.rng_next_u64(rng)
+	if vt.move_is_cause(mv.kind) then
+		mv.intensity_pct = 1 + (vt.rng_range(rng, 100) as u32)
+		mv.duration_steps = 1 + (vt.rng_range(rng, (scn.max_steps - mv.at_step) as u64) as u32)
+		if mv.kind == vt.MOVE_DOUBLE_TEAM or mv.kind == vt.MOVE_WILL_O_WISP then
+			mv.param_u32 = 1 + (vt.rng_range(rng, 3) as u32)
+		elseif mv.kind == vt.MOVE_DISABLE then
+			mv.param_i64 = vt.VAPOR_ERR_DISABLED as i64
+		elseif mv.kind == vt.MOVE_CONFUSE_RAY or mv.kind == vt.MOVE_SPIKES or mv.kind == vt.MOVE_SANDSTORM or mv.kind == vt.MOVE_TRICK_ROOM then
+			mv.param_i64 = scn.step_dt_ns as i64
+		end
+	end
+end
+
+export function gen_scenario(cfg: *const GengarGenConfig, out_scn: *GengarGenScenario, out_moves: *vt.VaporMove, moves_cap: u32, out_res: *GengarGenResult): i32
+	allocations none
+	syscalls none
+	if (cfg as u64) == 0 or (out_scn as u64) == 0 or (out_res as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	smem.zero(out_res as *u8, sizeof(GengarGenResult))
+	if cfg.node_count == 0 or cfg.max_steps == 0 or cfg.step_dt_ns == 0 or cfg.min_moves > cfg.max_moves then return vt.VAPOR_ERR_INVAL end
+	if cfg.min_moves > moves_cap then return vt.VAPOR_ERR_FULL end
+	local limit: u32 = cfg.max_moves
+	if limit > moves_cap then limit = moves_cap end
+	if limit > 0 and (out_moves as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	local rng: vt.VaporRng
+	vt.rng_derive(&rng, cfg.seed, vt.DOMAIN_MOVE, 0)
+	local n: u32 = cfg.min_moves + (vt.rng_range(&rng, ((limit - cfg.min_moves) as u64) + 1) as u32)
+	out_scn.schema_version = vt.SCENARIO_VERSION_V2
+	out_scn.sim_version = vt.SIM_VERSION_GENGAR_V2
+	out_scn.seed = cfg.seed
+	out_scn.step_dt_ns = cfg.step_dt_ns
+	out_scn.app_input_seed = cfg.app_input_seed
+	out_scn.node_count = cfg.node_count
+	out_scn.max_steps = cfg.max_steps
+	local first: u32 = cfg.max_steps
+	for i in 0 ..< n do
+		local mv: *vt.VaporMove = &out_moves[i]
+		make_move(mv, out_scn, cfg.cap_mask, i as u32, &rng)
+		if vt.move_is_cause(mv.kind) and mv.at_step < first then first = mv.at_step end
+	end
+	if first < cfg.max_steps then
+		for i in 0 ..< n do
+			if out_moves[i].at_step < first then out_moves[i].at_step = first end
+		end
+	end
+	out_res.move_count = n
+	out_res.app_input_seed = out_scn.app_input_seed
+	return gen_validate_scenario(out_scn, out_moves, n, cfg.cap_mask)
+end
+
+export function gen_mutate_scenario(scn: *GengarGenScenario, moves: *vt.VaporMove, move_count: *u32, moves_cap: u32, cfg: *const GengarGenConfig, rng: *vt.VaporRng, out_res: *GengarGenResult): i32
+	allocations none
+	syscalls none
+	if (scn as u64) == 0 or (move_count as u64) == 0 or (cfg as u64) == 0 or (rng as u64) == 0 or (out_res as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local n: u32 = move_count[0]
+	smem.zero(out_res as *u8, sizeof(GengarGenResult))
+	out_res.move_count = n
+	out_res.app_input_seed = scn.app_input_seed
+	if n > moves_cap or n < cfg.min_moves or n > cfg.max_moves then return vt.VAPOR_ERR_INVAL end
+	local rc: i32 = gen_validate_scenario(scn, moves, n, cfg.cap_mask)
+	if rc ~= vt.VAPOR_OK then return rc end
+
+	local op: u32 = 1 + (vt.rng_range(rng, GEN_MUT_APP_INPUT as u64) as u32)
+	if n == 0 and op ~= GEN_MUT_APP_INPUT then op = GEN_MUT_ADD_MOVE end
+	if op == GEN_MUT_ADD_MOVE and (n == moves_cap or n == cfg.max_moves) then op = GEN_MUT_APP_INPUT end
+	if op == GEN_MUT_DEL_MOVE and n == cfg.min_moves then op = GEN_MUT_PARAMS end
+	if op == GEN_MUT_TIMING and scn.max_steps == 1 then op = GEN_MUT_TARGET end
+	out_res.last_mutation = op
+	local saved: vt.VaporMove
+	local idx: u32 = 0
+	local count: u32 = n
+	if op == GEN_MUT_APP_INPUT then
+		scn.app_input_seed = scn.app_input_seed ^ (vt.rng_next_u64(rng) | 1)
+	else
+		if (moves as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+		if op == GEN_MUT_ADD_MOVE then
+			idx = n
+		else
+			idx = vt.rng_range(rng, n as u64) as u32
+		end
+		local mv: *vt.VaporMove = &moves[idx]
+		smem.copy(&saved as *u8, mv as *const u8, sizeof(vt.VaporMove))
+		if op == GEN_MUT_TIMING then
+			mv.at_step = vt.rng_range(rng, (scn.max_steps - 1) as u64) as u32
+			if mv.at_step >= saved.at_step then mv.at_step += 1 end
+		elseif op == GEN_MUT_TARGET then
+			mv.target_node = vt.rng_range(rng, scn.node_count as u64) as u32
+			if mv.target_node == saved.target_node then mv.target_node = vt.NODE_ALL end
+		elseif op == GEN_MUT_ORDER then
+			mv.order_idx = mv.order_idx ^ ((vt.rng_next_u64(rng) as u32) | 1)
+		elseif op == GEN_MUT_ADD_MOVE then
+			make_move(mv, scn, cfg.cap_mask, n, rng)
+			count += 1
+		elseif op == GEN_MUT_DEL_MOVE then
+			count -= 1
+			if idx < count then smem.move(mv as *u8, &moves[idx + 1] as *const u8, ((count - idx) as usize) * sizeof(vt.VaporMove)) end
+		elseif op == GEN_MUT_SWAP_KIND then
+			local k: u32 = vt.rng_range(rng, cat.CATALOG_MOVE_COUNT as u64) as u32
+			mv.kind = cat.catalog_move_kind_at(k)
+			if mv.kind == saved.kind then mv.kind = cat.catalog_move_kind_at((k + 1) % cat.CATALOG_MOVE_COUNT) end
+		elseif op == GEN_MUT_PARAMS then
+			mv.intensity_pct = (mv.intensity_pct + 1 + (vt.rng_range(rng, 100) as u32)) % 101
+		end
+	end
+	rc = gen_validate_scenario(scn, moves, count, cfg.cap_mask)
+	if rc ~= vt.VAPOR_OK then
+		if op == GEN_MUT_APP_INPUT then
+			scn.app_input_seed = out_res.app_input_seed
+		else
+			if op == GEN_MUT_DEL_MOVE and idx < count then
+				smem.move(&moves[idx + 1] as *u8, &moves[idx] as *const u8, ((count - idx) as usize) * sizeof(vt.VaporMove))
+			end
+			smem.copy(&moves[idx] as *u8, &saved as *const u8, sizeof(vt.VaporMove))
+		end
+		out_res.invalid_rejected = 1
+		return rc
+	end
+	move_count[0] = count
+	out_res.move_count = count
+	out_res.app_input_seed = scn.app_input_seed
+	out_res.mutations_applied = 1
+	return vt.VAPOR_OK
+end
+
+end
