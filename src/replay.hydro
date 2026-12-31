@@ -481,8 +481,6 @@ export function ggr_stream_writer_init(
 end
 
 export function ggr_stream_flush(w: *GgrStreamWriter): i32
-	allocations none
-	syscalls none
 	if (w as u64) == 0 then
 		return vt.VAPOR_ERR_INVAL
 	end
@@ -506,8 +504,6 @@ export function ggr_stream_flush(w: *GgrStreamWriter): i32
 end
 
 export function ggr_stream_write(w: *GgrStreamWriter, src: *const u8, len: usize): i32
-	allocations none
-	syscalls none
 	if (w as u64) == 0 then
 		return vt.VAPOR_ERR_INVAL
 	end
@@ -570,8 +566,6 @@ export function ggr_stream_reader_init(
 end
 
 export function ggr_stream_read_exact(r: *GgrStreamReader, dst: *u8, len: usize): i32
-	allocations none
-	syscalls none
 	if (r as u64) == 0 then
 		return vt.VAPOR_ERR_INVAL
 	end
@@ -580,6 +574,9 @@ export function ggr_stream_read_exact(r: *GgrStreamReader, dst: *u8, len: usize)
 	end
 	if (dst as u64) == 0 then
 		return vt.VAPOR_ERR_INVAL
+	end
+	if r.failed == 2 then
+		return vt.GENGAR_ERR_CORRUPT
 	end
 	if r.failed ~= 0 then
 		return vt.GENGAR_ERR_TRUNCATED
@@ -599,7 +596,7 @@ export function ggr_stream_read_exact(r: *GgrStreamReader, dst: *u8, len: usize)
 				return vt.GENGAR_ERR_TRUNCATED
 			end
 			if (rd as usize) > r.cap then
-				r.failed = 1
+				r.failed = 2
 				return vt.GENGAR_ERR_CORRUPT
 			end
 			r.pos = 0
@@ -793,8 +790,6 @@ export function ggr_encode(b: *const GgrBundle, dst: *u8, cap: usize, out_len: *
 end
 
 export function ggr_encode_stream(b: *const GgrBundle, w: *GgrStreamWriter): i32
-	allocations none
-	syscalls none
 	if (b as u64) == 0 or (w as u64) == 0 then
 		return vt.VAPOR_ERR_INVAL
 	end
@@ -1052,6 +1047,7 @@ export function ggr_decode(src: *const u8, len: usize, out: *GgrDecodeOut): i32
 
 	local off: usize = GGR_HEADER_WIRE_SIZE
 	local sec_idx: u32 = 0
+	local seen_mask: u32 = 0
 	while sec_idx < out.hdr.section_count do
 		if off + GGR_SEC_HDR_WIRE_SIZE > expected_total then
 			out.err_offset = off as u32
@@ -1063,6 +1059,14 @@ export function ggr_decode(src: *const u8, len: usize, out: *GgrDecodeOut): i32
 		if (sec_len as usize) > expected_total - off then
 			out.err_offset = off as u32
 			return vt.GENGAR_ERR_TRUNCATED
+		end
+		if sec_type >= GGR_SEC_SCENARIO and sec_type <= GGR_SEC_RESULT then
+			local bit: u32 = (1 as u32) << sec_type
+			if (seen_mask & bit) ~= 0 then
+				out.err_offset = off as u32
+				return vt.GENGAR_ERR_CORRUPT
+			end
+			seen_mask = seen_mask | bit
 		end
 
 		if sec_type == GGR_SEC_SCENARIO then
@@ -1148,10 +1152,6 @@ export function ggr_decode(src: *const u8, len: usize, out: *GgrDecodeOut): i32
 	if off ~= expected_total then
 		out.err_offset = off as u32
 		return vt.GENGAR_ERR_CORRUPT
-	end
-	if (out.hdr.feature_flags & GGR_FEAT_TRUNCATED) ~= 0 then
-		out.err_offset = off as u32
-		return vt.GENGAR_ERR_TRUNCATED
 	end
 	return vt.VAPOR_OK
 end
@@ -1399,7 +1399,11 @@ export function ggr_replayer_finish(
 			or exp_res.fail_kind ~= act_res.fail_kind
 			or exp_res.fail_cap_id ~= act_res.fail_cap_id
 			or exp_res.fail_inv_code ~= act_res.fail_inv_code
-			or exp_res.fail_step ~= act_res.fail_step then
+			or exp_res.fail_step ~= act_res.fail_step
+			or exp_res.steps_done ~= act_res.steps_done
+			or exp_res.events_processed ~= act_res.events_processed
+			or exp_res.moves_applied ~= act_res.moves_applied
+			or exp_res.faults_injected ~= act_res.faults_injected then
 			rep.diverged = 1
 			smem.zero(&rep.div as *u8, sizeof(GgrDivergence))
 			rep.div.kind = GGR_DIV_RESULT_MISMATCH
@@ -1664,6 +1668,7 @@ export function ggr_explain_divergence(
 		ef_bytes(&f, "\n", 1)
 	end
 	if f.overflow then return 0 end
+	if f.pos < cap then dst[f.pos] = 0 end
 	return f.pos
 end
 
@@ -1774,6 +1779,7 @@ export function ggr_explain_timeline(
 		end
 	end
 	if f.overflow then return 0 end
+	if f.pos < cap then dst[f.pos] = 0 end
 	return f.pos
 end
 

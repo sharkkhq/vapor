@@ -134,29 +134,29 @@ Use the [Sapphire 2.0 migration guide](https://github.com/sharkkhq/sapphire/blob
 
 ### Replay and trace formats
 
-- [ ] Distinguish three artifacts: replay inputs and decisions, optional diagnostic trace, and minimized standalone counterexample. Specify a versioned `.ggr` format with byte order, lengths, feature flags and compatibility rules.
-- [ ] Record simulation version, seed, normalized scenario, time settings, capability identities and versions, external inputs and nondeterministic decisions. Exclude pointers, padding and host timestamps.
-- [ ] Assign stable sequence and parent IDs to operations, scheduled events, hook outcomes and failures. Include enough context to follow a causal chain without recording raw payloads by default.
-- [ ] Implement `gengar replay` with strict consumption checks. Diagnose missing, extra, out-of-order or incompatible decisions and truncated artifacts at the first affected record.
-- [ ] Implement `gengar explain` for a failure timeline and first-divergence comparison. Report expected versus actual time, component, operation and digest; support readable and machine-readable output.
-- [ ] Support caller-owned streaming buffers and host-side file adapters. Test malformed lengths, unknown versions, incomplete traces and replay across architectures.
+- [x] Distinguish three artifacts: replay inputs and decisions, optional diagnostic trace, and minimized standalone counterexample. Specify a versioned `.ggr` format with byte order, lengths, feature flags and compatibility rules.
+- [x] Record simulation version, seed, normalized scenario, time settings, capability identities and versions, external inputs and nondeterministic decisions. Exclude pointers, padding and host timestamps.
+- [x] Assign stable sequence and parent IDs to operations, scheduled events, hook outcomes and failures. Include enough context to follow a causal chain without recording raw payloads by default.
+- [x] Implement `gengar replay` with strict consumption checks. Diagnose missing, extra, out-of-order or incompatible decisions and truncated artifacts at the first affected record.
+- [x] Implement `gengar explain` for a failure timeline and first-divergence comparison. Report expected versus actual time, component, operation and digest; support readable and machine-readable output.
+- [x] Support caller-owned streaming buffers and host-side file adapters. Test malformed lengths, unknown versions, incomplete traces and replay across architectures.
 
 ### Restorable checkpoints
 
-- [ ] Keep `Mist` and snapshot hashes as digest operations. Define a separate, pointer-free checkpoint contract with size discovery, save, validation and restore.
-- [ ] Capture time, step and phase, schedule cursor, heap, tie sequence, cancellations, scoped fault state, RNG streams, decision cursor, counters, hash state and capability data at safe boundaries.
-- [ ] Rebind callback addresses and caller storage by stable identity. Reject unsupported capabilities, mismatched versions or insufficient space before replacing live state.
-- [ ] Restore into different addresses and compare the entire continuation to uninterrupted execution. Include pending timers, delayed payloads, dirty storage, active hooks and a crashed node.
-- [ ] Implement `fork` into independent caller-owned state. Verify a mutation in one branch cannot affect another or the original checkpoint.
+- [x] Keep `Mist` and snapshot hashes as digest operations. Define a separate, pointer-free checkpoint contract with size discovery, save, validation and restore.
+- [x] Capture time, step and phase, schedule cursor, heap, tie sequence, cancellations, scoped fault state, RNG streams, decision cursor, counters, hash state and capability data at safe boundaries.
+- [x] Rebind callback addresses and caller storage by stable identity. Reject unsupported capabilities, mismatched versions or insufficient space before replacing live state.
+- [x] Restore into different addresses and compare the entire continuation to uninterrupted execution. Include pending timers, delayed payloads, dirty storage, active hooks and a crashed node.
+- [x] Implement `fork` into independent caller-owned state. Verify a mutation in one branch cannot affect another or the original checkpoint.
 
 ### Counterexample reduction (`src/scenario.hydro`)
 
-- [ ] Preserve the exact `(fail_kind, fail_cap_id, fail_inv_code)` oracle, original move seeds and ordering. Allow an application to require a stronger failure identity when codes are shared.
-- [ ] Retain subset, complement and pair deletion. Add reductions for execution horizon, node set, event choices, targets, numeric parameters and application-supplied inputs. Reject invalid candidates separately from passing ones.
-- [ ] Handle non-monotonic parameters and interdependent choices. Define a deterministic reduction order and report attempted reductions, remaining work and budget exhaustion without claiming a universal minimum size.
-- [ ] Reuse only checkpoints whose prefixes are unchanged. Compare accelerated reductions with fresh replay and never accept a counterexample solely from cached state.
-- [ ] Emit standalone TOML when sufficient, otherwise include the required decision stream. Reparse the emitted artifact and run twice from fresh state; require the original failure signature and identical final hashes for both minimized runs.
-- [ ] Update `README.md` and `docs/spec.md` to distinguish reproducibility, local minimality and global minimality. Include a failure requiring more than three moves.
+- [x] Preserve the exact `(fail_kind, fail_cap_id, fail_inv_code)` oracle, original move seeds and ordering. Allow an application to require a stronger failure identity when codes are shared.
+- [x] Retain subset, complement and pair deletion. Add reductions for execution horizon, node set, event choices, targets, numeric parameters and application-supplied inputs. Reject invalid candidates separately from passing ones.
+- [x] Handle non-monotonic parameters and interdependent choices. Define a deterministic reduction order and report attempted reductions, remaining work and budget exhaustion without claiming a universal minimum size.
+- [x] Reuse only checkpoints whose prefixes are unchanged. Compare accelerated reductions with fresh replay and never accept a counterexample solely from cached state.
+- [x] Emit standalone TOML when sufficient, otherwise include the required decision stream. Reparse the emitted artifact and run twice from fresh state; require the original failure signature and identical final hashes for both minimized runs.
+- [x] Update `README.md` and `docs/spec.md` to distinguish reproducibility, local minimality and global minimality. Include a failure requiring more than three moves.
 
 **Exit:** A failure captured on one supported architecture replays on the other. A deliberately changed decision yields a precise first-divergence report. A restored run and a fresh run agree, and the minimized artifact reproduces without the original workspace.
 

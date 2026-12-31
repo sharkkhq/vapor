@@ -1785,6 +1785,10 @@ function cmd_replay(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 		return 1
 	end
 
+	if (dec.hdr.feature_flags & vrep.GGR_FEAT_TRUNCATED) ~= 0 then
+		write_err_cstr("[GENGAR REPLAY ERROR] artifact is marked truncated\n")
+		return 1
+	end
 	if dec.scenario_len == 0 then
 		write_err_cstr("[GENGAR REPLAY ERROR] artifact missing scenario section\n")
 		return 1
@@ -1811,7 +1815,11 @@ function cmd_replay(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 		return 1
 	end
 
-	setup_ref_engine(ws, cbs, target_mode, cfg.step_ms)
+	local step_ms: u32 = cfg.step_ms
+	if dec.hdr.step_dt_ns >= 1000000 then
+		step_ms = (dec.hdr.step_dt_ns / 1000000) as u32
+	end
+	setup_ref_engine(ws, cbs, target_mode, step_ms)
 	rederive_auto_move_seeds(&ws.moves_in[0], cfg.move_count, dec.hdr.seed)
 	local act_res: vt.VaporResult
 	local erc: i32 = veng.engine_run_steps(&ws.eng, dec.hdr.seed, dec.hdr.steps, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, &act_res)
@@ -1924,8 +1932,8 @@ function cmd_explain(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 	smem.zero(&dec1 as *u8, sizeof(vrep.GgrDecodeOut))
 	dec1.decisions_buf = &ws.ggr_recs[0]
 	dec1.decision_cap = 512
-	dec1.trace_buf = &ws.ggr_recs[0]
-	dec1.trace_cap = 512
+	dec1.trace_buf = 0 as *vrep.GgrRecord
+	dec1.trace_cap = 0
 	local drc1: i32 = vrep.ggr_decode(&ws.ggr_buf[0] as *const u8, nread as usize, &dec1)
 	if drc1 ~= vt.VAPOR_OK then
 		ob_cstr(&ob, "[GENGAR EXPLAIN ERROR] decode failed rc=")
@@ -1936,8 +1944,14 @@ function cmd_explain(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 		ob_flush_err(&ob)
 		return 1
 	end
-	local cnt1: u32 = dec1.trace_count
-	if cnt1 == 0 then cnt1 = dec1.decision_count end
+	local cnt1: u32 = dec1.decision_count
+	if cnt1 == 0 and dec1.trace_count > 0 then
+		smem.zero(&dec1 as *u8, sizeof(vrep.GgrDecodeOut))
+		dec1.trace_buf = &ws.ggr_recs[0]
+		dec1.trace_cap = 512
+		vrep.ggr_decode(&ws.ggr_buf[0] as *const u8, nread as usize, &dec1)
+		cnt1 = dec1.trace_count
+	end
 
 	if (cmp_path as u64) ~= 0 then
 		local nread2: i64 = hio.read_file(cmp_path, &ws.ggr_buf2[0], 65536)
@@ -1952,8 +1966,8 @@ function cmd_explain(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 		smem.zero(&dec2 as *u8, sizeof(vrep.GgrDecodeOut))
 		dec2.decisions_buf = &ws.ggr_recs2[0]
 		dec2.decision_cap = 512
-		dec2.trace_buf = &ws.ggr_recs2[0]
-		dec2.trace_cap = 512
+		dec2.trace_buf = 0 as *vrep.GgrRecord
+		dec2.trace_cap = 0
 		local drc2: i32 = vrep.ggr_decode(&ws.ggr_buf2[0] as *const u8, nread2 as usize, &dec2)
 		if drc2 ~= vt.VAPOR_OK then
 			ob_cstr(&ob, "[GENGAR EXPLAIN ERROR] compare decode failed rc=")
@@ -1964,8 +1978,14 @@ function cmd_explain(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 			ob_flush_err(&ob)
 			return 1
 		end
-		local cnt2: u32 = dec2.trace_count
-		if cnt2 == 0 then cnt2 = dec2.decision_count end
+		local cnt2: u32 = dec2.decision_count
+		if cnt2 == 0 and dec2.trace_count > 0 then
+			smem.zero(&dec2 as *u8, sizeof(vrep.GgrDecodeOut))
+			dec2.trace_buf = &ws.ggr_recs2[0]
+			dec2.trace_cap = 512
+			vrep.ggr_decode(&ws.ggr_buf2[0] as *const u8, nread2 as usize, &dec2)
+			cnt2 = dec2.trace_count
+		end
 		local div: vrep.GgrDivergence
 		local cmp_rc: i32 = vrep.ggr_compare_traces(&ws.ggr_recs[0] as *const vrep.GgrRecord, cnt1, &ws.ggr_recs2[0] as *const vrep.GgrRecord, cnt2, &div)
 		local exlen: usize = vrep.ggr_explain_divergence(&div, json_mode, &ws.toml_out[0], TOML_BUF_CAP)

@@ -119,9 +119,20 @@ make all                 # Full check + test + lib + test-c + cli + test-cli + t
 ./build/vapor run examples/crash_recovery.toml
 ./build/vapor run examples/toxic_escalation.toml
 ./build/vapor shrink examples/sandstorm_recovery.toml --target split-brain --out repro.toml
+./build/gengar run examples/sandstorm_recovery.toml --target split-brain --record-ggr fail.ggr
+./build/gengar replay fail.ggr --target split-brain
+./build/gengar explain fail.ggr --json
 ```
 
 `migrate` writes a normalized `[gengar]` schema v2 scenario to stdout unless `--out` is given. It defaults to simulation v2 and canonical move names; `--compat` selects simulation v1 and `--descriptive` selects descriptive aliases.
+
+`replay` strictly replays a versioned `.ggr` artifact (verifying capability manifest, decisions, and final result) and diagnoses any first divergence; `explain` prints the causal timeline or compares two `.ggr` artifacts (`--compare`).
+
+### Reproducibility vs. Local Minimality vs. Global Minimality
+
+- **Reproducibility**: A saved `.ggr` artifact or standalone TOML counterexample replays to the exact same failure signature and `trace_hash` across fresh runs and supported architectures (`x86_64` and `aarch64`).
+- **Local minimality**: `scenario_shrink` and `gengar_shrink_v2` guarantee that no single attempted reduction within the configured stage order and evaluation budget produces a smaller reproducing counterexample. Budget exhaustion is reported explicitly (`budget_exhausted`, `remaining_work`).
+- **Global minimality**: Neither ddmin nor multi-stage shrinking claims a universal global minimum across arbitrary interdependent or non-monotonic fault schedules (e.g., a 4-move interdependent failure exercised in `tests/gengar_m4_test.c` reduces from 10 moves to the 4 required moves and narrows a non-monotonic intensity band `[40..60]` from `58` to `40`, without claiming optimality over all unvisited parameter combinations). See [docs/m4-replay-checkpoints-shrinking.md](docs/m4-replay-checkpoints-shrinking.md).
 
 ### Custom timer application
 

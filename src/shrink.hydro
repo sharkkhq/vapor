@@ -176,11 +176,7 @@ function trial(s: *Search, n: u32, steps: u32, prefix: u32): bool
 	end
 	s.rc = fresh(s.k, p, &cfg, p.scratch_moves, &res)
 	if not matches(s, &res) then return false end
-	if p.ckpt_prefix_fn ~= 0 and (p.flags & SHRINK_FLAG_USE_CKPT_PREFIX) ~= 0 then
-		s.cached_prefix_len = n
-	else
-		s.cached_prefix_len = 0
-	end
+	s.cached_prefix_len = shared
 	copy_moves(p.out_moves, p.scratch_moves, n)
 	p.out_count = n
 	p.out_cfg.move_count = n
@@ -477,8 +473,7 @@ export function shrink_v2(k: *vkern.GengarKernel, plan: *GengarShrinkPlan, repor
 			report.budget_exhausted = 1
 			report.remaining_work = 2 - s.left
 		else
-			spend(&s)
-			spend(&s)
+			s.left -= 2
 			return verify_pair(k, plan, plan.out_cfg, plan.out_moves, report)
 		end
 	end
@@ -494,27 +489,39 @@ export function shrink_verify_standalone(
 	if (plan as u64) == 0 or (report as u64) == 0 or (toml_buf as u64) == 0 or (out_toml_len as u64) == 0 then return vt.VAPOR_ERR_INVAL end
 	report.verified_twice = 0
 	out_toml_len[0] = 0
+	if report.needs_decision_stream ~= 0 or plan.out_decision_count > 0 then
+		return vt.GENGAR_ERR_INCOMPATIBLE
+	end
 	if not buffers_valid(plan, plan.out_count) then return vt.VAPOR_ERR_INVAL end
 	local cfg: vscn.VaporScenarioConfig
 	local meta: vscn.GengarScenarioMeta
 	vscn.scenario_meta_init(&meta)
 	meta.schema_version = vt.SCENARIO_VERSION_V2
 	meta.sim_version = vt.SIM_VERSION_GENGAR_V2
-	if plan.eval_fn == 0 and (k as u64) ~= 0 then meta.sim_version = k.sim_version end
-	// Pin retained seeds even when the input was a multi-seed swarm.
-	copy_moves(plan.scratch_moves, plan.out_moves, plan.out_count)
-	local i: u32 = 0
-	while i < plan.out_count do
-		plan.scratch_moves[i].flags = plan.scratch_moves[i].flags & (~vt.MOVE_FLAG_AUTO_SEED)
-		i += 1
+	if (k as u64) ~= 0 then meta.sim_version = k.sim_version end
+	local dummy_mv: vt.VaporMove
+	vt.move_init(&dummy_mv)
+	local work_moves: *vt.VaporMove = &dummy_mv
+	if plan.out_count > 0 then
+		work_moves = plan.scratch_moves
+		// Pin retained seeds even when the input was a multi-seed swarm.
+		copy_moves(work_moves, plan.out_moves, plan.out_count)
+		local i: u32 = 0
+		while i < plan.out_count do
+			work_moves[i].flags = work_moves[i].flags & (~vt.MOVE_FLAG_AUTO_SEED)
+			i += 1
+		end
 	end
-	local len: usize = vscn.scenario_format_toml_v2(plan.out_cfg, &meta, plan.scratch_moves, plan.out_count, toml_buf, toml_cap)
+	local fmt_cfg: vscn.VaporScenarioConfig
+	smem.copy(&fmt_cfg as *u8, plan.out_cfg as *const u8, sizeof(vscn.VaporScenarioConfig))
+	fmt_cfg.move_count = plan.out_count
+	local len: usize = vscn.scenario_format_toml_v2(&fmt_cfg, &meta, work_moves, plan.out_count, toml_buf, toml_cap)
 	if len == 0 then return vt.GENGAR_ERR_BUF_TOO_SMALL end
 	out_toml_len[0] = len
-	local rc: i32 = vscn.scenario_parse_toml_v2(toml_buf, len, &cfg, &meta, plan.scratch_moves, plan.out_count)
+	local rc: i32 = vscn.scenario_parse_toml_v2(toml_buf, len, &cfg, &meta, work_moves, plan.out_count)
 	if rc ~= vt.VAPOR_OK then return rc end
 	if cfg.move_count ~= plan.out_count then return vt.GENGAR_ERR_DIVERGENCE end
-	return verify_pair(k, plan, &cfg, plan.scratch_moves, report)
+	return verify_pair(k, plan, &cfg, work_moves, report)
 end
 
 end

@@ -189,6 +189,14 @@ mem64[t0 + my_mod.CbTable.apply_move_fn] = t1
    - Re-executes the final minimal schedule **twice from a freshly reset engine** (`engine_run_steps`), asserting both runs reproduce `(fail_kind, fail_cap_id, fail_inv_code)` AND produce **bit-for-bit identical `trace_hash`** (`r1.trace_hash == r2.trace_hash`).
    - Formats the verified counterexample via `scenario_format_toml` into a self-contained `repro.toml` that re-parses and replays to the identical `trace_hash`.
 
+### 6.1 Reproducibility, Local Minimality & Global Minimality (M4 `shrink_v2`)
+
+Gengar M4 (`src/shrink.hydro`) extends shrinking with horizon reduction, target narrowing, non-monotonic numeric parameter probing, optional decision-stream / app-input reduction, stronger custom failure oracles (`match_fn`), separate invalid-candidate tracking (`validate_fn`), and checkpoint-accelerated prefix reuse (always confirmed by fresh replay):
+
+- **Reproducibility** is **guaranteed** for every accepted counterexample: `gengar_shrink_verify_standalone` reparses the emitted artifact and runs it twice from fresh state, requiring identical failure signature and `trace_hash`.
+- **Local minimality** is **best-effort within budget**: when `budget_exhausted == 0`, the result is locally minimal with respect to the deterministic reduction stages (deletion, horizon, targets, parameters, decisions, app inputs). When `budget_exhausted == 1`, `remaining_work` reports unattempted reductions honestly.
+- **Global minimality** is **never claimed**: interdependent multi-move failures (such as the 4-move compound failure `SMOKESCREEN + CONFUSE_RAY + TRICK_ROOM + WILL_O_WISP` in `tests/gengar_m4_test.c`) and non-monotonic parameter bands can have smaller solutions outside the explored neighborhood.
+
 ---
 
 ## 7. Cross-Project & Ruby OS Integration
