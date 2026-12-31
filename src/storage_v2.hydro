@@ -1,0 +1,471 @@
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/hooks.hydro" as vhk
+import "src/observe.hydro" as vobs
+
+export const DUR_STRICT_FSYNC: u32 = 0
+export const DUR_REORDERED_WRITEBACK: u32 = 1
+export const DUR_PARTIAL_WRITE: u32 = 2
+export const CRASH_PT_NONE: u32 = 0
+export const CRASH_PT_BEFORE_WRITE: u32 = 1
+export const CRASH_PT_MID_WRITE: u32 = 2
+export const CRASH_PT_AFTER_WRITE_BEFORE_SYNC: u32 = 3
+export const CRASH_PT_DURING_SYNC: u32 = 4
+export const ST2_OCCUPIED: u32 = 1
+export const ST2_HAS_VOL: u32 = 2
+export const ST2_HAS_DUR: u32 = 4
+export const ST2_DIRTY: u32 = 8
+export const ST2_PARTIAL: u32 = 16
+export const ST2_CORRUPT: u32 = 32
+
+export struct GengarStorageV2Entry
+	node_id: u32
+	flags: u32
+	key: u64
+	vol_val: u64
+	dur_val: u64
+	vol_len: u32
+	dur_len: u32
+	partial_len: u32
+	flush_order: u32
+	write_seq: u64
+end
+const assert(sizeof(GengarStorageV2Entry) == 56)
+
+export struct GengarStorageV2
+	entries: *GengarStorageV2Entry
+	hooks: *vhk.GengarHookRegistry
+	obs: *vobs.GengarObserver
+	entry_cap: u32
+	entry_count: u32
+	durability_policy: u32
+	crash_point: u32
+	crash_target_node: u32
+	crash_after_ops: u32
+	cap_id: u32
+	cur_step: u32
+	capacity_bytes: u64
+	used_bytes: u64
+	crashed_mask: u64
+	write_seq: u64
+	op_count: u64
+	sync_count: u64
+	partial_write_count: u64
+	faults_injected: u64
+end
+const assert(sizeof(GengarStorageV2) == 120)
+
+region text
+
+export function storage_v2_init(st: *GengarStorageV2, entries: *GengarStorageV2Entry, entry_cap: u32)
+	allocations none
+	syscalls none
+	smem.zero(st as *u8, sizeof(GengarStorageV2))
+	st.entries = entries
+	if (entries as u64) ~= 0 then
+		st.entry_cap = entry_cap
+	end
+	st.capacity_bytes = 0xFFFFFFFFFFFFFFFF
+	st.cap_id = vt.CAP_KIND_STORAGE
+	st.crash_target_node = vt.NODE_ALL
+end
+
+export function storage_v2_set_hooks(st: *GengarStorageV2, hooks: *vhk.GengarHookRegistry)
+	allocations none
+	syscalls none
+	st.hooks = hooks
+end
+
+export function storage_v2_set_observer(st: *GengarStorageV2, obs: *vobs.GengarObserver)
+	allocations none
+	syscalls none
+	st.obs = obs
+end
+
+export function storage_v2_set_policy(st: *GengarStorageV2, durability_policy: u32, capacity_bytes: u64): i32
+	allocations none
+	syscalls none
+	if durability_policy > DUR_PARTIAL_WRITE then
+		return vt.VAPOR_ERR_INVAL
+	end
+	st.durability_policy = durability_policy
+	st.capacity_bytes = capacity_bytes
+	return vt.VAPOR_OK
+end
+
+export function storage_v2_arm_crash_point(st: *GengarStorageV2, target_node: u32, crash_point: u32, after_ops: u32): i32
+	allocations none
+	syscalls none
+	if crash_point > CRASH_PT_DURING_SYNC or (target_node >= 64 and target_node ~= vt.NODE_ALL) then
+		return vt.VAPOR_ERR_INVAL
+	end
+	st.crash_target_node = target_node
+	st.crash_point = crash_point
+	st.crash_after_ops = after_ops
+	return vt.VAPOR_OK
+end
+
+export function storage_v2_reset(st: *GengarStorageV2)
+	allocations none
+	syscalls none
+	st.entry_count = 0
+	st.cur_step = 0
+	st.used_bytes = 0
+	st.crashed_mask = 0
+	st.write_seq = 0
+	st.op_count = 0
+	st.sync_count = 0
+	st.partial_write_count = 0
+	st.faults_injected = 0
+	storage_v2_arm_crash_point(st, vt.NODE_ALL, CRASH_PT_NONE, 0)
+end
+
+function find_entry(st: *const GengarStorageV2, node: u32, key: u64): u32
+	allocations none
+	syscalls none
+	local i: u32 = 0
+	while i < st.entry_count do
+		if st.entries[i].node_id == node and st.entries[i].key == key then
+			return i
+		end
+		i = i + 1
+	end
+	return i
+end
+
+function intercept(st: *GengarStorageV2, node: u32, op: u32, key: u64, len: u32, now: u64, dec: *vhk.GengarHookDecision): i32
+	allocations none
+	syscalls none
+	if node >= 64 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if (st.crashed_mask & ((1 as u64) << (node as u64))) ~= 0 then
+		return vt.VAPOR_ERR_CRASHED
+	end
+	st.op_count = st.op_count + 1
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(st.hooks)
+	req.now_ns = now
+	req.cap_id = st.cap_id
+	req.op_kind = op
+	req.node_id = node
+	req.peer_node = vt.NODE_ALL
+	req.handle_or_key = key
+	req.size_or_len = len as u64
+	local rc: i32 = vhk.hooks_eval(st.hooks, &req, dec)
+	if rc ~= 0 then
+		return rc
+	end
+	if (st.obs as u64) ~= 0 and ((st.hooks as u64) == 0 or (st.hooks.obs as u64) ~= (st.obs as u64)) then
+		vobs.obs_emit(st.obs, now, st.cur_step, vobs.OBS_KIND_OP_DECISION, st.cap_id, node, op, dec.action as i32, req.op_id, dec.rng_draw, dec.matched_hook_id as u64)
+	end
+	if dec.action ~= vhk.DECISION_PASS then
+		st.faults_injected = st.faults_injected + 1
+	end
+	if dec.action == vhk.DECISION_FAIL then
+		if dec.err_code ~= 0 then
+			return dec.err_code
+		end
+		return vt.VAPOR_ERR_DISABLED
+	elseif dec.action == vhk.DECISION_STALL then
+		return vt.VAPOR_ERR_STALLED
+	elseif dec.action == vhk.DECISION_DELAY or (dec.flags & vhk.DEC_MOD_DELAY) ~= 0 then
+		return vt.GENGAR_ERR_NOT_READY
+	end
+	return vt.VAPOR_OK
+end
+
+function prefix(val: u64, len: u32): u64
+	allocations none
+	syscalls none
+	if len >= 8 then
+		return val
+	end
+	return val & (((1 as u64) << ((len as u64) * 8)) - 1)
+end
+
+function corrupt(val: u64, len: u32, dec: *const vhk.GengarHookDecision): u64
+	allocations none
+	syscalls none
+	if dec.action ~= vhk.DECISION_CORRUPT and (dec.flags & vhk.DEC_MOD_CORRUPT) == 0 then
+		return val
+	end
+	if dec.corrupt_byte_idx >= len or dec.corrupt_byte_idx >= 8 then
+		return val
+	end
+	local mask: u64 = (dec.corrupt_xor_mask & 255) as u64
+	if mask == 0 then
+		mask = 255
+	end
+	return val ^ (mask << ((dec.corrupt_byte_idx as u64) * 8))
+end
+
+function flush(e: *GengarStorageV2Entry)
+	allocations none
+	syscalls none
+	e.dur_len = e.vol_len
+	e.dur_val = e.vol_val
+	e.flags = (e.flags | ST2_HAS_DUR) & ~ST2_DIRTY
+end
+
+export function storage_v2_on_node_crash(st: *GengarStorageV2, node_id: u32, now_ns: u64): u32
+	allocations none
+	syscalls none
+	if node_id >= 64 then
+		return 0
+	end
+	local bit: u64 = (1 as u64) << (node_id as u64)
+	if (st.crashed_mask & bit) ~= 0 then
+		return 0
+	end
+	st.crashed_mask = st.crashed_mask | bit
+	local dirty: u32 = 0
+	local i: u32 = st.entry_count
+	while i > 0 do
+		i = i - 1
+		local e: *GengarStorageV2Entry = &st.entries[i]
+		if e.node_id == node_id then
+			if (e.flags & ST2_DIRTY) ~= 0 then
+				dirty = dirty + 1
+				if st.durability_policy == DUR_REORDERED_WRITEBACK and (dirty & 1) == 0 then
+					flush(e)
+				elseif st.durability_policy == DUR_PARTIAL_WRITE and e.partial_len > 0 then
+					if (e.flags & ST2_PARTIAL) == 0 then
+						st.partial_write_count = st.partial_write_count + 1
+					end
+					e.vol_len = e.partial_len
+					e.vol_val = prefix(e.vol_val, e.partial_len)
+					e.flags = e.flags | ST2_PARTIAL
+					flush(e)
+				end
+			end
+			e.vol_val = 0
+			e.vol_len = 0
+			e.flags = e.flags & ~(ST2_DIRTY | ST2_HAS_VOL)
+		end
+	end
+	local keep: u32 = 0
+	st.used_bytes = 0
+	while i < st.entry_count do
+		local item: *GengarStorageV2Entry = &st.entries[i]
+		if (item.flags & (ST2_HAS_VOL | ST2_HAS_DUR)) ~= 0 then
+			if (item.flags & ST2_HAS_VOL) ~= 0 then
+				st.used_bytes = st.used_bytes + (item.vol_len as u64)
+			else
+				st.used_bytes = st.used_bytes + (item.dur_len as u64)
+			end
+			if keep ~= i then
+				st.entries[keep] = item[0]
+			end
+			keep = keep + 1
+		end
+		i = i + 1
+	end
+	st.entry_count = keep
+	vobs.obs_emit(st.obs, now_ns, st.cur_step, vobs.OBS_KIND_LIFECYCLE, st.cap_id, node_id, vhk.OP_PROC_CRASH, 0, dirty as u64, st.used_bytes, 0)
+	return dirty
+end
+
+export function storage_v2_on_node_restart(st: *GengarStorageV2, node_id: u32, now_ns: u64): u32
+	allocations none
+	syscalls none
+	if node_id >= 64 then
+		return 0
+	end
+	local bit: u64 = (1 as u64) << (node_id as u64)
+	if (st.crashed_mask & bit) == 0 then
+		return 0
+	end
+	st.crashed_mask = st.crashed_mask & ~bit
+	local i: u32 = 0
+	local restored: u32 = 0
+	while i < st.entry_count do
+		local e: *GengarStorageV2Entry = &st.entries[i]
+		if e.node_id == node_id then
+			e.vol_val = e.dur_val
+			e.vol_len = e.dur_len
+			e.flags = e.flags | ST2_HAS_VOL
+			restored = restored + 1
+		end
+		i = i + 1
+	end
+	vobs.obs_emit(st.obs, now_ns, st.cur_step, vobs.OBS_KIND_LIFECYCLE, st.cap_id, node_id, vhk.OP_PROC_RESTART, 0, restored as u64, 0, 0)
+	return restored
+end
+
+function trigger(st: *GengarStorageV2, node: u32, syncing: bool): u32
+	allocations none
+	syscalls none
+	local pt: u32 = st.crash_point
+	if pt == CRASH_PT_NONE or (st.crash_target_node ~= vt.NODE_ALL and st.crash_target_node ~= node) or ((pt == CRASH_PT_DURING_SYNC) ~= syncing) then
+		return CRASH_PT_NONE
+	end
+	if st.crash_after_ops > 0 then
+		st.crash_after_ops = st.crash_after_ops - 1
+		return CRASH_PT_NONE
+	end
+	st.crash_point = CRASH_PT_NONE
+	st.faults_injected = st.faults_injected + 1
+	return pt
+end
+
+export function storage_v2_write(st: *GengarStorageV2, node_id: u32, key: u64, val: u64, byte_len: u32, now_ns: u64, out_bytes_written: *u32): i32
+	allocations none
+	syscalls none
+	if (out_bytes_written as u64) ~= 0 then
+		out_bytes_written[0] = 0
+	end
+	local dec: vhk.GengarHookDecision
+	local rc: i32 = intercept(st, node_id, vhk.OP_STORAGE_WRITE, key, byte_len, now_ns, &dec)
+	if rc ~= 0 or dec.action == vhk.DECISION_DROP then
+		return rc
+	end
+	local i: u32 = find_entry(st, node_id, key)
+	local used: u64 = st.used_bytes
+	local entry: GengarStorageV2Entry
+	smem.zero(&entry as *u8, sizeof(GengarStorageV2Entry))
+	if i < st.entry_count then
+		entry = st.entries[i]
+		used = used - (entry.vol_len as u64)
+	elseif i == st.entry_cap then
+		return vt.VAPOR_ERR_FULL
+	end
+	if used + (byte_len as u64) > st.capacity_bytes then
+		return vt.GENGAR_ERR_NO_SPACE
+	end
+	if st.write_seq == 0xFFFFFFFFFFFFFFFF then
+		return vt.GENGAR_ERR_SEQ_EXHAUSTED
+	end
+	local pt: u32 = trigger(st, node_id, false)
+	if pt == CRASH_PT_BEFORE_WRITE then
+		storage_v2_on_node_crash(st, node_id, now_ns)
+		return vt.VAPOR_ERR_CRASHED
+	end
+	entry.node_id = node_id
+	entry.key = key
+	entry.flags = (entry.flags & ST2_HAS_DUR) | ST2_OCCUPIED | ST2_HAS_VOL | ST2_DIRTY
+	entry.vol_val = corrupt(val, byte_len, &dec)
+	if entry.vol_val ~= val then
+		entry.flags = entry.flags | ST2_CORRUPT
+	end
+	entry.vol_len = byte_len
+	entry.partial_len = byte_len / 2
+	if pt == CRASH_PT_MID_WRITE then
+		entry.vol_len = entry.partial_len
+		entry.vol_val = prefix(entry.vol_val, entry.vol_len)
+		entry.flags = entry.flags | ST2_PARTIAL
+		st.partial_write_count = st.partial_write_count + 1
+	end
+	// Keep the dense array in last-write order, including overwrites.
+	if i == st.entry_count then
+		st.entry_count = st.entry_count + 1
+	end
+	while i < st.entry_count - 1 do
+		st.entries[i] = st.entries[i + 1]
+		i = i + 1
+	end
+	st.write_seq = st.write_seq + 1
+	entry.write_seq = st.write_seq
+	entry.flush_order = st.write_seq as u32
+	st.entries[i] = entry
+	st.used_bytes = used + (entry.vol_len as u64)
+	if (out_bytes_written as u64) ~= 0 then
+		out_bytes_written[0] = entry.vol_len
+	end
+	if pt ~= CRASH_PT_NONE then
+		storage_v2_on_node_crash(st, node_id, now_ns)
+		return vt.VAPOR_ERR_CRASHED
+	end
+	return vt.VAPOR_OK
+end
+
+export function storage_v2_has_durable(st: *const GengarStorageV2, node_id: u32, key: u64, out_val: *u64, out_len: *u32): bool
+	allocations none
+	syscalls none
+	local i: u32 = find_entry(st, node_id, key)
+	if i == st.entry_count or (st.entries[i].flags & ST2_HAS_DUR) == 0 then
+		return false
+	end
+	if (out_val as u64) ~= 0 then
+		out_val[0] = st.entries[i].dur_val
+	end
+	if (out_len as u64) ~= 0 then
+		out_len[0] = st.entries[i].dur_len
+	end
+	return true
+end
+
+export function storage_v2_read(st: *GengarStorageV2, node_id: u32, key: u64, now_ns: u64, out_val: *u64, out_len: *u32): i32
+	allocations none
+	syscalls none
+	if (out_val as u64) == 0 or (out_len as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local dec: vhk.GengarHookDecision
+	local rc: i32 = intercept(st, node_id, vhk.OP_STORAGE_READ, key, 0, now_ns, &dec)
+	if rc ~= 0 then
+		return rc
+	end
+	local i: u32 = find_entry(st, node_id, key)
+	if i == st.entry_count then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	local e: *GengarStorageV2Entry = &st.entries[i]
+	if (e.flags & ST2_HAS_VOL) ~= 0 then
+		out_val[0] = corrupt(e.vol_val, e.vol_len, &dec)
+		out_len[0] = e.vol_len
+	else
+		out_val[0] = corrupt(e.dur_val, e.dur_len, &dec)
+		out_len[0] = e.dur_len
+	end
+	return vt.VAPOR_OK
+end
+
+export function storage_v2_sync(st: *GengarStorageV2, node_id: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	local dec: vhk.GengarHookDecision
+	local rc: i32 = intercept(st, node_id, vhk.OP_STORAGE_SYNC, 0, 0, now_ns, &dec)
+	if rc ~= 0 or dec.action == vhk.DECISION_DROP then
+		return rc
+	end
+	local pt: u32 = trigger(st, node_id, true)
+	local limit: u32 = st.entry_count
+	local i: u32 = 0
+	if pt == CRASH_PT_DURING_SYNC then
+		limit = 0
+		while i < st.entry_count do
+			if st.entries[i].node_id == node_id and (st.entries[i].flags & ST2_DIRTY) ~= 0 then
+				limit = limit + 1
+			end
+			i = i + 1
+		end
+		limit = limit / 2
+	end
+	i = 0
+	while i < st.entry_count and limit > 0 do
+		if st.entries[i].node_id == node_id and (st.entries[i].flags & ST2_DIRTY) ~= 0 then
+			flush(&st.entries[i])
+			limit = limit - 1
+		end
+		i = i + 1
+	end
+	if pt == CRASH_PT_DURING_SYNC then
+		storage_v2_on_node_crash(st, node_id, now_ns)
+		return vt.VAPOR_ERR_CRASHED
+	end
+	st.sync_count = st.sync_count + 1
+	return vt.VAPOR_OK
+end
+
+export function storage_v2_snap_hash(st: *const GengarStorageV2): u64
+	allocations none
+	syscalls none
+	local h: u64 = vt.hash_bytes(&st.entry_cap as *const u8, sizeof(GengarStorageV2) - 24)
+	return vt.hash_mix_u64(h, vt.hash_bytes(st.entries as *const u8, (st.entry_count as usize) * sizeof(GengarStorageV2Entry)))
+end
+
+end
