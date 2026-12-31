@@ -364,6 +364,8 @@ export function scenario_parse_toml_v2(
 	meta.source_table_kind = SCENARIO_TABLE_MISSING
 	local saw_schema_ver: bool = false
 	local saw_sim_ver: bool = false
+	local saw_vapor_table: bool = false
+	local saw_gengar_table: bool = false
 
 	local p: toml.TomlParser
 	local ev: toml.TomlEvent
@@ -412,11 +414,19 @@ export function scenario_parse_toml_v2(
 
 		if kind == (toml.TOML_TABLE as i64) then
 			if span_eq_lit(kp, kl, "vapor", 5) then
+				if saw_gengar_table then
+					return vt.VAPOR_ERR_PARSE
+				end
+				saw_vapor_table = true
 				section = 1
 				meta.source_table_kind = 0
 				if not saw_schema_ver then meta.schema_version = vt.SCENARIO_VERSION_V1 end
 				if not saw_sim_ver then meta.sim_version = vt.SIM_VERSION_VAPOR_V1 end
 			elseif span_eq_lit(kp, kl, "gengar", 6) then
+				if saw_vapor_table then
+					return vt.VAPOR_ERR_PARSE
+				end
+				saw_gengar_table = true
 				section = 1
 				meta.source_table_kind = 1
 				if not saw_schema_ver then meta.schema_version = vt.SCENARIO_VERSION_V2 end
@@ -588,6 +598,9 @@ export function scenario_parse_toml_v2(
 		i += 1
 	end
 
+	if meta.schema_version == vt.SCENARIO_VERSION_V1 and meta.sim_version ~= vt.SIM_VERSION_VAPOR_V1 then
+		return vt.GENGAR_ERR_UNSUPPORTED_VERSION
+	end
 	if (out_meta as u64) ~= 0 then
 		smem.copy(out_meta as *u8, &meta as *const u8, sizeof(GengarScenarioMeta))
 	end
@@ -1097,7 +1110,14 @@ export function scenario_format_toml_v2(
 		if meta.sim_version ~= 0 then sim_ver = meta.sim_version end
 		use_desc = meta.use_descriptive ~= 0
 	end
+	if (schema_ver ~= vt.SCENARIO_VERSION_V1 and schema_ver ~= vt.SCENARIO_VERSION_V2)
+		or (sim_ver ~= vt.SIM_VERSION_VAPOR_V1 and sim_ver ~= vt.SIM_VERSION_GENGAR_V2) then
+		return 0
+	end
 	if schema_ver == vt.SCENARIO_VERSION_V1 then
+		if sim_ver ~= vt.SIM_VERSION_VAPOR_V1 then
+			return 0
+		end
 		return scenario_format_toml(cfg, moves, move_count, dst, cap)
 	end
 
@@ -1207,9 +1227,12 @@ export function scenario_format_toml_v2(
 			fw_u64(&w, mv.param_u32 as u64)
 			fw_bytes(&w, "\n", 1)
 		end
-		fw_bytes(&w, "move_seed = ", 12)
-		fw_i64(&w, mv.move_seed as i64)
-		fw_bytes(&w, "\n", 1)
+		// Preserve auto-derived move seeds on multi-seed scenarios; pin explicit move_seed for single-seed repros.
+		if cfg.seeds <= 1 or (mv.flags & vt.MOVE_FLAG_AUTO_SEED) == 0 then
+			fw_bytes(&w, "move_seed = ", 12)
+			fw_i64(&w, mv.move_seed as i64)
+			fw_bytes(&w, "\n", 1)
+		end
 		i += 1
 	end
 

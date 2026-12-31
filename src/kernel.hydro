@@ -518,7 +518,7 @@ export function kernel_register_cap(k: *GengarKernel, desc: *const GengarCapDesc
 	if (desc as u64) == 0 then
 		return vt.VAPOR_ERR_INVAL
 	end
-	if k.in_dispatch ~= 0 then
+	if k.in_dispatch ~= 0 or k.state == GENGAR_STATE_RUNNING or k.state == GENGAR_STATE_PAUSED_BUDGET then
 		return vt.GENGAR_ERR_BUSY
 	end
 	if desc.struct_size ~= (sizeof(GengarCapDesc) as u32) or desc.abi_version ~= vt.GENGAR_CAP_ABI_VERSION then
@@ -1116,8 +1116,22 @@ function fault_scope_consume_token(k: *GengarKernel, token: u64): bool
 	return false
 end
 
-// Cancel matching active fault scopes (cap_id==CAP_ID_ALL matches all caps; target_node==NODE_ALL matches all nodes).
-function fault_scope_cure(k: *GengarKernel, cap_id: u32, target_node: u32, env_only: bool)
+function move_is_env_modifier(kind: u32): bool
+	allocations none
+	syscalls none
+	calls none
+	return kind == vt.MOVE_SMOKESCREEN
+		or kind == vt.MOVE_CONFUSE_RAY
+		or kind == vt.MOVE_DOUBLE_TEAM
+		or kind == vt.MOVE_TRICK_ROOM
+		or kind == vt.MOVE_SANDSTORM
+		or kind == vt.MOVE_SPIKES
+		or kind == vt.MOVE_TOXIC
+end
+
+// Cancel matching active fault scopes.
+// cure_mode: 0 = targeted node cure (Refresh/Recover), 1 = HealBell (non-env node faults), 2 = Haze (env modifiers only).
+function fault_scope_cure(k: *GengarKernel, cap_id: u32, target_node: u32, cure_mode: u32)
 	allocations none
 	syscalls none
 	if (k.faults as u64) == 0 then
@@ -1126,12 +1140,15 @@ function fault_scope_cure(k: *GengarKernel, cap_id: u32, target_node: u32, env_o
 	local i: u32 = 0
 	while i < k.fault_cap do
 		if k.faults[i].active ~= 0 then
-			local cap_match: bool = (cap_id == vt.CAP_ID_ALL) or (k.faults[i].cap_id == cap_id) or (k.faults[i].cap_id == vt.CAP_ID_ALL)
+			local cap_match: bool = (cap_id == vt.CAP_ID_ALL) or (k.faults[i].cap_id == cap_id)
 			local node_match: bool = (target_node == vt.NODE_ALL) or (k.faults[i].target_node == target_node)
 			local kind_match: bool = true
-			if env_only then
-				// Haze resets global environmental modifiers (target_node == NODE_ALL), not per-node countdowns
-				kind_match = (k.faults[i].target_node == vt.NODE_ALL)
+			if cure_mode == 1 then
+				// HealBell clears node status/partition/countdown faults, leaving global env modifiers to Haze
+				kind_match = not move_is_env_modifier(k.faults[i].move_kind)
+			elseif cure_mode == 2 then
+				// Haze clears global environmental modifiers only, not per-node stalls or PerishSong
+				kind_match = move_is_env_modifier(k.faults[i].move_kind) and (k.faults[i].target_node == vt.NODE_ALL)
 			end
 			if cap_match and node_match and kind_match then
 				if k.faults[i].event_handle ~= EVENT_HANDLE_INVALID then
@@ -1223,13 +1240,13 @@ export function kernel_apply_move(k: *GengarKernel, mv: *const vt.VaporMove): i3
 		else
 			// Scoped fault invalidation in SIM_VERSION_GENGAR_V2
 			if mv.kind == vt.MOVE_REFRESH then
-				fault_scope_cure(k, mv.cap_id, mv.target_node, false)
+				fault_scope_cure(k, mv.cap_id, mv.target_node, 0)
 			elseif mv.kind == vt.MOVE_RECOVER then
-				fault_scope_cure(k, mv.cap_id, mv.target_node, false)
+				fault_scope_cure(k, mv.cap_id, mv.target_node, 0)
 			elseif mv.kind == vt.MOVE_HEAL_BELL then
-				fault_scope_cure(k, mv.cap_id, vt.NODE_ALL, false)
+				fault_scope_cure(k, mv.cap_id, vt.NODE_ALL, 1)
 			elseif mv.kind == vt.MOVE_HAZE then
-				fault_scope_cure(k, mv.cap_id, vt.NODE_ALL, true)
+				fault_scope_cure(k, mv.cap_id, vt.NODE_ALL, 2)
 			end
 		end
 	end
@@ -1513,6 +1530,9 @@ end
 
 // Execute one fixed-step phase. Pausing at any phase boundary never resets state or double-folds hash.
 export function kernel_step_phase(k: *GengarKernel): i32
+	if k.in_dispatch ~= 0 then
+		return vt.GENGAR_ERR_BUSY
+	end
 	if k.state == GENGAR_STATE_UNINIT or k.state == GENGAR_STATE_INIT then
 		return vt.GENGAR_ERR_NOT_READY
 	end
@@ -1526,7 +1546,7 @@ export function kernel_step_phase(k: *GengarKernel): i32
 	end
 
 	if k.phase == GENGAR_PHASE_DRAIN_PRIOR then
-		k.steps_done = k.cur_step + 1
+		k.steps_done = vt.sat_add_u32(k.cur_step, 1)
 		local erc0: i32 = drain_due_events(k)
 		if erc0 == vt.GENGAR_ERR_BUDGET then
 			return vt.GENGAR_ERR_BUDGET
@@ -1610,6 +1630,9 @@ export function kernel_step_phase(k: *GengarKernel): i32
 end
 
 export function kernel_step(k: *GengarKernel): i32
+	if k.in_dispatch ~= 0 then
+		return vt.GENGAR_ERR_BUSY
+	end
 	if k.state == GENGAR_STATE_UNINIT or k.state == GENGAR_STATE_INIT then
 		return vt.GENGAR_ERR_NOT_READY
 	end
@@ -1703,6 +1726,9 @@ function try_skip_idle_steps(k: *GengarKernel, target_ns: u64, max_steps: u32)
 end
 
 export function kernel_advance_to(k: *GengarKernel, target_ns: u64): i32
+	if k.in_dispatch ~= 0 then
+		return vt.GENGAR_ERR_BUSY
+	end
 	if k.state == GENGAR_STATE_UNINIT or k.state == GENGAR_STATE_INIT then
 		return vt.GENGAR_ERR_NOT_READY
 	end
@@ -1731,6 +1757,9 @@ export function kernel_run_until(
 	pred_fn: u64,
 	pred_ctx: u64
 ): i32
+	if k.in_dispatch ~= 0 then
+		return vt.GENGAR_ERR_BUSY
+	end
 	if k.state == GENGAR_STATE_UNINIT or k.state == GENGAR_STATE_INIT then
 		return vt.GENGAR_ERR_NOT_READY
 	end
@@ -1769,11 +1798,17 @@ end
 // Idempotent episode finalization: drains remaining due events at final now_ns and folds
 // final snapshot hash into trace_hash exactly once.
 export function kernel_finalize(k: *GengarKernel, out_result: *vt.VaporResult): i32
+	if k.in_dispatch ~= 0 then
+		return vt.GENGAR_ERR_BUSY
+	end
 	if k.state == GENGAR_STATE_UNINIT or k.state == GENGAR_STATE_INIT then
 		return vt.GENGAR_ERR_NOT_READY
 	end
 	if k.finalized == 0 then
 		if k.state == GENGAR_STATE_RUNNING or k.state == GENGAR_STATE_PAUSED_BUDGET then
+			if k.state == GENGAR_STATE_PAUSED_BUDGET then
+				k.same_time_count = 0
+			end
 			k.state = GENGAR_STATE_RUNNING
 			local erc_end: i32 = drain_due_events(k)
 			if erc_end == vt.GENGAR_ERR_BUDGET then

@@ -71,30 +71,30 @@ Use the [Sapphire 2.0 migration guide](https://github.com/sharkkhq/sapphire/blob
 
 ### Compatibility and naming
 
-- [ ] Confirm public name, package availability and original visual identity before publishing. Inventory downstream imports, repository links, release names and Ruby OS command paths before moving anything.
-- [ ] Publish `gengar`, `gengar.toml`, `gengar.h`, `libgengar.a` and `libgengar.so` with a documented transition policy for `vapor` commands, package imports, headers and symbols. Test an unchanged legacy consumer.
-- [ ] Define explicit scenario and simulation versions. Read legacy `[vapor]` scenarios and preserve old IDs, seed domains, hash constants and aliases, including `Aromatherapy`. Provide a migration command or documented conversion with round-trip fixtures.
-- [ ] Create one move catalog for parsing, formatting, validation, CLI help and documentation. Add descriptive aliases without turning compound moves such as `Sandstorm` into simple packet loss.
-- [ ] Introduce versioned extension records for new callbacks and state rather than extending frozen C structs in place. Document supported language bindings and integer-handle ownership.
+- [x] Confirm public name, package availability and original visual identity before publishing. Inventory downstream imports, repository links, release names and Ruby OS command paths before moving anything. *(See [docs/migration-m2.md](docs/migration-m2.md).)*
+- [x] Publish `gengar`, `gengar.toml`, `gengar.h`, `libgengar.a` and `libgengar.so` with a documented transition policy for `vapor` commands, package imports, headers and symbols. Test an unchanged legacy consumer.
+- [x] Define explicit scenario and simulation versions. Read legacy `[vapor]` scenarios and preserve old IDs, seed domains, hash constants and aliases, including `Aromatherapy`. Provide a migration command or documented conversion with round-trip fixtures. *(See `gengar migrate`, `examples/gengar_v2_demo.toml`, `tests/gengar_m2_test.c`.)*
+- [x] Create one move catalog for parsing, formatting, validation, CLI help and documentation. Add descriptive aliases without turning compound moves such as `Sandstorm` into simple packet loss. *(See `src/catalog.hydro`: `Sandstorm` -> `net.chaos`, `Smokescreen` -> `net.drop`.)*
+- [x] Introduce versioned extension records for new callbacks and state rather than extending frozen C structs in place. Document supported language bindings and integer-handle ownership. *(See `include/gengar.h` and [docs/migration-m2.md](docs/migration-m2.md).)*
 
 ### Execution and scheduling (`src/engine.hydro`, `src/types.hydro`)
 
-- [ ] Separate initialization, episode reset, step execution and finalization. Expose `reset`, `step`, `advance_to`, `run_until` and a convenience run wrapper. Ensure pausing never resets state or folds the final hash twice.
-- [ ] Specify fixed-step phases: drain prior events, apply ordered moves, drain zero-delay work, step capabilities, check invariants, sample coverage and advance time. Document final-drain and stop semantics.
-- [ ] Compile moves into caller-owned ordered indices keyed by `(at_step, order_idx, original_index)`. Use a cursor instead of repeated full scans; preserve original indices and seeds under shrinking. Benchmark sparse and dense schedules against M0.
-- [ ] Add opt-in event-driven execution. Skip idle intervals only when every active capability can declare its next wakeup and no per-step policy, invariant or observation is lost.
-- [ ] Implement typed delivery for custom events. Decide whether network delivery uses kernel events or the packet queue; give each packet exactly one owner. Reject unknown event kinds or missing destinations explicitly.
-- [ ] Return stable event handles from scheduling and support cancellation. Define stale handles, slot reuse, reset, sequence exhaustion and cancellation during dispatch. Preserve `(deliver_at_ns, tie_seq)` ordering.
-- [ ] Specify same-time rescheduling and non-progress detection. Allow caller-controlled work budgets with resumable exhaustion rather than silently dropping events or imposing a hidden step limit.
-- [ ] Replace global `cure_gen` invalidation with scoped fault identities. Test overlapping faults, replacement, targeted versus global cures, unrelated countdowns and a cure at the exact expiry timestamp. Version intentional differences from M0.
+- [x] Separate initialization, episode reset, step execution and finalization. Expose `reset`, `step`, `advance_to`, `run_until` and a convenience run wrapper. Ensure pausing never resets state or folds the final hash twice. *(See `src/kernel.hydro`.)*
+- [x] Specify fixed-step phases: drain prior events, apply ordered moves, drain zero-delay work, step capabilities, check invariants, sample coverage and advance time. Document final-drain and stop semantics.
+- [x] Compile moves into caller-owned ordered indices keyed by `(at_step, order_idx, original_index)`. Use a cursor instead of repeated full scans; preserve original indices and seeds under shrinking. Benchmark sparse and dense schedules against M0. *(See `tests/m2_bench.c`: 3.98x dense, 200.06x sparse event-driven.)*
+- [x] Add opt-in event-driven execution. Skip idle intervals only when every active capability can declare its next wakeup and no per-step policy, invariant or observation is lost.
+- [x] Implement typed delivery for custom events. Decide whether network delivery uses kernel events or the packet queue; give each packet exactly one owner. Reject unknown event kinds or missing destinations explicitly.
+- [x] Return stable event handles from scheduling and support cancellation. Define stale handles, slot reuse, reset, sequence exhaustion and cancellation during dispatch. Preserve `(deliver_at_ns, tie_seq)` ordering.
+- [x] Specify same-time rescheduling and non-progress detection. Allow caller-controlled work budgets with resumable exhaustion rather than silently dropping events or imposing a hidden step limit.
+- [x] Replace global `cure_gen` invalidation with scoped fault identities. Test overlapping faults, replacement, targeted versus global cures, unrelated countdowns and a cure at the exact expiry timestamp. Version intentional differences from M0.
 
 ### Capability registry
 
-- [ ] Define descriptors with stable ID, kind, version, supported operations, context and lifecycle callbacks. Reject duplicate IDs, reserved IDs, incompatible versions and missing required callbacks before mutating state.
-- [ ] Retain reset, move, step, invariant and snapshot digest hooks. Add optional event, crash, restart, save and load contracts. Distinguish a missing optional callback from unsupported required behavior.
-- [ ] Move built-in dispatch and fault accounting behind the same lifecycle contract as custom capabilities. Preserve direct-call fast paths where measurements justify them; avoid per-kind switches throughout the kernel.
-- [ ] Define registration order, dependency order, reset failure handling and mutation rules during dispatch. Give custom capabilities deterministic RNG streams and an explicit way to report fault counts.
-- [ ] Extract the reference protocol from `cli/vapor_cli.hydro` into an example harness. Demonstrate another application registering a capability and receiving a timer without changing kernel code.
+- [x] Define descriptors with stable ID, kind, version, supported operations, context and lifecycle callbacks. Reject duplicate IDs, reserved IDs, incompatible versions and missing required callbacks before mutating state.
+- [x] Retain reset, move, step, invariant and snapshot digest hooks. Add optional event, crash, restart, save and load contracts. Distinguish a missing optional callback from unsupported required behavior.
+- [x] Move built-in dispatch and fault accounting behind the same lifecycle contract as custom capabilities. Preserve direct-call fast paths where measurements justify them; avoid per-kind switches throughout the kernel.
+- [x] Define registration order, dependency order, reset failure handling and mutation rules during dispatch. Give custom capabilities deterministic RNG streams and an explicit way to report fault counts.
+- [x] Extract the reference protocol from `cli/vapor_cli.hydro` into an example harness. Demonstrate another application registering a capability and receiving a timer without changing kernel code. *(See `examples/ref_protocol.hydro` and `examples/custom_timer_app.hydro` / `examples/custom_timer_host.asm`.)*
 
 **Exit:** Running continuously and pausing at every phase boundary produce equivalent results at supported pause points. A custom timer fires once, cancellation suppresses it, and a targeted cure leaves other nodes' faults intact. Legacy fixtures pass in compatibility mode.
 

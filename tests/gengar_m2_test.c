@@ -125,11 +125,15 @@ static void test_scenario_versioning(void) {
     CHECK(moves2[0].move_seed == moves1[0].move_seed);
     CHECK(moves2[1].kind == VAPOR_MOVE_HEAL_BELL);
 
-    /* Reject unsupported versions */
+    /* Reject unsupported versions & conflicting tables */
     const char *bad_ver = "[gengar]\nschema_version = 99\nname = \"bad\"\n";
     CHECK(gengar_scenario_parse_toml(bad_ver, strlen(bad_ver), &cfg2, &meta2, moves2, 8) == GENGAR_ERR_UNSUPPORTED_VERSION);
     const char *bad_sim = "[gengar]\nsim_version = 42\nname = \"bad\"\n";
     CHECK(gengar_scenario_parse_toml(bad_sim, strlen(bad_sim), &cfg2, &meta2, moves2, 8) == GENGAR_ERR_UNSUPPORTED_VERSION);
+    const char *bad_combo = "[vapor]\nschema_version = 1\nsim_version = 2\nname = \"bad\"\n";
+    CHECK(gengar_scenario_parse_toml(bad_combo, strlen(bad_combo), &cfg2, &meta2, moves2, 8) == GENGAR_ERR_UNSUPPORTED_VERSION);
+    const char *conflict = "[vapor]\nname = \"a\"\n[gengar]\nname = \"b\"\n";
+    CHECK(gengar_scenario_parse_toml(conflict, strlen(conflict), &cfg2, &meta2, moves2, 8) == GENGAR_ERR_PARSE);
 }
 
 /* ============================================================================
@@ -421,6 +425,11 @@ static void test_events_registry_and_budget(void) {
     CHECK(gengar_kernel_cap_load_state(&f.k, 10, sb, sw) == GENGAR_OK && cst.saved_val == 0x11223344u);
 
     CHECK(gengar_kernel_reset(&f.k, 999) == GENGAR_OK);
+    /* Mid-episode registration must be rejected with GENGAR_ERR_BUSY */
+    gengar_cap_desc_t mid;
+    gengar_cap_desc_init(&mid);
+    mid.id = 88;
+    CHECK(gengar_kernel_register_cap(&f.k, &mid) == GENGAR_ERR_BUSY);
     CHECK(gengar_kernel_cap_rng(&f.k, 10) != NULL);
     CHECK(gengar_kernel_cap_report_fault(&f.k, 10, 3) == GENGAR_OK);
 
