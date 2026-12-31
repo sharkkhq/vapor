@@ -1,0 +1,192 @@
+// src/invariants.hydro — Gengar M3 Cross-Capability Safety & Virtual-Time Liveness Invariants
+// Stable invariant IDs, virtual-time liveness deadline watches, first-failing step/component/op reporting.
+// Zero heap, zero libc, zero mutation of simulation RNG.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/observe.hydro" as vobs
+
+// ============================================================================
+// Stable Invariant IDs (Safety: 1000..1999, Liveness: 2000..2999)
+// ============================================================================
+
+export const INV_NONE:                           u32 = 0
+export const INV_DURABLE_ACK_SURVIVES_CRASH:     u32 = 1001
+export const INV_NO_DELIVERY_TO_CRASHED:         u32 = 1002
+export const INV_MONOTONIC_CLOCK_NONDECREASING:  u32 = 1003
+export const INV_RESOURCE_NO_LEAK_AFTER_REBOOT:  u32 = 1004
+export const INV_FS_SYNCED_META_INTACT:          u32 = 1005
+export const INV_SCHED_NO_DEADLOCK:              u32 = 1006
+export const INV_LIVENESS_DEADLINE_EXCEEDED:     u32 = 2001
+
+// ============================================================================
+// Liveness Watch & Failure Report Structs (POD)
+// ============================================================================
+
+export struct GengarLivenessWatch
+	watch_id:    u32 // +0x00 unique non-zero watch ID
+	inv_id:      u32 // +0x04 INV_* (defaults to INV_LIVENESS_DEADLINE_EXCEEDED)
+	cap_id:      u32 // +0x08
+	node_id:     u32 // +0x0C
+	op_id:       u64 // +0x10
+	deadline_ns: u64 // +0x18 virtual causal time deadline
+	armed:       u32 // +0x20 1 = active
+	satisfied:   u32 // +0x24 1 = satisfied before deadline
+end
+
+const assert(sizeof(GengarLivenessWatch) == 40)
+
+export struct GengarInvReport
+	failed:          u32 // +0x00 0 = ok, 1 = failed
+	inv_id:          u32 // +0x04 stable INV_*
+	cap_id:          u32 // +0x08 failing component
+	node_id:         u32 // +0x0C failing node
+	first_fail_step: u32 // +0x10 first failing step
+	op_kind:         u32 // +0x14 failing operation kind (0 if non-op)
+	op_id:           u64 // +0x18 failing operation ID
+	first_fail_ns:   u64 // +0x20 virtual time of first failure
+	detail_u64:      u64 // +0x28 invariant-specific detail
+end
+
+const assert(sizeof(GengarInvReport) == 48)
+
+export struct GengarInvTracker
+	watches:     *GengarLivenessWatch  // +0x00 caller-owned watch array
+	obs:         *vobs.GengarObserver  // +0x08 optional observer sink
+	watch_cap:   u32                   // +0x10
+	watch_count: u32                   // +0x14
+	report:      GengarInvReport       // +0x18 (48 bytes)
+end
+
+const assert(sizeof(GengarInvTracker) == 72)
+
+region text
+
+export function inv_init(tr: *GengarInvTracker, watches: *GengarLivenessWatch, watch_cap: u32)
+	allocations none
+	syscalls none
+	smem.zero(tr as *u8, sizeof(GengarInvTracker))
+	tr.watches = watches
+	if (watches as u64) ~= 0 then
+		tr.watch_cap = watch_cap
+	end
+end
+
+export function inv_set_observer(tr: *GengarInvTracker, obs: *vobs.GengarObserver)
+	allocations none
+	syscalls none
+	calls none
+	if (tr as u64) == 0 then
+		return
+	end
+	tr.obs = obs
+end
+
+export function inv_reset(tr: *GengarInvTracker)
+	allocations none
+	syscalls none
+	if (tr as u64) == 0 then
+		return
+	end
+	if (tr.watches as u64) ~= 0 and tr.watch_cap > 0 then
+		smem.zero(tr.watches as *u8, (tr.watch_cap as usize) * sizeof(GengarLivenessWatch))
+	end
+	tr.watch_count = 0
+	smem.zero(&tr.report as *u8, sizeof(GengarInvReport))
+end
+
+// Record a safety or liveness violation; preserves the FIRST failing report.
+export function inv_record_failure(tr: *GengarInvTracker, inv_id: u32, cap_id: u32, node_id: u32, op_kind: u32, op_id: u64, step: u32, now_ns: u64, detail_u64: u64)
+	allocations none
+	syscalls none
+	if (tr as u64) == 0 or inv_id == INV_NONE then
+		return
+	end
+	if tr.report.failed == 0 then
+		tr.report.failed = 1
+		tr.report.inv_id = inv_id
+		tr.report.cap_id = cap_id
+		tr.report.node_id = node_id
+		tr.report.first_fail_step = step
+		tr.report.op_kind = op_kind
+		tr.report.op_id = op_id
+		tr.report.first_fail_ns = now_ns
+		tr.report.detail_u64 = detail_u64
+	end
+	if (tr.obs as u64) ~= 0 and tr.obs.enabled ~= 0 then
+		vobs.obs_emit(tr.obs, now_ns, step, vobs.OBS_KIND_INV_FAIL, cap_id, node_id, inv_id, op_kind as i32, op_id, detail_u64, 0)
+	end
+end
+
+export function inv_arm_liveness(tr: *GengarInvTracker, watch_id: u32, inv_id: u32, cap_id: u32, node_id: u32, op_id: u64, deadline_ns: u64): i32
+	allocations none
+	syscalls none
+	if (tr as u64) == 0 or (tr.watches as u64) == 0 or watch_id == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local use_inv: u32 = inv_id
+	if use_inv == INV_NONE then
+		use_inv = INV_LIVENESS_DEADLINE_EXCEEDED
+	end
+	for i in 0 ..< tr.watch_count do
+		if tr.watches[i].watch_id == watch_id then
+			return vt.GENGAR_ERR_DUPLICATE_ID
+		end
+	end
+	if tr.watch_count >= tr.watch_cap then
+		return vt.VAPOR_ERR_FULL
+	end
+	local w: *GengarLivenessWatch = &tr.watches[tr.watch_count]
+	w.watch_id = watch_id
+	w.inv_id = use_inv
+	w.cap_id = cap_id
+	w.node_id = node_id
+	w.op_id = op_id
+	w.deadline_ns = deadline_ns
+	w.armed = 1
+	w.satisfied = 0
+	tr.watch_count = tr.watch_count + 1
+	return vt.VAPOR_OK
+end
+
+export function inv_satisfy_liveness(tr: *GengarInvTracker, watch_id: u32): i32
+	allocations none
+	syscalls none
+	if (tr as u64) == 0 or watch_id == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	for i in 0 ..< tr.watch_count do
+		if tr.watches[i].watch_id == watch_id then
+			tr.watches[i].armed = 0
+			tr.watches[i].satisfied = 1
+			return vt.VAPOR_OK
+		end
+	end
+	return vt.VAPOR_ERR_NOT_FOUND
+end
+
+// Check all armed liveness watches against virtual causal time now_ns.
+// Returns INV_NONE if all ok, else the first violated invariant ID.
+export function inv_check_liveness(tr: *GengarInvTracker, step: u32, now_ns: u64): u32
+	allocations none
+	syscalls none
+	if (tr as u64) == 0 then
+		return INV_NONE
+	end
+	for i in 0 ..< tr.watch_count do
+		local w: *GengarLivenessWatch = &tr.watches[i]
+		if w.armed ~= 0 and w.satisfied == 0 and now_ns > w.deadline_ns then
+			w.armed = 0
+			inv_record_failure(tr, w.inv_id, w.cap_id, w.node_id, 0, w.op_id, step, now_ns, w.deadline_ns)
+			return w.inv_id
+		end
+	end
+	if tr.report.failed ~= 0 then
+		return tr.report.inv_id
+	end
+	return INV_NONE
+end
+
+end

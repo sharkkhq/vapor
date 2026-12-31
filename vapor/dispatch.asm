@@ -111,6 +111,38 @@ contract cb_run_pred
 	stack_net 0
 end
 
+contract cb_hook_eval
+	callback
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+contract cb_obs_emit
+	callback
+	inputs    abi.arg0, abi.arg1
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+contract cb_proc_notify
+	callback
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+contract cb_svc_op
+	callback
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
 // ============================================================================
 // Exported Trampoline Contracts & Hydro FFI Declarations
 // ============================================================================
@@ -222,6 +254,38 @@ end
 // hydro: function call_run_pred(fn_ptr: u64, eng: *u8, user_ctx: u64): i32
 contract call_run_pred
 	inputs    abi.arg0, abi.arg1, abi.arg2
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+// hydro: function call_hook_eval(fn_ptr: u64, user_ctx: u64, req: *const u8, rng: *u8, out_dec: *u8): i32
+contract call_hook_eval
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+// hydro: function call_obs_emit(fn_ptr: u64, user_ctx: u64, rec: *const u8): i32
+contract call_obs_emit
+	inputs    abi.arg0, abi.arg1, abi.arg2
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+// hydro: function call_proc_notify(fn_ptr: u64, user_ctx: u64, node_id: u32, event_kind: u32, now_ns: u64): i32
+contract call_proc_notify
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+	outputs   abi.ret0
+	clobbers  abi.volatile, flags
+	stack_net 0
+end
+
+// hydro: function call_svc_op(fn_ptr: u64, svc_ctx: u64, node_id: u32, a0: u64, a1: u64, a2: u64): i64
+contract call_svc_op
+	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
 	outputs   abi.ret0
 	clobbers  abi.volatile, flags
 	stack_net 0
@@ -507,6 +571,89 @@ call_run_pred:
 			a0 := a1
 			a1 := a2
 			invoke_ind @fn // advise:contract cb_run_pred
+			.done:
+		end
+		ret
+	end
+
+align 4
+call_hook_eval:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+		let r0 @ abi.ret0, fn @ abi.t0
+		frame save abi.lr, align 16
+			if a0 == 0 then
+				r0 = 0
+				goto .done
+			end
+			fn := a0
+			a0 := a1
+			a1 := a2
+			a2 := a3
+			a3 := a4
+			invoke_ind @fn // advise:contract cb_hook_eval
+			.done:
+		end
+		ret
+	end
+
+align 4
+call_obs_emit:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+		let r0 @ abi.ret0, fn @ abi.t0
+		frame save abi.lr, align 16
+			if a0 == 0 then
+				r0 = 0
+				goto .done
+			end
+			fn := a0
+			a0 := a1
+			a1 := a2
+			invoke_ind @fn // advise:contract cb_obs_emit
+			.done:
+		end
+		ret
+	end
+
+align 4
+call_proc_notify:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
+		let r0 @ abi.ret0, fn @ abi.t0
+		frame save abi.lr, align 16
+			if a0 == 0 then
+				r0 = 0
+				goto .done
+			end
+			fn := a0
+			a0 := a1
+			a1 := a2
+			a2 := a3
+			a3 := a4
+			invoke_ind @fn // advise:contract cb_proc_notify
+			.done:
+		end
+		ret
+	end
+
+align 4
+call_svc_op:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+		let r0 @ abi.ret0, fn @ abi.t0
+		frame save abi.lr, align 16
+			if a0 == 0 then
+				r0 = -12
+				goto .done
+			end
+			fn := a0
+			a0 := a1
+			a1 := a2
+			a2 := a3
+			a3 := a4
+			a4 := a5
+			invoke_ind @fn // advise:contract cb_svc_op
 			.done:
 		end
 		ret

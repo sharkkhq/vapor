@@ -37,10 +37,15 @@ export const MOVE_MIST:         u32 = 106 // commit all capability snapshot_hash
 export const CAP_ID_ALL:  u32 = 0
 export const NODE_ALL:    u32 = 0xFFFFFFFF
 
-export const CAP_KIND_CUSTOM:  u32 = 0
-export const CAP_KIND_NET:     u32 = 1
-export const CAP_KIND_STORAGE: u32 = 2
-export const CAP_KIND_CLOCK:   u32 = 3
+export const CAP_KIND_CUSTOM:     u32 = 0
+export const CAP_KIND_NET:        u32 = 1
+export const CAP_KIND_STORAGE:    u32 = 2
+export const CAP_KIND_CLOCK:      u32 = 3
+export const CAP_KIND_PROCESS:    u32 = 4
+export const CAP_KIND_SCHEDULER:  u32 = 5
+export const CAP_KIND_RESOURCES:  u32 = 6
+export const CAP_KIND_FILESYSTEM: u32 = 7
+export const CAP_KIND_DISCOVERY:  u32 = 8
 
 export const MOVE_FLAG_EXPIRE:    u32 = 1 // 1 << 0: auto-expiry of timed cause move
 export const MOVE_FLAG_INTERNAL:  u32 = 2 // 1 << 1: internal PERISH_KILL dispatch (not user-counted)
@@ -70,8 +75,21 @@ export const GENGAR_ERR_UNKNOWN_EVENT:       i32 = -13
 export const GENGAR_ERR_INVALID_HANDLE:      i32 = -14
 export const GENGAR_ERR_BUDGET:              i32 = -15
 export const GENGAR_ERR_NOT_READY:           i32 = -16
-export const GENGAR_ERR_SEQ_EXHAUSTED:       i32 = -17
-export const GENGAR_ERR_BUSY:                i32 = -18
+export const GENGAR_ERR_SEQ_EXHAUSTED:        i32 = -17
+export const GENGAR_ERR_BUSY:                 i32 = -18
+export const GENGAR_ERR_UNSUPPORTED_DECISION: i32 = -19
+export const GENGAR_ERR_REENTRANT:            i32 = -20
+export const GENGAR_ERR_DEADLOCK:             i32 = -21
+export const GENGAR_ERR_NO_SPACE:             i32 = -22
+export const GENGAR_ERR_NO_FD:                i32 = -23
+export const GENGAR_ERR_NO_MEM:               i32 = -24
+export const GENGAR_ERR_EXISTS:               i32 = -25
+export const GENGAR_ERR_IS_DIR:               i32 = -26
+export const GENGAR_ERR_NOT_DIR:              i32 = -27
+export const GENGAR_ERR_NOT_EMPTY:            i32 = -28
+export const GENGAR_ERR_CLOSED:               i32 = -29
+export const GENGAR_ERR_STALE:                i32 = -30
+export const GENGAR_ERR_TIMEOUT:              i32 = -31
 
 // Explicit Simulation & Scenario Version Constants
 export const SIM_VERSION_VAPOR_V1:  u32 = 1
@@ -109,8 +127,15 @@ export const DOMAIN_ENGINE:  u64 = 0x5641504F52454E47
 export const DOMAIN_NET:     u64 = 0x5641504F524E4554
 export const DOMAIN_STORAGE: u64 = 0x5641504F5253544F
 export const DOMAIN_CLOCK:   u64 = 0x5641504F52434C4B
-export const DOMAIN_SWARM:   u64 = 0x5641504F5253574D
-export const DOMAIN_MOVE:    u64 = 0x5641504F524D4F56
+export const DOMAIN_SWARM:     u64 = 0x5641504F5253574D
+export const DOMAIN_MOVE:      u64 = 0x5641504F524D4F56
+export const DOMAIN_HOOKS:     u64 = 0x47454E47484F4F4B
+export const DOMAIN_PROCESS:   u64 = 0x47454E4750524F43
+export const DOMAIN_SCHEDULER: u64 = 0x47454E4753434844
+export const DOMAIN_RESOURCES: u64 = 0x47454E4752455352
+export const DOMAIN_FS:        u64 = 0x47454E4746535953
+export const DOMAIN_DISCOVERY: u64 = 0x47454E4744495343
+export const DOMAIN_APP_RNG:   u64 = 0x47454E4741505052
 
 // ============================================================================
 // Frozen POD Structs (layout=c, compile-time size & offset proofs)

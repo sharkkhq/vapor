@@ -1,0 +1,266 @@
+// src/observe.hydro — Gengar M3 Side-Effect-Free Observers (Telemetry & Replay Evidence)
+// Zero heap, zero libc, zero mutation of simulation RNG, decisions, or trace hash.
+// Distinguishes optional telemetry buffers from required replay evidence buffers,
+// reporting truncation explicitly without changing simulated outcomes.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "vapor/dispatch.asm" as disp
+
+// ============================================================================
+// Observer Record Kinds & Buffer Modes
+// ============================================================================
+
+export const OBS_KIND_NONE:        u32 = 0
+export const OBS_KIND_MOVE:        u32 = 1
+export const OBS_KIND_EVENT:       u32 = 2
+export const OBS_KIND_OP_DECISION: u32 = 3
+export const OBS_KIND_LIFECYCLE:   u32 = 4
+export const OBS_KIND_INV_FAIL:    u32 = 5
+export const OBS_KIND_CUSTOM:      u32 = 6
+
+export const OBS_MODE_TELEMETRY:   u32 = 0 // Optional telemetry: drop newest on full, count dropped
+export const OBS_MODE_REPLAY:      u32 = 1 // Required replay evidence: record first_truncated_seq explicitly
+export const OBS_MODE_RING:        u32 = 2 // Optional ring buffer: overwrite oldest, count overwritten
+
+// ============================================================================
+// Fixed-Size POD Observer Record (64 bytes, zero pointers)
+// ============================================================================
+
+export struct GengarObsRecord
+	seq:              u64 // +0x00 monotonic observer sequence number (1-based)
+	now_ns:           u64 // +0x08 virtual causal time at emission
+	step:             u32 // +0x10 simulation step
+	kind:             u32 // +0x14 OBS_KIND_*
+	cap_id:           u32 // +0x18 capability ID
+	node_id:          u32 // +0x1C node ID (or NODE_ALL)
+	op_or_code:       u32 // +0x20 operation kind, move kind, or invariant ID
+	action_or_status: i32 // +0x24 decision action or status code
+	a0:               u64 // +0x28 op_id / fault_token / target
+	a1:               u64 // +0x30 rng_draw / delay_ns / detail0
+	a2:               u64 // +0x38 extra context / detail1
+end
+
+const assert(sizeof(GengarObsRecord) == 64)
+const assert(offsetof(GengarObsRecord, seq) == 0)
+const assert(offsetof(GengarObsRecord, now_ns) == 8)
+const assert(offsetof(GengarObsRecord, step) == 16)
+const assert(offsetof(GengarObsRecord, kind) == 20)
+const assert(offsetof(GengarObsRecord, cap_id) == 24)
+const assert(offsetof(GengarObsRecord, node_id) == 28)
+const assert(offsetof(GengarObsRecord, op_or_code) == 32)
+const assert(offsetof(GengarObsRecord, action_or_status) == 36)
+const assert(offsetof(GengarObsRecord, a0) == 40)
+const assert(offsetof(GengarObsRecord, a1) == 48)
+const assert(offsetof(GengarObsRecord, a2) == 56)
+
+// ============================================================================
+// Observer Sink (Caller-Owned Buffer + Optional Read-Only Callback)
+// ============================================================================
+
+export struct GengarObserver
+	buf:                 *GengarObsRecord // +0x00 caller-owned record array (may be NULL)
+	cap:                 u32              // +0x08 capacity in records
+	count:               u32              // +0x0C valid records currently stored
+	write_idx:           u32              // +0x10 next write index (used by RING mode)
+	mode:                u32              // +0x14 OBS_MODE_*
+	enabled:             u32              // +0x18 0 = disabled (zero overhead), 1 = active
+	truncated:           u32              // +0x1C 1 if any record was dropped/overwritten
+	kind_mask:           u32              // +0x20 bitmask of (1 << OBS_KIND_*) or 0xFFFFFFFF for all
+	_pad:                u32              // +0x24
+	total_emitted:       u64              // +0x28 total records attempted (including dropped)
+	dropped_count:       u64              // +0x30 total records dropped/overwritten due to cap
+	first_truncated_seq: u64              // +0x38 sequence number of first truncated record (0 if none)
+	emit_fn:             u64              // +0x40 optional read-only callback: i32(user_ctx, *const GengarObsRecord)
+	emit_ctx:            u64              // +0x48 opaque user context
+end
+
+const assert(sizeof(GengarObserver) == 80)
+const assert(offsetof(GengarObserver, buf) == 0)
+const assert(offsetof(GengarObserver, mode) == 20)
+const assert(offsetof(GengarObserver, enabled) == 24)
+const assert(offsetof(GengarObserver, truncated) == 28)
+const assert(offsetof(GengarObserver, total_emitted) == 40)
+const assert(offsetof(GengarObserver, dropped_count) == 48)
+const assert(offsetof(GengarObserver, first_truncated_seq) == 56)
+
+region text
+
+export function obs_scratch_bytes(record_cap: u32): usize
+	allocations none
+	syscalls none
+	calls none
+	return (record_cap as usize) * sizeof(GengarObsRecord)
+end
+
+export function obs_init(obs: *GengarObserver, buf: *GengarObsRecord, cap: u32, mode: u32)
+	allocations none
+	syscalls none
+	smem.zero(obs as *u8, sizeof(GengarObserver))
+	obs.buf = buf
+	if (buf as u64) == 0 then
+		obs.cap = 0
+	else
+		obs.cap = cap
+	end
+	if mode <= OBS_MODE_RING then
+		obs.mode = mode
+	else
+		obs.mode = OBS_MODE_TELEMETRY
+	end
+	obs.enabled = 1
+	obs.kind_mask = 0xFFFFFFFF
+end
+
+export function obs_reset(obs: *GengarObserver)
+	allocations none
+	syscalls none
+	if (obs as u64) == 0 then
+		return
+	end
+	obs.count = 0
+	obs.write_idx = 0
+	obs.truncated = 0
+	obs.total_emitted = 0
+	obs.dropped_count = 0
+	obs.first_truncated_seq = 0
+end
+
+export function obs_set_enabled(obs: *GengarObserver, enabled: u32)
+	allocations none
+	syscalls none
+	calls none
+	if (obs as u64) == 0 then
+		return
+	end
+	if enabled ~= 0 then
+		obs.enabled = 1
+	else
+		obs.enabled = 0
+	end
+end
+
+export function obs_set_filter(obs: *GengarObserver, kind_mask: u32)
+	allocations none
+	syscalls none
+	calls none
+	if (obs as u64) == 0 then
+		return
+	end
+	obs.kind_mask = kind_mask
+end
+
+export function obs_set_callback(obs: *GengarObserver, emit_fn: u64, emit_ctx: u64)
+	allocations none
+	syscalls none
+	calls none
+	if (obs as u64) == 0 then
+		return
+	end
+	obs.emit_fn = emit_fn
+	obs.emit_ctx = emit_ctx
+end
+
+// Emit an immutable record. Never fails simulation; reports truncation explicitly.
+export function obs_emit(obs: *GengarObserver, now_ns: u64, step: u32, kind: u32, cap_id: u32, node_id: u32, op_or_code: u32, action_or_status: i32, a0: u64, a1: u64, a2: u64)
+	allocations none
+	syscalls none
+	if (obs as u64) == 0 or obs.enabled == 0 then
+		return
+	end
+	if kind < 32 then
+		local bit: u32 = (1 as u32) << kind
+		if (obs.kind_mask & bit) == 0 then
+			return
+		end
+	end
+
+	obs.total_emitted = obs.total_emitted + 1
+	local seq: u64 = obs.total_emitted
+
+	local rec: GengarObsRecord
+	rec.seq = seq
+	rec.now_ns = now_ns
+	rec.step = step
+	rec.kind = kind
+	rec.cap_id = cap_id
+	rec.node_id = node_id
+	rec.op_or_code = op_or_code
+	rec.action_or_status = action_or_status
+	rec.a0 = a0
+	rec.a1 = a1
+	rec.a2 = a2
+
+	if (obs.buf as u64) ~= 0 and obs.cap > 0 then
+		if obs.mode == OBS_MODE_RING then
+			local idx: u32 = obs.write_idx
+			obs.buf[idx] = rec
+			obs.write_idx = (idx + 1) % obs.cap
+			if obs.count < obs.cap then
+				obs.count = obs.count + 1
+			else
+				obs.dropped_count = obs.dropped_count + 1
+				if obs.truncated == 0 then
+					obs.truncated = 1
+					obs.first_truncated_seq = seq
+				end
+			end
+		else
+			if obs.count < obs.cap then
+				obs.buf[obs.count] = rec
+				obs.count = obs.count + 1
+			else
+				obs.dropped_count = obs.dropped_count + 1
+				if obs.truncated == 0 then
+					obs.truncated = 1
+					obs.first_truncated_seq = seq
+				end
+			end
+		end
+	else
+		if obs.emit_fn == 0 then
+			obs.dropped_count = obs.dropped_count + 1
+			if obs.truncated == 0 then
+				obs.truncated = 1
+				obs.first_truncated_seq = seq
+			end
+		end
+	end
+
+	if obs.emit_fn ~= 0 then
+		// Callback return value is intentionally ignored so observers cannot alter simulation.
+		local _rc: i32 = disp.call_obs_emit(obs.emit_fn, obs.emit_ctx, &rec as *const u8)
+	end
+end
+
+export function obs_is_truncated(obs: *const GengarObserver): u32
+	allocations none
+	syscalls none
+	calls none
+	if (obs as u64) == 0 then
+		return 0
+	end
+	return obs.truncated
+end
+
+export function obs_record_at(obs: *const GengarObserver, index: u32, out_rec: *GengarObsRecord): i32
+	allocations none
+	syscalls none
+	if (obs as u64) == 0 or (out_rec as u64) == 0 or (obs.buf as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if index >= obs.count then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	if obs.mode == OBS_MODE_RING and obs.count == obs.cap then
+		local real_idx: u32 = (obs.write_idx + index) % obs.cap
+		out_rec[0] = obs.buf[real_idx]
+	else
+		out_rec[0] = obs.buf[index]
+	end
+	return vt.VAPOR_OK
+end
+
+end
