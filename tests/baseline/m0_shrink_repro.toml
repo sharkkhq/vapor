@@ -1,0 +1,21 @@
+# VAPOR Minimal Reproducible Counterexample
+[vapor]
+name = "sandstorm_recovery"
+seed = 20260401
+seeds = 1
+steps = 80
+step_ms = 2
+shrink = false
+
+[[move]]
+at_step = 10
+name = "Whirlpool"
+target = 0
+duration = 1
+mask = 2
+move_seed = 4458944186569142064
+
+[[move]]
+at_step = 26
+name = "HealBell"
+move_seed = 8938140581135581958

@@ -1,0 +1,18 @@
+{
+  "reference_commit": "4949619c2f787c31e7828238ef037e8078bd2a44",
+  "host_test": {
+    "trace_hash": "0xAFBFCD2E300DC1F3",
+    "aarch64_matches_x86_64": true
+  },
+  "cli_self_test": "[VAPOR SELF-TEST PASS] trace_hash=0xA24EE6F7CA190AE1",
+  "examples": {
+    "examples/sandstorm_recovery.toml": "[VAPOR PASS] name=sandstorm_recovery seeds=1/1 moves=7 steps=80 trace_hash=0x1D1D1E5106725581",
+    "examples/crash_recovery.toml": "[VAPOR PASS] name=crash_recovery seeds=1/1 moves=7 steps=50 trace_hash=0xB91966C4DD504F8F",
+    "examples/toxic_escalation.toml": "[VAPOR PASS] name=toxic_escalation seeds=1/1 moves=7 steps=70 trace_hash=0x8A8FCEB66844F012"
+  },
+  "cli_shrink_sandstorm": "# VAPOR Minimal Reproducible Counterexample\n[vapor]\nname = \"sandstorm_recovery\"\nseed = 20260401\nseeds = 1\nsteps = 80\nstep_ms = 2\nshrink = false\n\n[[move]]\nat_step = 10\nname = \"Whirlpool\"\ntarget = 0\nduration = 1\nmask = 2\nmove_seed = 4458944186569142064\n\n[[move]]\nat_step = 26\nname = \"HealBell\"\nmove_seed = 8938140581135581958",
+  "multiwire": {
+    "status": "skipped",
+    "reason": "../multiwire repository not present on host"
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "warmups": 3, "repetitions": 15,
+  "workloads": {
+    "sparse_steps": {
+      "steps": 2000, "moves": 4,
+      "median_ns": 199797, "min_ns": 199596, "max_ns": 234016,
+      "p25_ns": 199696, "p75_ns": 223078, "iqr_ns": 23382,
+      "ops_per_sec": 10010160.313, "unit": "steps/s",
+      "peak_caller_storage_bytes": 1504,
+      "trace_hash": "0x1af7424a7ce210ea"
+    },
+    "dense_same_step_moves": {
+      "steps": 100, "moves": 64,
+      "median_ns": 41846, "min_ns": 41745, "max_ns": 42648,
+      "p25_ns": 41846, "p75_ns": 41846, "iqr_ns": 0,
+      "ops_per_sec": 2389714.668, "unit": "steps/s",
+      "peak_caller_storage_bytes": 4352,
+      "trace_hash": "0x09fb592aeda7ade2"
+    },
+    "pending_events": {
+      "steps": 200, "moves": 0,
+      "median_ns": 127545, "min_ns": 127344, "max_ns": 144102,
+      "p25_ns": 127445, "p75_ns": 127645, "iqr_ns": 200,
+      "ops_per_sec": 1568074.013, "unit": "steps/s",
+      "peak_caller_storage_bytes": 16880,
+      "trace_hash": "0x1554a069412e1c11"
+    },
+    "packet_backlog": {
+      "steps": 200, "moves": 2,
+      "median_ns": 269440, "min_ns": 217358, "max_ns": 474856,
+      "p25_ns": 251678, "p75_ns": 296334, "iqr_ns": 44656,
+      "ops_per_sec": 742280.285, "unit": "steps/s",
+      "peak_caller_storage_bytes": 19384,
+      "trace_hash": "0xd387e252b7fd4ea1"
+    },
+    "storage_compaction": {
+      "steps": 200, "moves": 20,
+      "median_ns": 3055358, "min_ns": 2939354, "max_ns": 7922336,
+      "p25_ns": 2965746, "p75_ns": 3716163, "iqr_ns": 750417,
+      "ops_per_sec": 65458.778, "unit": "steps/s",
+      "peak_caller_storage_bytes": 3000,
+      "trace_hash": "0xe45fb8f53d0e9017"
+    },
+    "shrinking": {
+      "steps": 80, "moves": 36,
+      "median_ns": 322424, "min_ns": 302255, "max_ns": 358651,
+      "p25_ns": 303559, "p75_ns": 330353, "iqr_ns": 26794,
+      "ops_per_sec": 3101.506, "unit": "shrinks/s",
+      "peak_caller_storage_bytes": 7376,
+      "replay_count": 79,
+      "trace_hash": "0x0f8518711b174138"
+    }
+  }
+}
