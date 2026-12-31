@@ -71,6 +71,8 @@ export function engine_init(
 	events: *vt.VaporEvent,
 	event_cap: u32
 )
+	allocations none
+	syscalls none
 	smem.zero(eng as *u8, sizeof(VaporEngine))
 	eng.caps = caps
 	if (caps as u64) == 0 then
@@ -159,6 +161,8 @@ export function engine_schedule_event(
 	delay_ns: u64,
 	ev: *const vt.VaporEvent
 ): i32
+	allocations none
+	syscalls none
 	if eng.event_count >= eng.event_cap then
 		return vt.VAPOR_ERR_FULL
 	end

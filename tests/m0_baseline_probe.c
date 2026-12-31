@@ -264,14 +264,19 @@ static void emit_vectors_json(void) {
     printf("    \"hashes\": { \"mix_0_0\": \"0x%016" PRIx64 "\", \"mix_deadbeef\": \"0x%016" PRIx64 "\", \"bytes_msg\": \"0x%016" PRIx64 "\", \"bytes_empty\": \"0x%016" PRIx64 "\" },\n",
            hm0, hm1, hb, hb_empty);
 
-    /* Move catalog 1..18 + aliases */
+    /* Move catalog: all 12 cause moves (1..12) + all 6 cure moves (101..106) */
+    static const uint32_t all_move_ids[18] = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        101, 102, 103, 104, 105, 106
+    };
     printf("    \"moves\": [\n");
-    for (uint32_t k = 1; k <= 18; ++k) {
+    for (size_t idx = 0; idx < 18; ++idx) {
+        uint32_t k = all_move_ids[idx];
         size_t nlen = 0;
         const char *nm = vapor_move_name(k, &nlen);
         uint32_t rt = nm ? vapor_move_from_name(nm, nlen) : 0;
         printf("      {\"id\": %u, \"name\": \"%s\", \"roundtrip\": %u, \"is_cause\": %u, \"is_cure\": %u}%s\n",
-               k, nm ? nm : "", rt, vapor_move_is_cause(k), vapor_move_is_cure(k), (k < 18) ? "," : "");
+               k, nm ? nm : "", rt, vapor_move_is_cause(k), vapor_move_is_cure(k), (idx < 17) ? "," : "");
     }
     printf("    ],\n");
     printf("    \"aliases\": { \"Aromatherapy\": %u, \"aromatherapy\": %u, \"heAlbEll\": %u, \"SANDSTORM\": %u, \"unknown\": %u },\n",
@@ -345,6 +350,20 @@ static int32_t VAPOR_ABI fail_check_inv(vapor_engine_t *eng, vapor_capability_t 
     return 0;
 }
 
+static int32_t VAPOR_ABI final_drain_step(vapor_engine_t *eng, vapor_capability_t *cap, uint64_t now_ns) {
+    (void)cap;
+    (void)now_ns;
+    if (eng->cur_step == 0) {
+        vapor_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = VAPOR_EVENT_KIND_CUSTOM;
+        /* Schedule one zero-delay event and one exact final-drain event at steps * step_dt_ns (5ms) */
+        vapor_engine_schedule_event(eng, 0, &ev);
+        vapor_engine_schedule_event(eng, 5000000ULL, &ev);
+    }
+    return 0;
+}
+
 static void emit_boundaries_json(void) {
     printf("  \"boundaries\": {\n");
 
@@ -379,25 +398,24 @@ static void emit_boundaries_json(void) {
     printf("    \"expiry_and_replacement\": { \"passed\": %u, \"final_drop_pct\": %u, \"events_processed\": %u, \"trace_hash\": \"0x%016" PRIx64 "\" },\n",
            res.passed, net.drop_pct, res.events_processed, res.trace_hash);
 
-    /* 3. Zero-delay event & final drain */
+    /* 3. Zero-delay event & final drain (scheduled during step 0 so run_steps reset doesn't clear it) */
     vapor_engine_init(&eng, caps, 4, evs, 32);
+    vapor_capability_t cfd;
+    memset(&cfd, 0, sizeof(cfd));
+    cfd.id = 250; cfd.kind = VAPOR_CAP_KIND_CUSTOM;
+    cfd.step_fn = (uint64_t)(uintptr_t)final_drain_step;
+    vapor_engine_register_cap(&eng, &cfd);
     vapor_event_t zev;
     memset(&zev, 0, sizeof(zev));
-    zev.deliver_at_ns = 0;
     zev.kind = VAPOR_EVENT_KIND_CUSTOM;
     int32_t sch0 = vapor_engine_schedule_event(&eng, 0, &zev);
-    vapor_event_t fev;
-    memset(&fev, 0, sizeof(fev));
-    fev.deliver_at_ns = 5000000ULL; /* exact steps * step_dt_ns */
-    fev.kind = VAPOR_EVENT_KIND_CUSTOM;
-    int32_t sch_fin = vapor_engine_schedule_event(&eng, 5000000ULL, &fev);
     uint64_t peek0 = vapor_engine_peek_ns(&eng);
     vapor_event_t popped;
     uint32_t pop0 = vapor_engine_pop_event(&eng, &popped);
     vapor_run_opts_t opts_ev = { .seed = 11, .step_dt_ns = 1000000ULL, .steps = 5, ._pad = 0 };
     vapor_engine_run_steps(&eng, &opts_ev, NULL, 0, &res);
-    printf("    \"zero_delay_and_reset\": { \"sch0\": %d, \"sch_fin\": %d, \"peek0\": %" PRIu64 ", \"pop0\": %u, \"post_run_events\": %u, \"final_now_ns\": %" PRIu64 " },\n",
-           sch0, sch_fin, peek0, pop0, res.events_processed, res.final_now_ns);
+    printf("    \"zero_delay_and_final_drain\": { \"sch0\": %d, \"peek0\": %" PRIu64 ", \"pop0\": %u, \"events_processed\": %u, \"final_now_ns\": %" PRIu64 ", \"trace_hash\": \"0x%016" PRIx64 "\" },\n",
+           sch0, peek0, pop0, res.events_processed, res.final_now_ns, res.trace_hash);
 
     /* 4. Saturated time */
     vapor_engine_init(&eng, caps, 4, evs, 32);

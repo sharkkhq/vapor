@@ -50,24 +50,32 @@
 
 ## 4. `sapphire inspect cost` Audit (`sysv_x64`)
 
-| Routine | Code (B) | Stack Peak (B) | Saves | Spills | Calls | Syscalls | Allocations | ABI / Budget |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `sat_add_u64` | 39 | 0 | 0 | 0 | 0 | 0 | 0 | proven / proven |
-| `rng_next_u64` | 249 | 16 | 0 | 0 | 1 | 0 | 0 | proven / proven |
-| `hash_bytes_span` | 86 | 40 | 0 | 0 | 3 | 1 | 0 | proven / proven |
-| `call_apply_move` | 29 | 8 | 0 | 0 | 0 | 1* | 1* | proven / proven |
-| `clock_now_ns` | 112 | 88 | 0 | 1 | 2 | 1 | 0 | proven / proven |
-| `net_send` | 165 | 352 | 0 | 5 | 4 | 0 | 0 | proven / proven |
-| `net_step` | 211 | 168 | 0 | 4 | 1 | 1 | 0 | proven / proven |
-| `storage_put` | 714 | 248 | 0 | 5 | 6 | 5 | 0 | proven / proven |
-| `storage_sync` | 182 | 232 | 0 | 5 | 0 | 0 | 0 | proven / proven |
-| `engine_schedule_event` | 302 | 136 | 0 | 3 | 2 | 2 | 0 | proven / proven |
-| `engine_pop_event` | 202 | 184 | 0 | 5 | 1 | 0 | 0 | proven / proven |
-| `engine_run_steps` | 342 | 200 | 0 | 5 | 8 | 4 | 0 | proven / proven |
+Raw column order from `sapphire inspect cost`: `target routine code_bytes stack_peak stack_net saves spills calls syscalls allocations abi budget`.
 
-*\*Note: `call_apply_move` invokes an indirect user callback (`invoke_ind`), conservatively flagged as potential syscall/allocation boundary.*
+| Routine | Code (B) | Stack Peak (B) | Stack Net | Saves | Spills | Calls | Syscalls | Allocations | ABI / Budget |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `sat_add_u64` | 39 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | proven / proven |
+| `rng_next_u64` | 249 | 16 | 0 | 0 | 1 | 0 | 0 | 0 | proven / proven |
+| `hash_bytes_span` | 86 | 40 | 0 | 0 | 3 | 1 | 0 | 0 | proven / proven |
+| `call_apply_move` | 29 | 8 | 0 | 0 | 0 | 1 | 1* | 1* | proven / proven |
+| `clock_now_ns` | 112 | 88 | 0 | 1 | 2 | 1 | 0 | 0 | proven / proven |
+| `net_send` | 165 | 352 | 0 | 5 | 4 | 0 | 0 | 0 | proven / proven |
+| `net_step` | 211 | 168 | 0 | 4 | 1 | 1 | 0 | 0 | proven / proven |
+| `storage_put` | 714 | 248 | 0 | 5 | 6 | 5 | 0 | 0 | proven / proven |
+| `storage_sync` | 182 | 232 | 0 | 5 | 0 | 0 | 0 | 0 | proven / proven |
+| `engine_schedule_event` | 302 | 136 | 0 | 3 | 2 | 2 | 0 | 0 | proven / proven |
+| `engine_pop_event` | 202 | 184 | 0 | 5 | 1 | 0 | 0 | 0 | proven / proven |
+| `engine_run_steps` | 342 | 200 | 0 | 5 | 8 | 4 | 0 | 0 | proven / proven |
 
-## 5. M0 vs. M1 Regression, Size & Performance Comparison
+*\*Note: `call_apply_move` invokes an indirect user callback (`invoke_ind`), conservatively flagged as a potential syscall/allocation trust boundary.*
+
+## 5. TOML v1.0 Signed-Integer Compatibility Note
+
+- In M1, `src/scenario.hydro:scenario_format_toml` formats `cfg.seed` and `mv.move_seed` with `fw_i64` (two's-complement signed 64-bit decimal) instead of `fw_u64`.
+- For values `<= INT64_MAX`, output is byte-for-byte identical to M0; for values with bit 63 set (`>= 2^63`), emitted `repro.toml` uses a valid TOML v1.0 signed `i64` literal which `scenario_parse_toml` casts back via `ev.int_val as u64`, preserving exact 64-bit seed identity under strict TOML v1.0 parsers (`std/toml.hydro`).
+- This resolves Known M0 Defect #1 recorded in [docs/baseline-m0.md](docs/baseline-m0.md).
+
+## 6. M0 vs. M1 Regression, Size & Performance Comparison
 
 - **Golden JSON parity:** `diff -u tests/baseline/m0_golden.json build/current_golden.json` — **0 diffs** (100% bit-for-bit match across ABI, PRNG, moves, boundaries, 20-seed sweep, and shrinking).
 - **Exported C symbols:** **47/47 `STB_GLOBAL` `vapor_*` symbols** identical on `aapcs64` and `sysv_x64`; **0 undefined symbols** (`nm -u`); **0 `DT_TEXTREL`** in `libvapor.so`; strict W^X (`LOAD` segments + non-exec `GNU_STACK`).

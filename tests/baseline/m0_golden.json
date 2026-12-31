@@ -49,12 +49,12 @@
       {"id": 10, "name": "Whirlpool", "roundtrip": 10, "is_cause": 1, "is_cure": 0},
       {"id": 11, "name": "Disable", "roundtrip": 11, "is_cause": 1, "is_cure": 0},
       {"id": 12, "name": "PerishSong", "roundtrip": 12, "is_cause": 1, "is_cure": 0},
-      {"id": 13, "name": "None", "roundtrip": 0, "is_cause": 0, "is_cure": 0},
-      {"id": 14, "name": "None", "roundtrip": 0, "is_cause": 0, "is_cure": 0},
-      {"id": 15, "name": "None", "roundtrip": 0, "is_cause": 0, "is_cure": 0},
-      {"id": 16, "name": "None", "roundtrip": 0, "is_cause": 0, "is_cure": 0},
-      {"id": 17, "name": "None", "roundtrip": 0, "is_cause": 0, "is_cure": 0},
-      {"id": 18, "name": "None", "roundtrip": 0, "is_cause": 0, "is_cure": 0}
+      {"id": 101, "name": "Refresh", "roundtrip": 101, "is_cause": 0, "is_cure": 1},
+      {"id": 102, "name": "HealBell", "roundtrip": 102, "is_cause": 0, "is_cure": 1},
+      {"id": 103, "name": "Haze", "roundtrip": 103, "is_cause": 0, "is_cure": 1},
+      {"id": 104, "name": "Safeguard", "roundtrip": 104, "is_cause": 0, "is_cure": 1},
+      {"id": 105, "name": "Recover", "roundtrip": 105, "is_cause": 0, "is_cure": 1},
+      {"id": 106, "name": "Mist", "roundtrip": 106, "is_cause": 0, "is_cure": 1}
     ],
     "aliases": { "Aromatherapy": 102, "aromatherapy": 102, "heAlbEll": 102, "SANDSTORM": 5, "unknown": 0 },
     "derived_move_seeds": { "parse_rc": 0, "count": 3, "seeds": ["0x15bec03abc46fe17", "0x81467fcdfde04341", "0x8392c223acd7eb2a"], "trick_room_skew_ns": -5000 },
@@ -63,7 +63,7 @@
   "boundaries": {
     "zero_steps": { "passed": 1, "steps_run": 0, "final_now_ns": 0, "trace_hash": "0x5f5ad7b13c10a37b" },
     "expiry_and_replacement": { "passed": 1, "final_drop_pct": 80, "events_processed": 1, "trace_hash": "0x4b95f48f15055841" },
-    "zero_delay_and_reset": { "sch0": 0, "sch_fin": 0, "peek0": 0, "pop0": 1, "post_run_events": 0, "final_now_ns": 5000000 },
+    "zero_delay_and_final_drain": { "sch0": 0, "peek0": 0, "pop0": 1, "events_processed": 2, "final_now_ns": 5000000, "trace_hash": "0x0d606b435687e159" },
     "saturated_time": { "passed": 1, "steps_run": 4, "final_now_ns": "0xffffffffffffffff", "trace_hash": "0xdca1894b4884317e" },
     "first_failure_order": { "passed": 0, "fail_kind": 1, "fail_cap_id": 201, "fail_inv_code": 111, "fail_step": 3, "steps_run": 4, "trace_hash": "0x91bbaab5fcb5d923" },
     "null_callbacks": { "passed": 1, "moves_applied": 1, "trace_hash": "0xbec6128f2baa46db" }

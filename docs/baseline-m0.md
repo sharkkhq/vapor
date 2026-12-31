@@ -44,12 +44,12 @@ $SAP build --target sysv_x64 -S $SINC/std -o build/m0_legacy/vapor_test_x64   te
 
 ### Contractual Behavior (Frozen in [m0_golden.json](file:///home/sky/projects/vapor/tests/baseline/m0_golden.json))
 - **PRNG & Hashing:** `vapor_rng_seed`, `vapor_rng_derive` across all 6 `VAPOR_DOMAIN_*` constants, `vapor_rng_range` edge bounds (`0`, `1`, `2`, `7`, `100`, `UINT64_MAX`), `vapor_hash_mix_u64`, and `vapor_hash_bytes`.
-- **Move Catalog:** All 18 moves (`1..18`), canonical names, `Aromatherapy` -> `HealBell` alias, case-insensitive lookup, `is_cause`/`is_cure` predicates, and derived `move_seed` formula.
+- **Move Catalog:** All 18 moves (`1..12` causes + `101..106` cures), canonical names, `Aromatherapy` -> `HealBell` alias, case-insensitive lookup, `is_cause`/`is_cure` predicates, and derived `move_seed` formula.
 - **Same-Step Tie-Breaking:** Moves sharing `at_step` are ordered by `(order_idx, original_array_index)` — verified `[102, 103, 100, 101]` (`0x895cb41f4eff370c`).
 - **Step Boundaries:**
   - `steps = 0`: succeeds with `steps_run = 0`, `final_now_ns = 0`, `trace_hash = 0x5f5ad7b13c10a37b`.
   - Simultaneous expiry & replacement at exact expiry step (`step 1 + duration 3 == step 4`): replacement wins (`final_drop_pct = 80`, `events_processed = 1`).
-  - Zero-delay events: `schedule_event(delay=0)` schedules at `now_ns`, `peek_ns` returns `0`, `pop_event` pops it; `run_steps` resets engine state before execution (`post_run_events = 0`).
+  - Zero-delay & final-drain events: `schedule_event(delay=0)` schedules at `now_ns`, `peek_ns` returns `0`, `pop_event` pops it; scheduling a zero-delay event and a final-drain event at `steps * step_dt_ns` (`5000000 ns`) during step 0 processes both (`events_processed = 2`, `final_now_ns = 5000000`, `trace_hash = 0x0d606b435687e159`).
   - Saturated time: `now_ns` saturates cleanly at `0xFFFFFFFFFFFFFFFF` without wrapping.
   - First-failure ordering: lowest-registered failing capability wins (`cap 201`, `fail_inv_code = 111`, `fail_step = 3`, `steps_run = 4`).
   - Null callbacks: `CAP_KIND_CUSTOM` with all-zero function pointers executes safely as no-ops.

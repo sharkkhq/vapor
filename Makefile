@@ -32,7 +32,7 @@ DEPFILES := \
 	$(BUILD_DIR)/vapor_smoke_x64.d \
 	$(BUILD_DIR)/vapor_smoke_arm64.d
 
-.PHONY: all check test lib test-c cli test-cli test-parity test-baseline test-multiwire exe bench clean
+.PHONY: all check test lib test-c cli test-cli test-baseline test-multiwire exe bench clean
 
 all: check test lib test-c cli test-cli test-baseline test-multiwire exe
 
@@ -57,7 +57,7 @@ $(BUILD_DIR)/vapor_test_arm64: tests/host_test.asm | $(BUILD_DIR)
 	@chmod +x $@
 
 test: $(BUILD_DIR)/vapor_test_x64 $(BUILD_DIR)/vapor_test_arm64
-	./tests/verify_parity.sh $(BUILD_DIR)
+	./tests/verify_parity.sh $(BUILD_DIR) --host
 
 # Public C ABI libraries (ELF64 dual-arch .o + libvapor.a + libvapor.so on Linux)
 $(BUILD_DIR)/vapor_c_x64.o: c_api/c_abi.asm | $(BUILD_DIR)
@@ -80,8 +80,12 @@ $(BUILD_DIR)/libvapor.a: $(HOST_C_OBJ)
 $(BUILD_DIR)/libvapor.so: $(HOST_C_OBJ)
 	$(CC) -shared -o $@ $<
 
-lib: $(BUILD_DIR)/vapor_c_x64.o $(BUILD_DIR)/vapor_c_arm64.o $(BUILD_DIR)/libvapor.a
-	@if [ "$(HOST_OS)" = "Linux" ]; then $(MAKE) $(BUILD_DIR)/libvapor.so; fi
+LIB_TARGETS := $(BUILD_DIR)/vapor_c_x64.o $(BUILD_DIR)/vapor_c_arm64.o $(BUILD_DIR)/libvapor.a
+ifeq ($(HOST_OS),Linux)
+LIB_TARGETS += $(BUILD_DIR)/libvapor.so
+endif
+
+lib: $(LIB_TARGETS)
 
 test-c: lib include/vapor.h tests/c_api_test.c
 	@if [ "$(HOST_OS)" = "Linux" ]; then \
@@ -99,12 +103,14 @@ test-baseline: lib include/vapor.h tests/m0_baseline_probe.c tests/baseline/m0_g
 		$(CC) -std=c99 -O2 -Wall -Wextra -Werror -I include tests/m0_baseline_probe.c $(BUILD_DIR)/libvapor.a -o $(BUILD_DIR)/m0_baseline_probe && \
 		./$(BUILD_DIR)/m0_baseline_probe > $(BUILD_DIR)/current_golden.json && \
 		diff -u tests/baseline/m0_golden.json $(BUILD_DIR)/current_golden.json && \
-		echo "[PASS] M0 golden JSON baseline parity verified"; \
+		echo "[PASS] M0 golden JSON baseline parity verified" && \
 		nm -g --defined-only $(BUILD_DIR)/vapor_c_arm64.o | awk '{print $$2, $$3}' | sort > $(BUILD_DIR)/cur_syms_arm64.txt && \
 		nm -g --defined-only $(BUILD_DIR)/vapor_c_x64.o   | awk '{print $$2, $$3}' | sort > $(BUILD_DIR)/cur_syms_x64.txt && \
 		diff -u tests/baseline/m0_symbols_arm64.txt $(BUILD_DIR)/cur_syms_arm64.txt && \
 		diff -u tests/baseline/m0_symbols_x64.txt   $(BUILD_DIR)/cur_syms_x64.txt && \
 		echo "[PASS] M0 exported C symbol parity verified (47 symbols)"; \
+	else \
+		echo "[SKIP] M0 baseline probe requires Linux host"; \
 	fi
 
 bench: lib include/vapor.h tests/m0_bench.c
@@ -128,15 +134,27 @@ cli: $(BUILD_DIR)/vapor $(BUILD_DIR)/vapor_x64 $(BUILD_DIR)/vapor_arm64
 
 test-cli: cli
 	./$(BUILD_DIR)/vapor moves >/dev/null
-	./tests/verify_parity.sh $(BUILD_DIR)
+	./tests/verify_parity.sh $(BUILD_DIR) --cli
 
 # Optional cross-project Multiwire (MWR1) real encrypted protocol verification
 test-multiwire: | $(BUILD_DIR)
 	@if [ -n "$(MULTIWIRE_DIR)" ] && [ -d "$(MULTIWIRE_DIR)/multiwire" ]; then \
 		$(SAPPHIRE) check --prune -I . -I $(MULTIWIRE_DIR) --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only tests/multiwire_vapor_host.asm && \
-		$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target sysv_x64 -I . -I $(MULTIWIRE_DIR) -o $(BUILD_DIR)/multiwire_vapor_x64 tests/multiwire_vapor_host.asm && \
-		$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target aapcs64  -I . -I $(MULTIWIRE_DIR) -o $(BUILD_DIR)/multiwire_vapor_arm64 tests/multiwire_vapor_host.asm && \
-		chmod +x $(BUILD_DIR)/multiwire_vapor_x64 $(BUILD_DIR)/multiwire_vapor_arm64; \
+		$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target sysv_x64 --deps $(BUILD_DIR)/multiwire_vapor_x64.d -I . -I $(MULTIWIRE_DIR) -o $(BUILD_DIR)/multiwire_vapor_x64 tests/multiwire_vapor_host.asm && \
+		$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target aapcs64  --deps $(BUILD_DIR)/multiwire_vapor_arm64.d -I . -I $(MULTIWIRE_DIR) -o $(BUILD_DIR)/multiwire_vapor_arm64 tests/multiwire_vapor_host.asm && \
+		chmod +x $(BUILD_DIR)/multiwire_vapor_x64 $(BUILD_DIR)/multiwire_vapor_arm64 && \
+		if [ "$(HOST_ABI)" = "aapcs64" ]; then \
+			A64_OUT="$$(./$(BUILD_DIR)/multiwire_vapor_arm64)" && \
+			X64_OUT="$$($${QEMU_X64:-qemu-x86_64} ./$(BUILD_DIR)/multiwire_vapor_x64)"; \
+		else \
+			X64_OUT="$$(./$(BUILD_DIR)/multiwire_vapor_x64)" && \
+			A64_OUT="$$($${QEMU_A64:-qemu-aarch64} ./$(BUILD_DIR)/multiwire_vapor_arm64)"; \
+		fi && \
+		printf '%s\n' "$$A64_OUT" && \
+		X64_H="$$(printf '%s\n' "$$X64_OUT" | grep '^TRACE_HASH=')" && \
+		A64_H="$$(printf '%s\n' "$$A64_OUT" | grep '^TRACE_HASH=')" && \
+		test -n "$$X64_H" && test "$$X64_H" = "$$A64_H" && \
+		echo "[PASS] Multiwire x VAPOR cross-arch parity: $$X64_H"; \
 	else \
 		echo "[SKIP] ../multiwire not present; standalone core/C/CLI suites verified"; \
 	fi
