@@ -486,6 +486,7 @@ function cmd_help(): i32
 	write_out_cstr("  gengar moves\n")
 	write_out_cstr("  gengar migrate <in.toml> [--out <out.toml>] [--compat] [--descriptive]\n")
 	write_out_cstr("  gengar self-test\n")
+	write_out_cstr("  gengar version [--json]\n")
 	write_out_cstr("  gengar help\n\n")
 	write_out_cstr("Subcommands:\n")
 	write_out_cstr("  check      Validate scenario TOML, capability refs, move bounds and sizing without executing\n")
@@ -496,7 +497,8 @@ function cmd_help(): i32
 	write_out_cstr("  explore    Deterministically explore schedules/seeds with persist/resume, workers and reproducers\n")
 	write_out_cstr("  moves      List canonical moves, descriptive aliases and summaries\n")
 	write_out_cstr("  migrate    Write [gengar] v2 TOML to stdout or --out (--compat selects simulation v1)\n")
-	write_out_cstr("  self-test  Run built-in verification across CAP_NET, CAP_STORAGE, CAP_CLOCK, CAP_CUSTOM + ddmin shrinker\n\n")
+	write_out_cstr("  self-test  Run built-in verification across CAP_NET, CAP_STORAGE, CAP_CLOCK, CAP_CUSTOM + ddmin shrinker\n")
+	write_out_cstr("  version    Print Gengar release version and artifact format versions\n\n")
 	write_out_cstr("Exit Statuses:\n")
 	write_out_cstr("  0  Success (scenario valid / all checks passed / no failures discovered)\n")
 	write_out_cstr("  1  Failure (invariant violated / validation failed / replay diverged / exploration found failure)\n")
@@ -2727,6 +2729,26 @@ function cmd_explore(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 	return 0
 end
 
+function cmd_version(argc: u64, argv: **const u8): i32
+	local json_out: bool = false
+	local i: u64 = 2
+	while i < argc do
+		if cstr_eq(argv[i], "--json") then
+			json_out = true
+		else
+			write_err_cstr("gengar version: unknown flag (expected --json)\n")
+			return 2
+		end
+		i += 1
+	end
+	if json_out then
+		write_out_cstr("{\"version\":\"2.0.0\",\"abi\":\"2.0\",\"ggr\":\"1.0\",\"gckp\":1,\"gexp\":1,\"gcov\":2}\n")
+	else
+		write_out_cstr("gengar 2.0.0 (abi v2.0, ggr v1.0, gckp v1, gexp v1, gcov v2)\n")
+	end
+	return 0
+end
+
 // ============================================================================
 // Top-Level CLI Dispatcher Entry Point
 // ============================================================================
@@ -2749,6 +2771,8 @@ export function cli_main(
 	local cmd: *const u8 = argv[1]
 	if cstr_eq(cmd, "help") or cstr_eq(cmd, "--help") or cstr_eq(cmd, "-h") then
 		return cmd_help()
+	elseif cstr_eq(cmd, "version") or cstr_eq(cmd, "--version") or cstr_eq(cmd, "-V") then
+		return cmd_version(argc, argv)
 	elseif cstr_eq(cmd, "moves") then
 		return cmd_moves(ws)
 	elseif cstr_eq(cmd, "migrate") then

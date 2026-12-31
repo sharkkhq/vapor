@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build & publish (e.g. v2.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  SAPPHIRE_REF: dc8760fa82e0d7af08c95a33a949a4db4dc12e27
+
+jobs:
+  build-and-publish:
+    name: Verify, Package & Publish Release (${{ inputs.tag || github.ref_name }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release tag format
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "FAIL: expected strict SemVer tag like v2.0.0 (got '$TAG')" >&2
+            exit 1
+          fi
+
+      - name: Checkout Gengar release tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          path: vapor
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag matches triggering commit and VERSION file
+        working-directory: vapor
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          fi
+          VER="$(tr -d '[:space:]' < VERSION)"
+          test "${TAG#v}" = "${VER}" || {
+            echo "FAIL: tag '${TAG}' does not match VERSION '${VER}'" >&2
+            exit 1
+          }
+          bash scripts/check_version.sh
+
+      - name: Checkout pinned Sapphire toolchain
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: sharkkhq/sapphire
+          ref: ${{ env.SAPPHIRE_REF }}
+          path: sapphire
+          persist-credentials: false
+
+      - name: Install build & cross-arch emulation tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq make gcc binutils qemu-user ca-certificates
+
+      - name: Bootstrap Sapphire toolchain
+        working-directory: sapphire
+        run: |
+          set -euo pipefail
+          make
+          ./sapphire version
+
+      - name: Run full verification gate
+        working-directory: vapor
+        run: |
+          set -euo pipefail
+          make SAPPHIRE="$PWD/../sapphire/sapphire" \
+            check test lib test-c test-gengar test-m3 test-m4 test-m5 \
+            cli test-cli test-examples test-ruby-exe1 test-baseline \
+            test-dogfood test-dogfood-corpus exe verify-release
+          bash scripts/check_version.sh --cli ./build/gengar
+
+      - name: Package dual-arch & source release archives
+        working-directory: vapor
+        run: |
+          set -euo pipefail
+          bash scripts/build_release.sh --version "$TAG" --out dist
+
+      - name: Publish GitHub Release
+        working-directory: vapor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --verify-tag \
+              --title "Gengar ${TAG}" \
+              --generate-notes
+          fi

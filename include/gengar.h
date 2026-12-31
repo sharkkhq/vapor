@@ -39,6 +39,11 @@ extern "C" {
  * Version Constants, Error Codes, States & Capability Operations
  * ============================================================================ */
 
+#define GENGAR_VERSION_MAJOR             2u
+#define GENGAR_VERSION_MINOR             0u
+#define GENGAR_VERSION_PATCH             0u
+#define GENGAR_VERSION_STRING            "2.0.0"
+
 #define GENGAR_SIM_VERSION_VAPOR_V1      1u
 #define GENGAR_SIM_VERSION_GENGAR_V2     2u
 #define GENGAR_SCENARIO_VERSION_V1       1u

@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly deep dogfooding soak (Sundays 06:00 UTC)
+    - cron: "0 6 * * 0"
+  workflow_dispatch:
+    inputs:
+      dogfood_budget:
+        description: "Dogfooding budget tier (fast or deep)"
+        required: false
+        default: "fast"
+        type: choice
+        options:
+          - fast
+          - deep
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned Sapphire toolchain commit (v2.1.0 + 6) for reproducible builds
+  SAPPHIRE_REF: dc8760fa82e0d7af08c95a33a949a4db4dc12e27
+
+jobs:
+  verify:
+    name: Build, Contracts, Parity & Dogfood
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Gengar (vapor)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: vapor
+          persist-credentials: false
+
+      - name: Checkout pinned Sapphire toolchain
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: sharkkhq/sapphire
+          ref: ${{ env.SAPPHIRE_REF }}
+          path: sapphire
+          persist-credentials: false
+
+      - name: Install build & cross-arch emulation tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq make gcc binutils qemu-user ca-certificates
+
+      - name: Restore cached Sapphire binary
+        id: cache-sapphire
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: sapphire/sapphire
+          key: sapphire-${{ runner.os }}-${{ runner.arch }}-${{ env.SAPPHIRE_REF }}
+
+      - name: Bootstrap Sapphire toolchain
+        if: steps.cache-sapphire.outputs.cache-hit != 'true'
+        working-directory: sapphire
+        run: |
+          set -euo pipefail
+          make
+          ./sapphire version
+
+      - name: Verify Sapphire binary
+        working-directory: sapphire
+        run: ./sapphire version
+
+      - name: Verify VERSION consistency (header)
+        working-directory: vapor
+        run: bash scripts/check_version.sh
+
+      - name: Static multi-target contracts (sysv_x64, aapcs64, darwin_a64)
+        working-directory: vapor
+        run: make SAPPHIRE="$PWD/../sapphire/sapphire" check
+
+      - name: Core, C ABI (M0-M5), CLI, Examples, Integrations & EXE1
+        working-directory: vapor
+        run: |
+          set -euo pipefail
+          make SAPPHIRE="$PWD/../sapphire/sapphire" \
+            test lib test-c test-gengar test-m3 test-m4 test-m5 \
+            cli test-cli test-examples test-ruby-exe1 test-baseline exe
+          bash scripts/check_version.sh --cli ./build/gengar
+
+      - name: Gengar-on-Gengar dogfooding & regression corpus
+        working-directory: vapor
+        env:
+          DOGFOOD_BUDGET: ${{ github.event_name == 'schedule' && 'deep' || inputs.dogfood_budget || 'fast' }}
+        run: |
+          set -euo pipefail
+          make SAPPHIRE="$PWD/../sapphire/sapphire" test-dogfood test-dogfood-corpus
+
+      - name: Clean release archive verification
+        working-directory: vapor
+        run: make SAPPHIRE="$PWD/../sapphire/sapphire" verify-release
