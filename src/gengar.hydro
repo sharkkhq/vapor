@@ -24,3 +24,6 @@ export import "scheduler.hydro" as scheduler
 export import "resources.hydro" as resources
 export import "discovery.hydro" as discovery
 export import "service.hydro" as service
+export import "replay.hydro" as replay
+export import "checkpoint.hydro" as checkpoint
+export import "shrink.hydro" as shrink

@@ -12,6 +12,7 @@ else
 	import "std/abi/linux.asm" as lsys
 end
 import "vapor/lib.asm" as vapor
+import "src/replay.hydro" as vrep
 import "cli/host_io.asm" as hio
 import "examples/ref_protocol.hydro" as refp
 import "cli/vapor_cli.hydro" as vcli
@@ -101,6 +102,7 @@ host_entry:
 // ---- Emitted Code & Rodata ----
 emit hio.text
 emit vapor.text
+emit vrep.text
 emit refp.text
 emit vcli.text
 
@@ -108,6 +110,8 @@ align 8
 emit hio.rodata
 align 8
 emit vapor.rodata
+align 8
+emit vrep.rodata
 align 8
 emit vcli.rodata
 

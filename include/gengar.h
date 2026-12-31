@@ -1275,6 +1275,317 @@ int32_t  gengar_svc_storage_sync(const gengar_service_t *svc);
 uint64_t gengar_svc_clock_now(const gengar_service_t *svc);
 uint64_t gengar_svc_rng_u64(const gengar_service_t *svc);
 
+/* ============================================================================
+ * M4 — Replay (.ggr), Explain, Restorable Checkpoints, Fork & Shrink v2
+ * ============================================================================ */
+
+#define GENGAR_ERR_TRUNCATED          (-32)
+#define GENGAR_ERR_CORRUPT            (-33)
+#define GENGAR_ERR_DIVERGENCE         (-34)
+#define GENGAR_ERR_INCOMPATIBLE       (-35)
+#define GENGAR_ERR_BUF_TOO_SMALL      (-36)
+#define GENGAR_ERR_INVALID_CANDIDATE  (-37)
+
+#define GGR_MAGIC                     0x00524747u
+#define GGR_FORMAT_MAJOR              1u
+#define GGR_FORMAT_MINOR              0u
+
+#define GGR_ARTIFACT_REPLAY           1u
+#define GGR_ARTIFACT_TRACE            2u
+#define GGR_ARTIFACT_COUNTEREXAMPLE   3u
+
+#define GGR_FEAT_DECISIONS            (1u << 0)
+#define GGR_FEAT_TRACE                (1u << 1)
+#define GGR_FEAT_SCENARIO             (1u << 2)
+#define GGR_FEAT_CAP_MANIFEST         (1u << 3)
+#define GGR_FEAT_CHECKSUM             (1u << 4)
+#define GGR_FEAT_TRUNCATED            (1u << 5)
+#define GGR_FEAT_EXTERNAL_INPUTS      (1u << 6)
+#define GGR_KNOWN_REQ_FLAGS           0x7Fu
+
+#define GGR_SEC_SCENARIO              1u
+#define GGR_SEC_CAP_MANIFEST          2u
+#define GGR_SEC_DECISIONS             3u
+#define GGR_SEC_TRACE                 4u
+#define GGR_SEC_RESULT                5u
+
+#define GGR_REC_NONE                  0u
+#define GGR_REC_MOVE                  1u
+#define GGR_REC_EVENT                 2u
+#define GGR_REC_OP_DECISION           3u
+#define GGR_REC_EXT_INPUT             4u
+#define GGR_REC_LIFECYCLE             5u
+#define GGR_REC_CHECKPOINT            6u
+#define GGR_REC_FAILURE               7u
+
+#define GGR_DIV_NONE                  0u
+#define GGR_DIV_MISSING_DECISION      1u
+#define GGR_DIV_EXTRA_DECISION        2u
+#define GGR_DIV_ORDER_MISMATCH        3u
+#define GGR_DIV_ACTION_MISMATCH       4u
+#define GGR_DIV_DIGEST_MISMATCH       5u
+#define GGR_DIV_INCOMPATIBLE_CAP      6u
+#define GGR_DIV_TRUNCATED             7u
+#define GGR_DIV_RESULT_MISMATCH       8u
+
+#define GENGAR_CKPT_MAGIC             0x504B4347u
+#define GENGAR_CKPT_VERSION           1u
+#define GENGAR_CKPT_KIND_KERNEL       1u
+#define GENGAR_CKPT_KIND_SIM_ENV      2u
+
+#define GENGAR_SHRINK_STAGE_DELETION    (1u << 0)
+#define GENGAR_SHRINK_STAGE_HORIZON     (1u << 1)
+#define GENGAR_SHRINK_STAGE_TARGETS     (1u << 2)
+#define GENGAR_SHRINK_STAGE_PARAMS      (1u << 3)
+#define GENGAR_SHRINK_STAGE_DECISIONS   (1u << 4)
+#define GENGAR_SHRINK_STAGE_APP_INPUTS  (1u << 5)
+#define GENGAR_SHRINK_FLAG_VERIFY_TWICE    (1u << 0)
+#define GENGAR_SHRINK_FLAG_USE_CKPT_PREFIX (1u << 1)
+
+typedef struct gengar_ggr_header {
+	uint32_t magic;
+	uint16_t format_major;
+	uint16_t format_minor;
+	uint32_t artifact_kind;
+	uint32_t feature_flags;
+	uint32_t req_flags;
+	uint32_t sim_version;
+	uint64_t seed;
+	uint32_t steps;
+	uint32_t time_flags;
+	uint64_t step_dt_ns;
+	uint32_t payload_len;
+	uint32_t section_count;
+	uint64_t integrity_hash;
+} gengar_ggr_header_t;
+
+typedef struct gengar_ggr_cap_entry {
+	uint32_t cap_id;
+	uint32_t kind;
+	uint32_t cap_version;
+	uint32_t abi_version;
+	uint64_t name_hash;
+} gengar_ggr_cap_entry_t;
+
+typedef struct gengar_ggr_record {
+	uint64_t seq;
+	uint64_t parent_seq;
+	uint64_t now_ns;
+	uint32_t step;
+	uint32_t rec_kind;
+	uint32_t cap_id;
+	uint32_t node_id;
+	uint32_t op_kind;
+	int32_t  action_or_status;
+	uint64_t arg0;
+	uint64_t arg1;
+	uint64_t digest;
+} gengar_ggr_record_t;
+
+typedef struct gengar_ggr_result {
+	uint32_t passed;
+	uint32_t fail_kind;
+	uint32_t fail_cap_id;
+	int32_t  fail_inv_code;
+	uint32_t fail_step;
+	uint32_t steps_done;
+	uint64_t trace_hash;
+	uint64_t events_processed;
+	uint64_t moves_applied;
+	uint64_t faults_injected;
+} gengar_ggr_result_t;
+
+typedef struct gengar_ggr_bundle {
+	gengar_ggr_header_t           hdr;
+	const uint8_t                *scenario_ptr;
+	const gengar_ggr_cap_entry_t *caps_ptr;
+	const gengar_ggr_record_t    *decisions_ptr;
+	const gengar_ggr_record_t    *trace_ptr;
+	uint32_t                      scenario_len;
+	uint32_t                      cap_count;
+	uint32_t                      decision_count;
+	uint32_t                      trace_count;
+	uint32_t                      has_result;
+	uint32_t                      _pad;
+	gengar_ggr_result_t           result;
+} gengar_ggr_bundle_t;
+
+typedef struct gengar_ggr_decode_out {
+	gengar_ggr_header_t     hdr;
+	uint8_t                *scenario_buf;
+	gengar_ggr_cap_entry_t *caps_buf;
+	gengar_ggr_record_t    *decisions_buf;
+	gengar_ggr_record_t    *trace_buf;
+	uint32_t                scenario_cap;
+	uint32_t                scenario_len;
+	uint32_t                cap_cap;
+	uint32_t                cap_count;
+	uint32_t                decision_cap;
+	uint32_t                decision_count;
+	uint32_t                trace_cap;
+	uint32_t                trace_count;
+	uint32_t                has_result;
+	uint32_t                err_offset;
+	uint32_t                err_record_idx;
+	uint32_t                _pad;
+	gengar_ggr_result_t     result;
+} gengar_ggr_decode_out_t;
+
+typedef struct gengar_ggr_stream_writer {
+	uint8_t *buf;
+	size_t   cap;
+	size_t   pos;
+	uint64_t total_written;
+	uint64_t flush_fn;
+	uint64_t flush_ctx;
+	uint32_t failed;
+	uint32_t _pad;
+} gengar_ggr_stream_writer_t;
+
+typedef struct gengar_ggr_stream_reader {
+	uint8_t *buf;
+	size_t   cap;
+	size_t   pos;
+	size_t   avail;
+	uint64_t total_read;
+	uint64_t fill_fn;
+	uint64_t fill_ctx;
+	uint32_t eof;
+	uint32_t failed;
+} gengar_ggr_stream_reader_t;
+
+typedef struct gengar_ggr_recorder {
+	gengar_ggr_record_t *buf;
+	uint32_t             cap;
+	uint32_t             count;
+	uint64_t             next_seq;
+	uint64_t             cur_parent_seq;
+	uint64_t             dropped_count;
+	uint32_t             truncated;
+	uint32_t             _pad;
+} gengar_ggr_recorder_t;
+
+typedef struct gengar_ggr_divergence {
+	uint32_t kind;
+	uint32_t record_idx;
+	uint64_t expected_seq;
+	uint64_t actual_seq;
+	uint64_t expected_time_ns;
+	uint64_t actual_time_ns;
+	uint32_t expected_step;
+	uint32_t actual_step;
+	uint32_t expected_cap_id;
+	uint32_t actual_cap_id;
+	uint32_t expected_op;
+	uint32_t actual_op;
+	int32_t  expected_action;
+	int32_t  actual_action;
+	uint64_t expected_digest;
+	uint64_t actual_digest;
+} gengar_ggr_divergence_t;
+
+typedef struct gengar_ggr_replayer {
+	const gengar_ggr_record_t *expected;
+	uint32_t                   count;
+	uint32_t                   cursor;
+	uint32_t                   diverged;
+	uint32_t                   _pad;
+	gengar_ggr_divergence_t    div;
+} gengar_ggr_replayer_t;
+
+typedef struct gengar_shrink_decision {
+	uint64_t seq;
+	uint32_t step;
+	uint32_t cap_id;
+	uint32_t op_kind;
+	int32_t  action;
+	uint64_t arg0;
+} gengar_shrink_decision_t;
+
+typedef struct gengar_shrink_plan {
+	const vapor_scenario_config_t  *orig_cfg;
+	vapor_scenario_config_t        *out_cfg;
+	const vapor_move_t             *in_moves;
+	vapor_move_t                   *out_moves;
+	vapor_move_t                   *scratch_moves;
+	uint32_t                       *order_buf;
+	const gengar_shrink_decision_t *in_decisions;
+	gengar_shrink_decision_t       *out_decisions;
+	gengar_shrink_decision_t       *scratch_decisions;
+	uint32_t                        in_count;
+	uint32_t                        out_count;
+	uint32_t                        in_decision_count;
+	uint32_t                        out_decision_count;
+	uint32_t                        max_evals;
+	uint32_t                        stages_mask;
+	uint32_t                        max_node_id;
+	uint32_t                        flags;
+	uint64_t                        user_ctx;
+	uint64_t                        eval_fn;
+	uint64_t                        match_fn;
+	uint64_t                        validate_fn;
+	uint64_t                        app_reduce_fn;
+	uint64_t                        ckpt_prefix_fn;
+} gengar_shrink_plan_t;
+
+typedef struct gengar_shrink_report {
+	uint32_t       orig_move_count;
+	uint32_t       final_move_count;
+	uint32_t       orig_steps;
+	uint32_t       final_steps;
+	uint32_t       orig_decision_count;
+	uint32_t       final_decision_count;
+	uint32_t       attempted_reductions;
+	uint32_t       accepted_reductions;
+	uint32_t       passing_candidates;
+	uint32_t       invalid_candidates;
+	uint32_t       other_fail_candidates;
+	uint32_t       remaining_work;
+	uint32_t       budget_exhausted;
+	uint32_t       checkpoint_hits;
+	uint32_t       fresh_verifications;
+	uint32_t       verified_twice;
+	uint32_t       needs_decision_stream;
+	uint32_t       _pad;
+	uint64_t       final_trace_hash;
+	vapor_result_t orig_result;
+	vapor_result_t final_result;
+} gengar_shrink_report_t;
+
+int32_t  gengar_ggr_stream_writer_init(gengar_ggr_stream_writer_t *w, uint8_t *buf, size_t cap, uint64_t flush_fn, uint64_t flush_ctx);
+int32_t  gengar_ggr_stream_write(gengar_ggr_stream_writer_t *w, const uint8_t *src, size_t len);
+int32_t  gengar_ggr_stream_flush(gengar_ggr_stream_writer_t *w);
+int32_t  gengar_ggr_stream_reader_init(gengar_ggr_stream_reader_t *r, uint8_t *buf, size_t cap, size_t initial_avail, uint64_t fill_fn, uint64_t fill_ctx);
+int32_t  gengar_ggr_stream_read_exact(gengar_ggr_stream_reader_t *r, uint8_t *dst, size_t len);
+size_t   gengar_ggr_encoded_size(const gengar_ggr_bundle_t *b);
+int32_t  gengar_ggr_encode(const gengar_ggr_bundle_t *b, uint8_t *dst, size_t cap, size_t *out_len);
+int32_t  gengar_ggr_encode_stream(const gengar_ggr_bundle_t *b, gengar_ggr_stream_writer_t *w);
+int32_t  gengar_ggr_decode(const uint8_t *src, size_t len, gengar_ggr_decode_out_t *out);
+void     gengar_ggr_recorder_init(gengar_ggr_recorder_t *rec, gengar_ggr_record_t *buf, uint32_t cap);
+uint64_t gengar_ggr_recorder_set_parent(gengar_ggr_recorder_t *rec, uint64_t parent_seq);
+uint64_t gengar_ggr_recorder_emit(gengar_ggr_recorder_t *rec, const gengar_ggr_record_t *tmpl);
+void     gengar_ggr_replayer_init(gengar_ggr_replayer_t *rep, const gengar_ggr_record_t *expected, uint32_t count);
+int32_t  gengar_ggr_replayer_check_caps(gengar_ggr_replayer_t *rep, const gengar_ggr_cap_entry_t *exp_caps, uint32_t exp_count, const gengar_ggr_cap_entry_t *act_caps, uint32_t act_count);
+int32_t  gengar_ggr_replayer_consume(gengar_ggr_replayer_t *rep, const gengar_ggr_record_t *actual);
+int32_t  gengar_ggr_replayer_finish(gengar_ggr_replayer_t *rep, const gengar_ggr_result_t *exp_res, const gengar_ggr_result_t *act_res);
+int32_t  gengar_ggr_compare_traces(const gengar_ggr_record_t *exp, uint32_t exp_count, const gengar_ggr_record_t *act, uint32_t act_count, gengar_ggr_divergence_t *out_div);
+size_t   gengar_ggr_explain_divergence(const gengar_ggr_divergence_t *div, uint32_t json_mode, uint8_t *dst, size_t cap);
+size_t   gengar_ggr_explain_timeline(const gengar_ggr_record_t *records, uint32_t count, const gengar_ggr_result_t *res, uint32_t json_mode, uint8_t *dst, size_t cap);
+
+int32_t  gengar_ckpt_kernel_size(const gengar_kernel_t *k, uint32_t cap_state_budget, size_t *out_bytes);
+int32_t  gengar_ckpt_kernel_save(const gengar_kernel_t *k, uint64_t decision_cursor, uint8_t *dst, size_t cap, size_t *out_len);
+int32_t  gengar_ckpt_kernel_validate(const gengar_kernel_t *k, const uint8_t *src, size_t len);
+int32_t  gengar_ckpt_kernel_load(gengar_kernel_t *k, const uint8_t *src, size_t len, uint64_t *out_decision_cursor);
+int32_t  gengar_ckpt_kernel_fork(const gengar_kernel_t *src, gengar_kernel_t *dst, uint8_t *scratch, size_t scratch_cap);
+int32_t  gengar_ckpt_env_size(const gengar_sim_env_t *env, size_t *out_bytes);
+int32_t  gengar_ckpt_env_save(const gengar_sim_env_t *env, uint8_t *dst, size_t cap, size_t *out_len);
+int32_t  gengar_ckpt_env_validate(const gengar_sim_env_t *env, const uint8_t *src, size_t len);
+int32_t  gengar_ckpt_env_load(gengar_sim_env_t *env, const uint8_t *src, size_t len);
+int32_t  gengar_ckpt_env_fork(const gengar_sim_env_t *src, gengar_sim_env_t *dst, uint8_t *scratch, size_t scratch_cap);
+
+int32_t  gengar_shrink_v2(gengar_kernel_t *k, gengar_shrink_plan_t *plan, gengar_shrink_report_t *report);
+int32_t  gengar_shrink_verify_standalone(gengar_kernel_t *k, const gengar_shrink_plan_t *plan, uint8_t *toml_buf, size_t toml_cap, size_t *out_toml_len, gengar_shrink_report_t *report);
+
 #ifdef __cplusplus
 }
 #endif

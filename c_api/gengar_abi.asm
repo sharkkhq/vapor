@@ -4,6 +4,7 @@ module_version 2, 0, 0
 import "gengar/lib.asm" as gengar
 import "./gengar_api.hydro" as capi
 import "./gengar_m3_api.hydro" as m3api
+import "./gengar_m4_api.hydro" as m4api
 
 alias gengar_catalog_move_count = capi.gengar_catalog_move_count
 alias gengar_catalog_move_kind_at = capi.gengar_catalog_move_kind_at
@@ -467,6 +468,71 @@ export gengar_svc_storage_sync, function
 export gengar_svc_clock_now, function
 export gengar_svc_rng_u64, function
 
+// M4 Replay, Explain, Checkpoints, Fork & Shrink v2 aliases and exports
+alias gengar_ggr_stream_writer_init = m4api.gengar_ggr_stream_writer_init
+alias gengar_ggr_stream_write = m4api.gengar_ggr_stream_write
+alias gengar_ggr_stream_flush = m4api.gengar_ggr_stream_flush
+alias gengar_ggr_stream_reader_init = m4api.gengar_ggr_stream_reader_init
+alias gengar_ggr_stream_read_exact = m4api.gengar_ggr_stream_read_exact
+alias gengar_ggr_encoded_size = m4api.gengar_ggr_encoded_size
+alias gengar_ggr_encode = m4api.gengar_ggr_encode
+alias gengar_ggr_encode_stream = m4api.gengar_ggr_encode_stream
+alias gengar_ggr_decode = m4api.gengar_ggr_decode
+alias gengar_ggr_recorder_init = m4api.gengar_ggr_recorder_init
+alias gengar_ggr_recorder_set_parent = m4api.gengar_ggr_recorder_set_parent
+alias gengar_ggr_recorder_emit = m4api.gengar_ggr_recorder_emit
+alias gengar_ggr_replayer_init = m4api.gengar_ggr_replayer_init
+alias gengar_ggr_replayer_check_caps = m4api.gengar_ggr_replayer_check_caps
+alias gengar_ggr_replayer_consume = m4api.gengar_ggr_replayer_consume
+alias gengar_ggr_replayer_finish = m4api.gengar_ggr_replayer_finish
+alias gengar_ggr_compare_traces = m4api.gengar_ggr_compare_traces
+alias gengar_ggr_explain_divergence = m4api.gengar_ggr_explain_divergence
+alias gengar_ggr_explain_timeline = m4api.gengar_ggr_explain_timeline
+alias gengar_ckpt_kernel_size = m4api.gengar_ckpt_kernel_size
+alias gengar_ckpt_kernel_save = m4api.gengar_ckpt_kernel_save
+alias gengar_ckpt_kernel_validate = m4api.gengar_ckpt_kernel_validate
+alias gengar_ckpt_kernel_load = m4api.gengar_ckpt_kernel_load
+alias gengar_ckpt_kernel_fork = m4api.gengar_ckpt_kernel_fork
+alias gengar_ckpt_env_size = m4api.gengar_ckpt_env_size
+alias gengar_ckpt_env_save = m4api.gengar_ckpt_env_save
+alias gengar_ckpt_env_validate = m4api.gengar_ckpt_env_validate
+alias gengar_ckpt_env_load = m4api.gengar_ckpt_env_load
+alias gengar_ckpt_env_fork = m4api.gengar_ckpt_env_fork
+alias gengar_shrink_v2 = m4api.gengar_shrink_v2
+alias gengar_shrink_verify_standalone = m4api.gengar_shrink_verify_standalone
+
+export gengar_ggr_stream_writer_init, function
+export gengar_ggr_stream_write, function
+export gengar_ggr_stream_flush, function
+export gengar_ggr_stream_reader_init, function
+export gengar_ggr_stream_read_exact, function
+export gengar_ggr_encoded_size, function
+export gengar_ggr_encode, function
+export gengar_ggr_encode_stream, function
+export gengar_ggr_decode, function
+export gengar_ggr_recorder_init, function
+export gengar_ggr_recorder_set_parent, function
+export gengar_ggr_recorder_emit, function
+export gengar_ggr_replayer_init, function
+export gengar_ggr_replayer_check_caps, function
+export gengar_ggr_replayer_consume, function
+export gengar_ggr_replayer_finish, function
+export gengar_ggr_compare_traces, function
+export gengar_ggr_explain_divergence, function
+export gengar_ggr_explain_timeline, function
+export gengar_ckpt_kernel_size, function
+export gengar_ckpt_kernel_save, function
+export gengar_ckpt_kernel_validate, function
+export gengar_ckpt_kernel_load, function
+export gengar_ckpt_kernel_fork, function
+export gengar_ckpt_env_size, function
+export gengar_ckpt_env_save, function
+export gengar_ckpt_env_validate, function
+export gengar_ckpt_env_load, function
+export gengar_ckpt_env_fork, function
+export gengar_shrink_v2, function
+export gengar_shrink_verify_standalone, function
+
 region rodata, alloc, align=16
 	emit gengar.rodata
 end
@@ -475,4 +541,5 @@ region text, alloc, exec, align=16
 	emit gengar.text
 	emit capi.text
 	emit m3api.text
+	emit m4api.text
 end

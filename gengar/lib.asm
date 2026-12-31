@@ -11,10 +11,12 @@ import "gengar/kernel.asm" as kernel
 import "gengar/coverage_layer.asm" as coverage_layer
 import "gengar/scenario_layer.asm" as scenario_layer
 import "gengar/services_layer.asm" as services_layer
+import "gengar/replay_layer.asm" as replay_layer
 
 region rodata, align=8
 	emit kernel.rodata
 	emit scenario_layer.rodata
+	emit replay_layer.rodata
 end
 
 region text, align=16
@@ -24,4 +26,5 @@ region text, align=16
 	emit coverage_layer.text
 	emit scenario_layer.text
 	emit services_layer.text
+	emit replay_layer.text
 end

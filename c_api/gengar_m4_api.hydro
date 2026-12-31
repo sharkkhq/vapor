@@ -1,0 +1,293 @@
+// c_api/gengar_m4_api.hydro — Gengar M4 C ABI Wrappers (Replay, Explain, Checkpoints, Fork, Shrink v2)
+// All exported C ABI functions take <= 6 register arguments (zero stack args across x86_64/aarch64).
+
+module_version 2, 0, 0
+
+import "src/types.hydro" as vt
+import "src/kernel.hydro" as vk
+import "src/service.hydro" as vsvc
+import "src/replay.hydro" as vrep
+import "src/checkpoint.hydro" as vckpt
+import "src/shrink.hydro" as vshk
+
+region text
+
+// ============================================================================
+// .ggr Replay, Trace, Streaming & Explain C ABI
+// ============================================================================
+
+export function gengar_ggr_stream_writer_init(
+	w: *vrep.GgrStreamWriter,
+	buf: *u8,
+	cap: usize,
+	flush_fn: u64,
+	flush_ctx: u64
+): i32
+	allocations none
+	syscalls none
+	return vrep.ggr_stream_writer_init(w, buf, cap, flush_fn, flush_ctx)
+end
+
+export function gengar_ggr_stream_write(w: *vrep.GgrStreamWriter, src: *const u8, len: usize): i32
+	return vrep.ggr_stream_write(w, src, len)
+end
+
+export function gengar_ggr_stream_flush(w: *vrep.GgrStreamWriter): i32
+	return vrep.ggr_stream_flush(w)
+end
+
+export function gengar_ggr_stream_reader_init(
+	r: *vrep.GgrStreamReader,
+	buf: *u8,
+	cap: usize,
+	initial_avail: usize,
+	fill_fn: u64,
+	fill_ctx: u64
+): i32
+	allocations none
+	syscalls none
+	return vrep.ggr_stream_reader_init(r, buf, cap, initial_avail, fill_fn, fill_ctx)
+end
+
+export function gengar_ggr_stream_read_exact(r: *vrep.GgrStreamReader, dst: *u8, len: usize): i32
+	return vrep.ggr_stream_read_exact(r, dst, len)
+end
+
+export function gengar_ggr_encoded_size(b: *const vrep.GgrBundle): usize
+	allocations none
+	syscalls none
+	return vrep.ggr_encoded_size(b)
+end
+
+export function gengar_ggr_encode(b: *const vrep.GgrBundle, dst: *u8, cap: usize, out_len: *usize): i32
+	allocations none
+	syscalls none
+	return vrep.ggr_encode(b, dst, cap, out_len)
+end
+
+export function gengar_ggr_encode_stream(b: *const vrep.GgrBundle, w: *vrep.GgrStreamWriter): i32
+	return vrep.ggr_encode_stream(b, w)
+end
+
+export function gengar_ggr_decode(src: *const u8, len: usize, out: *vrep.GgrDecodeOut): i32
+	allocations none
+	syscalls none
+	return vrep.ggr_decode(src, len, out)
+end
+
+export function gengar_ggr_recorder_init(rec: *vrep.GgrRecorder, buf: *vrep.GgrRecord, cap: u32)
+	allocations none
+	syscalls none
+	vrep.ggr_recorder_init(rec, buf, cap)
+end
+
+export function gengar_ggr_recorder_set_parent(rec: *vrep.GgrRecorder, parent_seq: u64): u64
+	allocations none
+	syscalls none
+	return vrep.ggr_recorder_set_parent(rec, parent_seq)
+end
+
+export function gengar_ggr_recorder_emit(rec: *vrep.GgrRecorder, tmpl: *const vrep.GgrRecord): u64
+	allocations none
+	syscalls none
+	if (rec as u64) == 0 or (tmpl as u64) == 0 then
+		return 0
+	end
+	return vrep.ggr_recorder_emit(
+		rec,
+		tmpl.now_ns,
+		tmpl.step,
+		tmpl.rec_kind,
+		tmpl.cap_id,
+		tmpl.node_id,
+		tmpl.op_kind,
+		tmpl.action_or_status,
+		tmpl.arg0,
+		tmpl.arg1,
+		tmpl.digest
+	)
+end
+
+export function gengar_ggr_replayer_init(rep: *vrep.GgrReplayer, expected: *const vrep.GgrRecord, count: u32)
+	allocations none
+	syscalls none
+	vrep.ggr_replayer_init(rep, expected, count)
+end
+
+export function gengar_ggr_replayer_check_caps(
+	rep: *vrep.GgrReplayer,
+	exp_caps: *const vrep.GgrCapEntry,
+	exp_count: u32,
+	act_caps: *const vrep.GgrCapEntry,
+	act_count: u32
+): i32
+	allocations none
+	syscalls none
+	return vrep.ggr_replayer_check_caps(rep, exp_caps, exp_count, act_caps, act_count)
+end
+
+export function gengar_ggr_replayer_consume(rep: *vrep.GgrReplayer, actual: *const vrep.GgrRecord): i32
+	allocations none
+	syscalls none
+	return vrep.ggr_replayer_consume(rep, actual)
+end
+
+export function gengar_ggr_replayer_finish(
+	rep: *vrep.GgrReplayer,
+	exp_res: *const vrep.GgrResultRecord,
+	act_res: *const vrep.GgrResultRecord
+): i32
+	allocations none
+	syscalls none
+	return vrep.ggr_replayer_finish(rep, exp_res, act_res)
+end
+
+export function gengar_ggr_compare_traces(
+	exp: *const vrep.GgrRecord,
+	exp_count: u32,
+	act: *const vrep.GgrRecord,
+	act_count: u32,
+	out_div: *vrep.GgrDivergence
+): i32
+	allocations none
+	syscalls none
+	return vrep.ggr_compare_traces(exp, exp_count, act, act_count, out_div)
+end
+
+export function gengar_ggr_explain_divergence(
+	div: *const vrep.GgrDivergence,
+	json_mode: u32,
+	dst: *u8,
+	cap: usize
+): usize
+	allocations none
+	syscalls none
+	return vrep.ggr_explain_divergence(div, json_mode, dst, cap)
+end
+
+export function gengar_ggr_explain_timeline(
+	records: *const vrep.GgrRecord,
+	count: u32,
+	res: *const vrep.GgrResultRecord,
+	json_mode: u32,
+	dst: *u8,
+	cap: usize
+): usize
+	allocations none
+	syscalls none
+	return vrep.ggr_explain_timeline(records, count, res, json_mode, dst, cap)
+end
+
+// ============================================================================
+// Restorable Checkpoints & Fork C ABI (Kernel & SimEnv)
+// ============================================================================
+
+export function gengar_ckpt_kernel_size(k: *const vk.GengarKernel, cap_state_budget: u32, out_bytes: *usize): i32
+	allocations none
+	syscalls none
+	return vckpt.ckpt_kernel_size(k, cap_state_budget, out_bytes)
+end
+
+export function gengar_ckpt_kernel_save(
+	k: *const vk.GengarKernel,
+	decision_cursor: u64,
+	dst: *u8,
+	cap: usize,
+	out_len: *usize
+): i32
+	allocations none
+	syscalls none
+	return vckpt.ckpt_kernel_save(k, decision_cursor, dst, cap, out_len)
+end
+
+export function gengar_ckpt_kernel_validate(k: *const vk.GengarKernel, src: *const u8, len: usize): i32
+	allocations none
+	syscalls none
+	return vckpt.ckpt_kernel_validate(k, src, len)
+end
+
+export function gengar_ckpt_kernel_load(
+	k: *vk.GengarKernel,
+	src: *const u8,
+	len: usize,
+	out_decision_cursor: *u64
+): i32
+	allocations none
+	syscalls none
+	return vckpt.ckpt_kernel_load(k, src, len, out_decision_cursor)
+end
+
+export function gengar_ckpt_kernel_fork(
+	src: *const vk.GengarKernel,
+	dst: *vk.GengarKernel,
+	scratch: *u8,
+	scratch_cap: usize
+): i32
+	allocations none
+	syscalls none
+	return vckpt.ckpt_kernel_fork(src, dst, scratch, scratch_cap)
+end
+
+export function gengar_ckpt_env_size(env: *const vsvc.GengarSimEnv, out_bytes: *usize): i32
+	allocations none
+	syscalls none
+	return vckpt.ckpt_env_size(env, out_bytes)
+end
+
+export function gengar_ckpt_env_save(env: *const vsvc.GengarSimEnv, dst: *u8, cap: usize, out_len: *usize): i32
+	allocations none
+	syscalls none
+	return vckpt.ckpt_env_save(env, dst, cap, out_len)
+end
+
+export function gengar_ckpt_env_validate(env: *const vsvc.GengarSimEnv, src: *const u8, len: usize): i32
+	allocations none
+	syscalls none
+	return vckpt.ckpt_env_validate(env, src, len)
+end
+
+export function gengar_ckpt_env_load(env: *vsvc.GengarSimEnv, src: *const u8, len: usize): i32
+	allocations none
+	syscalls none
+	return vckpt.ckpt_env_load(env, src, len)
+end
+
+export function gengar_ckpt_env_fork(
+	src: *const vsvc.GengarSimEnv,
+	dst: *vsvc.GengarSimEnv,
+	scratch: *u8,
+	scratch_cap: usize
+): i32
+	allocations none
+	syscalls none
+	return vckpt.ckpt_env_fork(src, dst, scratch, scratch_cap)
+end
+
+// ============================================================================
+// Expanded Counterexample Reduction (Shrink v2) C ABI
+// ============================================================================
+
+export function gengar_shrink_v2(
+	k: *vk.GengarKernel,
+	plan: *vshk.GengarShrinkPlan,
+	report: *vshk.GengarShrinkReport
+): i32
+	allocations none
+	syscalls none
+	return vshk.shrink_v2(k, plan, report)
+end
+
+export function gengar_shrink_verify_standalone(
+	k: *vk.GengarKernel,
+	plan: *const vshk.GengarShrinkPlan,
+	toml_buf: *u8,
+	toml_cap: usize,
+	out_toml_len: *usize,
+	report: *vshk.GengarShrinkReport
+): i32
+	allocations none
+	syscalls none
+	return vshk.shrink_verify_standalone(k, plan, toml_buf, toml_cap, out_toml_len, report)
+end
+
+end

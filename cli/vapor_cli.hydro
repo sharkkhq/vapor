@@ -13,6 +13,7 @@ import "src/coverage.hydro" as vcov
 import "src/engine.hydro" as veng
 import "src/catalog.hydro" as vcat
 import "src/scenario.hydro" as vscn
+import "src/replay.hydro" as vrep
 import "examples/ref_protocol.hydro" as refp
 import "cli/host_io.asm" as hio
 
@@ -75,6 +76,12 @@ export struct CliWorkspace
 	clk:         vclk.VaporClock
 	cov:         vcov.VaporCoverage
 	proto:       refp.RefProtoState
+	ggr_buf:     [65536]u8
+	ggr_buf2:    [65536]u8
+	ggr_recs:    [512]vrep.GgrRecord
+	ggr_recs2:   [512]vrep.GgrRecord
+	ggr_caps:    [16]vrep.GgrCapEntry
+	ggr_caps2:   [16]vrep.GgrCapEntry
 end
 
 struct OutBuf
@@ -456,8 +463,10 @@ function cmd_help(): i32
 	write_out_cstr("  vapor help\n")
 	write_out_cstr("  vapor moves\n")
 	write_out_cstr("  vapor self-test\n")
-	write_out_cstr("  vapor run <scenario.toml> [--seed N] [--seeds M] [--steps K] [--exec <cmd>] [--target split-brain] [--verbose]\n")
-	write_out_cstr("  vapor shrink <scenario.toml> [--out <repro.toml|->] [--seed N] [--steps K] [--exec <cmd>] [--target split-brain] [--verbose]\n\n")
+	write_out_cstr("  vapor run <scenario.toml> [--seed N] [--seeds M] [--steps K] [--exec <cmd>] [--target split-brain] [--record-ggr <out.ggr>] [--verbose]\n")
+	write_out_cstr("  vapor shrink <scenario.toml> [--out <repro.toml|->] [--seed N] [--steps K] [--exec <cmd>] [--target split-brain] [--verbose]\n")
+	write_out_cstr("  gengar replay <artifact.ggr> [--target healthy|split-brain] [--json]\n")
+	write_out_cstr("  gengar explain <artifact.ggr> [--compare <other.ggr>] [--json]\n\n")
 	write_out_cstr("Subcommands:\n")
 	write_out_cstr("  help       Show this usage summary\n")
 	write_out_cstr("  moves      List canonical moves, descriptive aliases and summaries\n")
@@ -465,6 +474,8 @@ function cmd_help(): i32
 	write_out_cstr("  self-test  Run built-in verification across CAP_NET, CAP_STORAGE, CAP_CLOCK, CAP_CUSTOM + ddmin shrinker\n")
 	write_out_cstr("  run        Execute a declarative scenario TOML (built-in reference harness or external --exec oracle)\n")
 	write_out_cstr("  shrink     Delta-debug (Zeller ddmin) a failing scenario TOML into a minimal counterexample\n")
+	write_out_cstr("  replay     Strictly replay a .ggr artifact and diagnose any first divergence\n")
+	write_out_cstr("  explain    Print causal failure timeline or first-divergence comparison for .ggr artifacts\n")
 	return 0
 end
 
@@ -801,6 +812,7 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 
 	local scenario_path: *const u8 = 0 as *const u8
 	local exec_cmd: *const u8 = 0 as *const u8
+	local record_ggr_path: *const u8 = 0 as *const u8
 	local has_seed: bool = false
 	local ov_seed: u64 = 0
 	local has_seeds: bool = false
@@ -873,6 +885,13 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 				write_err_cstr("vapor run: unknown --target (expected healthy or split-brain)\n")
 				return 1
 			end
+		elseif cstr_eq(arg, "--record-ggr") then
+			if i + 1 >= argc then
+				write_err_cstr("vapor run: --record-ggr requires an output path\n")
+				return 1
+			end
+			i += 1
+			record_ggr_path = argv[i]
 		elseif cstr_eq(arg, "--verbose") or cstr_eq(arg, "-v") then
 			verbose = true
 		elseif cstr_eq(arg, "--help") or cstr_eq(arg, "-h") then
@@ -1031,6 +1050,13 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 		end
 
 		if res.passed == 0 then
+			if (record_ggr_path as u64) ~= 0 then
+				local wrc: i32 = save_ref_ggr_artifact(ws, &cfg, cur_seed, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, &res, record_ggr_path)
+				if wrc ~= vt.VAPOR_OK then
+					write_err_cstr("vapor run: failed to write .ggr artifact\n")
+					return 1
+				end
+			end
 			ob_cstr(&ob, "[VAPOR FAIL] name=")
 			if cfg.name_len > 0 then
 				ob_bytes(&ob, &cfg.name[0] as *const u8, cfg.name_len as usize)
@@ -1054,6 +1080,13 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 			return 1
 		end
 		passed_seeds += 1
+		if si == 0 and (record_ggr_path as u64) ~= 0 then
+			local wrc: i32 = save_ref_ggr_artifact(ws, &cfg, cur_seed, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, &res, record_ggr_path)
+			if wrc ~= vt.VAPOR_OK then
+				write_err_cstr("vapor run: failed to write .ggr artifact\n")
+				return 1
+			end
+		end
 		si += 1
 	end
 
@@ -1517,6 +1550,454 @@ function cmd_shrink(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 end
 
 // ============================================================================
+// M4 Subcommands: `.ggr` Recording, `gengar replay` & `gengar explain`
+// ============================================================================
+
+function fill_ref_cap_manifest(out_caps: *vrep.GgrCapEntry): u32
+	out_caps[0].cap_id = CAP_ID_NET
+	out_caps[0].kind = vt.CAP_KIND_NET
+	out_caps[0].cap_version = 1
+	out_caps[0].abi_version = vt.GENGAR_CAP_ABI_VERSION
+	out_caps[0].name_hash = vt.hash_bytes("net", 3)
+
+	out_caps[1].cap_id = CAP_ID_STO
+	out_caps[1].kind = vt.CAP_KIND_STORAGE
+	out_caps[1].cap_version = 1
+	out_caps[1].abi_version = vt.GENGAR_CAP_ABI_VERSION
+	out_caps[1].name_hash = vt.hash_bytes("storage", 7)
+
+	out_caps[2].cap_id = CAP_ID_CLK
+	out_caps[2].kind = vt.CAP_KIND_CLOCK
+	out_caps[2].cap_version = 1
+	out_caps[2].abi_version = vt.GENGAR_CAP_ABI_VERSION
+	out_caps[2].name_hash = vt.hash_bytes("clock", 5)
+
+	out_caps[3].cap_id = CAP_ID_PROTO
+	out_caps[3].kind = vt.CAP_KIND_CUSTOM
+	out_caps[3].cap_version = 1
+	out_caps[3].abi_version = vt.GENGAR_CAP_ABI_VERSION
+	out_caps[3].name_hash = vt.hash_bytes("ref_proto", 9)
+	return 4
+end
+
+function build_ref_trace_records(
+	rec_buf: *vrep.GgrRecord,
+	rec_cap: u32,
+	step_dt_ns: u64,
+	moves: *const vt.VaporMove,
+	move_count: u32,
+	res: *const vt.VaporResult
+): u32
+	local rec: vrep.GgrRecorder
+	vrep.ggr_recorder_init(&rec, rec_buf, rec_cap)
+	local last_seq: u64 = 0
+	local run_digest: u64 = 0x5641504F52524550 // "VAPORREP"
+	local i: u32 = 0
+	while i < move_count do
+		local mv: *const vt.VaporMove = &moves[i]
+		if res.passed ~= 0 or mv.at_step <= res.fail_step then
+			run_digest = vt.hash_mix_u64(run_digest, ((mv.at_step as u64) << 32) | (mv.kind as u64))
+			run_digest = vt.hash_mix_u64(run_digest, mv.move_seed)
+			vrep.ggr_recorder_set_parent(&rec, last_seq)
+			last_seq = vrep.ggr_recorder_emit(
+				&rec,
+				(mv.at_step as u64) * step_dt_ns,
+				mv.at_step,
+				vrep.GGR_REC_MOVE,
+				mv.cap_id,
+				mv.target_node,
+				mv.kind,
+				mv.intensity_pct as i32,
+				mv.move_seed,
+				mv.param_i64 as u64,
+				run_digest
+			)
+		end
+		i += 1
+	end
+	vrep.ggr_recorder_set_parent(&rec, last_seq)
+	if res.passed == 0 then
+		vrep.ggr_recorder_emit(
+			&rec,
+			(res.fail_step as u64) * step_dt_ns,
+			res.fail_step,
+			vrep.GGR_REC_FAILURE,
+			res.fail_cap_id,
+			vt.NODE_ALL,
+			res.fail_kind,
+			res.fail_inv_code,
+			res.moves_applied as u64,
+			res.faults_injected,
+			res.trace_hash
+		)
+	else
+		vrep.ggr_recorder_emit(
+			&rec,
+			(res.steps_run as u64) * step_dt_ns,
+			res.steps_run,
+			vrep.GGR_REC_CHECKPOINT,
+			vt.CAP_ID_ALL,
+			vt.NODE_ALL,
+			vt.MOVE_MIST,
+			0,
+			res.moves_applied as u64,
+			res.faults_injected,
+			res.trace_hash
+		)
+	end
+	return rec.count
+end
+
+function fill_ggr_result(dst: *vrep.GgrResultRecord, src: *const vt.VaporResult)
+	dst.passed = src.passed
+	dst.fail_kind = src.fail_kind
+	dst.fail_cap_id = src.fail_cap_id
+	dst.fail_inv_code = src.fail_inv_code
+	dst.fail_step = src.fail_step
+	dst.steps_done = src.steps_run
+	dst.trace_hash = src.trace_hash
+	dst.events_processed = src.events_processed as u64
+	dst.moves_applied = src.moves_applied as u64
+	dst.faults_injected = src.faults_injected
+end
+
+function save_ref_ggr_artifact(
+	ws: *CliWorkspace,
+	cfg: *const vscn.VaporScenarioConfig,
+	cur_seed: u64,
+	moves: *const vt.VaporMove,
+	move_count: u32,
+	res: *const vt.VaporResult,
+	out_path: *const u8
+): i32
+	local scfg: vscn.VaporScenarioConfig
+	smem.copy(&scfg as *u8, cfg as *const u8, sizeof(vscn.VaporScenarioConfig))
+	scfg.seed = cur_seed
+	scfg.seeds = 1
+	local meta: vscn.GengarScenarioMeta
+	smem.zero(&meta as *u8, sizeof(vscn.GengarScenarioMeta))
+	meta.schema_version = vt.SCENARIO_VERSION_V2
+	meta.sim_version = vt.SIM_VERSION_VAPOR_V1
+	local flen: usize = vscn.scenario_format_toml_v2(&scfg, &meta, moves, move_count, &ws.toml_out[0], TOML_BUF_CAP)
+	if flen == 0 then
+		return vt.GENGAR_ERR_BUF_TOO_SMALL
+	end
+
+	local step_dt_ns: u64 = (scfg.step_ms as u64) * 1000000
+	if step_dt_ns == 0 then step_dt_ns = 1000000 end
+	local cap_count: u32 = fill_ref_cap_manifest(&ws.ggr_caps[0])
+	local rec_count: u32 = build_ref_trace_records(&ws.ggr_recs[0], 512, step_dt_ns, moves, move_count, res)
+
+	local b: vrep.GgrBundle
+	smem.zero(&b as *u8, sizeof(vrep.GgrBundle))
+	b.hdr.artifact_kind = vrep.GGR_ARTIFACT_REPLAY
+	b.hdr.sim_version = vt.SIM_VERSION_VAPOR_V1
+	b.hdr.seed = cur_seed
+	b.hdr.steps = scfg.steps
+	b.hdr.step_dt_ns = step_dt_ns
+	b.scenario_ptr = &ws.toml_out[0] as *const u8
+	b.scenario_len = flen as u32
+	b.caps_ptr = &ws.ggr_caps[0] as *const vrep.GgrCapEntry
+	b.cap_count = cap_count
+	b.decisions_ptr = &ws.ggr_recs[0] as *const vrep.GgrRecord
+	b.decision_count = rec_count
+	b.trace_ptr = &ws.ggr_recs[0] as *const vrep.GgrRecord
+	b.trace_count = rec_count
+	b.has_result = 1
+	fill_ggr_result(&b.result, res)
+
+	local out_len: usize = 0
+	local erc: i32 = vrep.ggr_encode(&b, &ws.ggr_buf[0], 65536, &out_len)
+	if erc ~= vt.VAPOR_OK then
+		return erc
+	end
+	local wrc: i64 = hio.write_file(out_path, &ws.ggr_buf[0] as *const u8, out_len)
+	if wrc < 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	return vt.VAPOR_OK
+end
+
+function cmd_replay(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **const u8): i32
+	local ob: OutBuf
+	ob_init(&ob, &ws.out_buf[0], OUT_BUF_CAP)
+	local ggr_path: *const u8 = 0 as *const u8
+	local target_mode: u32 = refp.TARGET_HEALTHY
+	local json_mode: u32 = 0
+
+	local i: u64 = 2
+	while i < argc do
+		local arg: *const u8 = argv[i]
+		if cstr_eq(arg, "--target") then
+			if i + 1 >= argc then
+				write_err_cstr("gengar replay: --target requires a target name\n")
+				return 1
+			end
+			i += 1
+			if cstr_eq(argv[i], "split-brain") then
+				target_mode = refp.TARGET_SPLIT_BRAIN
+			elseif cstr_eq(argv[i], "healthy") then
+				target_mode = refp.TARGET_HEALTHY
+			else
+				write_err_cstr("gengar replay: unknown --target (expected healthy or split-brain)\n")
+				return 1
+			end
+		elseif cstr_eq(arg, "--json") then
+			json_mode = 1
+		elseif cstr_eq(arg, "--help") or cstr_eq(arg, "-h") then
+			return cmd_help()
+		elseif arg[0] == ('-' as u8) then
+			ob_cstr(&ob, "gengar replay: unknown flag ")
+			ob_cstr(&ob, arg)
+			ob_cstr(&ob, "\n")
+			ob_flush_err(&ob)
+			return 1
+		else
+			ggr_path = arg
+		end
+		i += 1
+	end
+
+	if (ggr_path as u64) == 0 then
+		write_err_cstr("gengar replay: missing <artifact.ggr> path\n")
+		return 1
+	end
+
+	local nread: i64 = hio.read_file(ggr_path, &ws.ggr_buf[0], 65536)
+	if nread < 0 then
+		ob_cstr(&ob, "gengar replay: failed to read ")
+		ob_cstr(&ob, ggr_path)
+		ob_cstr(&ob, "\n")
+		ob_flush_err(&ob)
+		return 1
+	end
+
+	local dec: vrep.GgrDecodeOut
+	smem.zero(&dec as *u8, sizeof(vrep.GgrDecodeOut))
+	dec.scenario_buf = &ws.toml_in[0]
+	dec.scenario_cap = TOML_BUF_CAP as u32
+	dec.caps_buf = &ws.ggr_caps[0]
+	dec.cap_cap = 16
+	dec.decisions_buf = &ws.ggr_recs[0]
+	dec.decision_cap = 512
+	dec.trace_buf = 0 as *vrep.GgrRecord
+	dec.trace_cap = 0
+
+	local drc: i32 = vrep.ggr_decode(&ws.ggr_buf[0] as *const u8, nread as usize, &dec)
+	if drc ~= vt.VAPOR_OK then
+		ob_cstr(&ob, "[GENGAR REPLAY ERROR] decode failed rc=")
+		ob_i64(&ob, drc as i64)
+		ob_cstr(&ob, " offset=")
+		ob_u64(&ob, dec.err_offset as u64)
+		ob_cstr(&ob, " record=")
+		ob_u64(&ob, dec.err_record_idx as u64)
+		ob_cstr(&ob, "\n")
+		ob_flush_err(&ob)
+		return 1
+	end
+
+	if dec.scenario_len == 0 then
+		write_err_cstr("[GENGAR REPLAY ERROR] artifact missing scenario section\n")
+		return 1
+	end
+
+	local cfg: vscn.VaporScenarioConfig
+	local meta: vscn.GengarScenarioMeta
+	local prc: i32 = vscn.scenario_parse_toml_v2(&ws.toml_in[0] as *const u8, dec.scenario_len as usize, &cfg, &meta, &ws.moves_in[0], MAX_MOVES)
+	if prc ~= vt.VAPOR_OK then
+		ob_cstr(&ob, "[GENGAR REPLAY ERROR] scenario parse failed rc=")
+		ob_i64(&ob, prc as i64)
+		ob_cstr(&ob, "\n")
+		ob_flush_err(&ob)
+		return 1
+	end
+
+	local rep: vrep.GgrReplayer
+	vrep.ggr_replayer_init(&rep, &ws.ggr_recs[0] as *const vrep.GgrRecord, dec.decision_count)
+	local act_cap_cnt: u32 = fill_ref_cap_manifest(&ws.ggr_caps2[0])
+	local crc: i32 = vrep.ggr_replayer_check_caps(&rep, &ws.ggr_caps[0] as *const vrep.GgrCapEntry, dec.cap_count, &ws.ggr_caps2[0] as *const vrep.GgrCapEntry, act_cap_cnt)
+	if crc ~= vt.VAPOR_OK then
+		local exlen: usize = vrep.ggr_explain_divergence(&rep.div, json_mode, &ws.toml_out[0], TOML_BUF_CAP)
+		if exlen > 0 then hio.write_stdout(&ws.toml_out[0] as *const u8, exlen) end
+		return 1
+	end
+
+	setup_ref_engine(ws, cbs, target_mode, cfg.step_ms)
+	local act_res: vt.VaporResult
+	local erc: i32 = veng.engine_run_steps(&ws.eng, dec.hdr.seed, dec.hdr.steps, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, &act_res)
+	if erc ~= vt.VAPOR_OK then
+		ob_cstr(&ob, "[GENGAR REPLAY ERROR] engine rc=")
+		ob_i64(&ob, erc as i64)
+		ob_cstr(&ob, "\n")
+		ob_flush_err(&ob)
+		return 1
+	end
+
+	local act_rec_cnt: u32 = build_ref_trace_records(&ws.ggr_recs2[0], 512, dec.hdr.step_dt_ns, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, &act_res)
+	local ri: u32 = 0
+	while ri < act_rec_cnt do
+		local cons_rc: i32 = vrep.ggr_replayer_consume(&rep, &ws.ggr_recs2[ri])
+		if cons_rc ~= vt.VAPOR_OK then
+			local exlen: usize = vrep.ggr_explain_divergence(&rep.div, json_mode, &ws.toml_out[0], TOML_BUF_CAP)
+			if exlen > 0 then hio.write_stdout(&ws.toml_out[0] as *const u8, exlen) end
+			return 1
+		end
+		ri += 1
+	end
+
+	local act_ggr_res: vrep.GgrResultRecord
+	fill_ggr_result(&act_ggr_res, &act_res)
+	local exp_res_ptr: *const vrep.GgrResultRecord = 0 as *const vrep.GgrResultRecord
+	if dec.has_result ~= 0 then
+		exp_res_ptr = &dec.result as *const vrep.GgrResultRecord
+	end
+	local frc: i32 = vrep.ggr_replayer_finish(&rep, exp_res_ptr, &act_ggr_res as *const vrep.GgrResultRecord)
+	if frc ~= vt.VAPOR_OK then
+		local exlen: usize = vrep.ggr_explain_divergence(&rep.div, json_mode, &ws.toml_out[0], TOML_BUF_CAP)
+		if exlen > 0 then hio.write_stdout(&ws.toml_out[0] as *const u8, exlen) end
+		return 1
+	end
+
+	if json_mode ~= 0 then
+		ob_cstr(&ob, "{\"replay\":\"pass\",\"records\":")
+		ob_u64(&ob, act_rec_cnt as u64)
+		ob_cstr(&ob, ",\"passed\":")
+		ob_u64(&ob, act_res.passed as u64)
+		ob_cstr(&ob, ",\"fail_code\":")
+		ob_i64(&ob, act_res.fail_inv_code as i64)
+		ob_cstr(&ob, ",\"trace_hash\":\"")
+		ob_hex64(&ob, act_res.trace_hash)
+		ob_cstr(&ob, "\"}\n")
+	else
+		ob_cstr(&ob, "[GENGAR REPLAY PASS] records=")
+		ob_u64(&ob, act_rec_cnt as u64)
+		ob_cstr(&ob, " passed=")
+		ob_u64(&ob, act_res.passed as u64)
+		ob_cstr(&ob, " fail_code=")
+		ob_i64(&ob, act_res.fail_inv_code as i64)
+		ob_cstr(&ob, " trace_hash=")
+		ob_hex64(&ob, act_res.trace_hash)
+		ob_cstr(&ob, "\n")
+	end
+	ob_flush_out(&ob)
+	return 0
+end
+
+function cmd_explain(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
+	local ob: OutBuf
+	ob_init(&ob, &ws.out_buf[0], OUT_BUF_CAP)
+	local ggr_path: *const u8 = 0 as *const u8
+	local cmp_path: *const u8 = 0 as *const u8
+	local json_mode: u32 = 0
+
+	local i: u64 = 2
+	while i < argc do
+		local arg: *const u8 = argv[i]
+		if cstr_eq(arg, "--compare") then
+			if i + 1 >= argc then
+				write_err_cstr("gengar explain: --compare requires a second .ggr path\n")
+				return 1
+			end
+			i += 1
+			cmp_path = argv[i]
+		elseif cstr_eq(arg, "--json") then
+			json_mode = 1
+		elseif cstr_eq(arg, "--help") or cstr_eq(arg, "-h") then
+			return cmd_help()
+		elseif arg[0] == ('-' as u8) then
+			ob_cstr(&ob, "gengar explain: unknown flag ")
+			ob_cstr(&ob, arg)
+			ob_cstr(&ob, "\n")
+			ob_flush_err(&ob)
+			return 1
+		else
+			ggr_path = arg
+		end
+		i += 1
+	end
+
+	if (ggr_path as u64) == 0 then
+		write_err_cstr("gengar explain: missing <artifact.ggr> path\n")
+		return 1
+	end
+
+	local nread: i64 = hio.read_file(ggr_path, &ws.ggr_buf[0], 65536)
+	if nread < 0 then
+		ob_cstr(&ob, "gengar explain: failed to read ")
+		ob_cstr(&ob, ggr_path)
+		ob_cstr(&ob, "\n")
+		ob_flush_err(&ob)
+		return 1
+	end
+
+	local dec1: vrep.GgrDecodeOut
+	smem.zero(&dec1 as *u8, sizeof(vrep.GgrDecodeOut))
+	dec1.decisions_buf = &ws.ggr_recs[0]
+	dec1.decision_cap = 512
+	dec1.trace_buf = &ws.ggr_recs[0]
+	dec1.trace_cap = 512
+	local drc1: i32 = vrep.ggr_decode(&ws.ggr_buf[0] as *const u8, nread as usize, &dec1)
+	if drc1 ~= vt.VAPOR_OK then
+		ob_cstr(&ob, "[GENGAR EXPLAIN ERROR] decode failed rc=")
+		ob_i64(&ob, drc1 as i64)
+		ob_cstr(&ob, " offset=")
+		ob_u64(&ob, dec1.err_offset as u64)
+		ob_cstr(&ob, "\n")
+		ob_flush_err(&ob)
+		return 1
+	end
+	local cnt1: u32 = dec1.trace_count
+	if cnt1 == 0 then cnt1 = dec1.decision_count end
+
+	if (cmp_path as u64) ~= 0 then
+		local nread2: i64 = hio.read_file(cmp_path, &ws.ggr_buf2[0], 65536)
+		if nread2 < 0 then
+			ob_cstr(&ob, "gengar explain: failed to read ")
+			ob_cstr(&ob, cmp_path)
+			ob_cstr(&ob, "\n")
+			ob_flush_err(&ob)
+			return 1
+		end
+		local dec2: vrep.GgrDecodeOut
+		smem.zero(&dec2 as *u8, sizeof(vrep.GgrDecodeOut))
+		dec2.decisions_buf = &ws.ggr_recs2[0]
+		dec2.decision_cap = 512
+		dec2.trace_buf = &ws.ggr_recs2[0]
+		dec2.trace_cap = 512
+		local drc2: i32 = vrep.ggr_decode(&ws.ggr_buf2[0] as *const u8, nread2 as usize, &dec2)
+		if drc2 ~= vt.VAPOR_OK then
+			ob_cstr(&ob, "[GENGAR EXPLAIN ERROR] compare decode failed rc=")
+			ob_i64(&ob, drc2 as i64)
+			ob_cstr(&ob, " offset=")
+			ob_u64(&ob, dec2.err_offset as u64)
+			ob_cstr(&ob, "\n")
+			ob_flush_err(&ob)
+			return 1
+		end
+		local cnt2: u32 = dec2.trace_count
+		if cnt2 == 0 then cnt2 = dec2.decision_count end
+		local div: vrep.GgrDivergence
+		local cmp_rc: i32 = vrep.ggr_compare_traces(&ws.ggr_recs[0] as *const vrep.GgrRecord, cnt1, &ws.ggr_recs2[0] as *const vrep.GgrRecord, cnt2, &div)
+		local exlen: usize = vrep.ggr_explain_divergence(&div, json_mode, &ws.toml_out[0], TOML_BUF_CAP)
+		if exlen > 0 then hio.write_stdout(&ws.toml_out[0] as *const u8, exlen) end
+		if cmp_rc ~= vt.VAPOR_OK then return 1 end
+		return 0
+	end
+
+	local res_ptr: *const vrep.GgrResultRecord = 0 as *const vrep.GgrResultRecord
+	if dec1.has_result ~= 0 then
+		res_ptr = &dec1.result as *const vrep.GgrResultRecord
+	end
+	local tlen: usize = vrep.ggr_explain_timeline(&ws.ggr_recs[0] as *const vrep.GgrRecord, cnt1, res_ptr, json_mode, &ws.toml_out[0], TOML_BUF_CAP)
+	if tlen == 0 then
+		write_err_cstr("[GENGAR EXPLAIN ERROR] failed to format timeline\n")
+		return 1
+	end
+	hio.write_stdout(&ws.toml_out[0] as *const u8, tlen)
+	return 0
+end
+
+// ============================================================================
 // Top-Level CLI Dispatcher Entry Point
 // ============================================================================
 
@@ -1548,6 +2029,10 @@ export function cli_main(
 		return cmd_run(ws, cbs, argc, argv)
 	elseif cstr_eq(cmd, "shrink") then
 		return cmd_shrink(ws, cbs, argc, argv)
+	elseif cstr_eq(cmd, "replay") then
+		return cmd_replay(ws, cbs, argc, argv)
+	elseif cstr_eq(cmd, "explain") then
+		return cmd_explain(ws, argc, argv)
 	end
 
 	local ob: OutBuf
