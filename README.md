@@ -76,7 +76,7 @@ vapor/                         Handwritten Sapphire facades & portable dispatch 
   dispatch.asm                 Portable indirect callback trampolines (zero if_arch, NULL-safe)
 c_api/                         Portable C ABI wrapper (c_api.hydro + c_abi.asm object root)
 cli/                           Standalone freestanding CLI (vapor_cli.hydro + vapor_host.asm + host_io.asm)
-examples/                      Declarative TOML scenarios
+examples/                      TOML scenarios, CLI reference protocol and Gengar custom timer app
 tests/
   baseline/                    Frozen M0 golden JSON, symbol tables, shrink repro & benchmarks
   test_core.hydro              9 core dual-arch unit & determinism tests
@@ -112,11 +112,25 @@ make all                 # Full check + test + lib + test-c + cli + test-cli + t
 
 ```sh
 ./build/vapor moves
+./build/vapor migrate examples/sandstorm_recovery.toml --descriptive
+./build/vapor migrate examples/gengar_v2_demo.toml --compat --out compat.toml
 ./build/vapor self-test
 ./build/vapor run examples/sandstorm_recovery.toml
 ./build/vapor run examples/crash_recovery.toml
 ./build/vapor run examples/toxic_escalation.toml
 ./build/vapor shrink examples/sandstorm_recovery.toml --target split-brain --out repro.toml
+```
+
+`migrate` writes a normalized `[gengar]` schema v2 scenario to stdout unless `--out` is given. It defaults to simulation v2 and canonical move names; `--compat` selects simulation v1 and `--descriptive` selects descriptive aliases.
+
+### Custom timer application
+
+`examples/custom_timer_app.hydro` registers event and crash callbacks with `GengarKernel`. It cancels one of two timers and verifies that refreshing node 0 leaves node 1's countdown intact.
+
+```sh
+sapphire build --prune --target aapcs64 -o build/custom_timer examples/custom_timer_host.asm
+chmod +x build/custom_timer
+./build/custom_timer  # CUSTOM_TIMER_OK and TRACE_HASH (use sysv_x64 on Linux x86-64)
 ```
 
 ### Cross-Project `sharkkhq/multiwire` (`MWR1`) Verification

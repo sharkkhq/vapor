@@ -29,7 +29,7 @@ function norm_eq(a: *const u8, alen: usize, target: *const u8, tlen: usize): boo
 	while ai < alen do
 		local c: u8 = a[ai]
 		ai += 1
-		if c == 95 or c == 45 then // '_' or '-'
+		if c == 95 or c == 45 or c == 32 then // '_', '-', or ' '
 			continue
 		end
 		if ti >= tlen then
@@ -160,6 +160,15 @@ export function catalog_move_descriptive_name(kind: u32, out_len: *usize): *cons
 	return s
 end
 
+export function catalog_move_category(kind: u32): *const u8
+	allocations none
+	syscalls none
+	if vt.move_is_cause(kind) then return "cause" end
+	if kind == vt.MOVE_SAFEGUARD or kind == vt.MOVE_MIST then return "verify" end
+	if vt.move_is_cure(kind) then return "cure" end
+	return "unknown"
+end
+
 // Human-readable move summary for CLI help and docs.
 export function catalog_move_summary(kind: u32, out_len: *usize): *const u8
 	allocations none
@@ -178,13 +187,13 @@ export function catalog_move_summary(kind: u32, out_len: *usize): *const u8
 	elseif kind == vt.MOVE_WILL_O_WISP then s = "payload bit-flip corruption or torn write / crash"; n = 49
 	elseif kind == vt.MOVE_WHIRLPOOL then s = "asymmetric network partition"; n = 28
 	elseif kind == vt.MOVE_DISABLE then s = "targeted capability / syscall error injection"; n = 45
-	elseif kind == vt.MOVE_PERISH_SONG then s = "bounded countdown to forced node kill / crash"; n = 44
-	elseif kind == vt.MOVE_REFRESH then s = "cure faults on single target_node"; n = 34
+	elseif kind == vt.MOVE_PERISH_SONG then s = "bounded countdown to forced node kill / crash"; n = 45
+	elseif kind == vt.MOVE_REFRESH then s = "cure faults on single target_node"; n = 33
 	elseif kind == vt.MOVE_HEAL_BELL then s = "cure node status/partition faults globally (alias: Aromatherapy)"; n = 64
 	elseif kind == vt.MOVE_HAZE then s = "reset global environmental modifiers"; n = 36
 	elseif kind == vt.MOVE_SAFEGUARD then s = "enforce invariants immediately + arm immunity shield"; n = 52
 	elseif kind == vt.MOVE_RECOVER then s = "reboot crashed target_node from durable storage"; n = 47
-	elseif kind == vt.MOVE_MIST then s = "fold capability snapshot_hash digests into trace_hash"; n = 55
+	elseif kind == vt.MOVE_MIST then s = "fold capability snapshot_hash digests into trace_hash"; n = 53
 	end
 	if (out_len as usize) ~= 0 then
 		out_len[0] = n

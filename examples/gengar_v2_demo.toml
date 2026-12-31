@@ -1,0 +1,28 @@
+[gengar]
+schema_version = 2
+sim_version = 2
+name = "scoped_recovery"
+seed = 42
+steps = 12
+step_ms = 1
+
+[[move]]
+at_step = 0
+name = "net.chaos"
+intensity = 25
+duration = 3
+
+[[move]]
+at_step = 2
+name = "node.crash_after"
+target = 1
+duration = 4
+
+[[move]]
+at_step = 4
+name = "node.cure"
+target = 0
+
+[[move]]
+at_step = 8
+name = "state.checkpoint"

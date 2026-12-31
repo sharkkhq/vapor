@@ -24,10 +24,12 @@ end
 
 const assert(sizeof(VaporScenarioConfig) == 64)
 
+export const SCENARIO_TABLE_MISSING: u32 = 0xFFFFFFFF
+
 export struct GengarScenarioMeta
 	schema_version:    u32 // SCENARIO_VERSION_V1 (1) or SCENARIO_VERSION_V2 (2)
 	sim_version:       u32 // SIM_VERSION_VAPOR_V1 (1) or SIM_VERSION_GENGAR_V2 (2)
-	source_table_kind: u32 // 0 = [vapor], 1 = [gengar]
+	source_table_kind: u32 // 0 = [vapor], 1 = [gengar], SCENARIO_TABLE_MISSING otherwise
 	use_descriptive:   u32 // 0 = legacy move names, 1 = descriptive aliases when formatting
 end
 
@@ -359,6 +361,7 @@ export function scenario_parse_toml_v2(
 	scenario_config_init(cfg)
 	local meta: GengarScenarioMeta
 	scenario_meta_init(&meta)
+	meta.source_table_kind = SCENARIO_TABLE_MISSING
 	local saw_schema_ver: bool = false
 	local saw_sim_ver: bool = false
 
@@ -1101,7 +1104,7 @@ export function scenario_format_toml_v2(
 	local w: FmtWriter
 	fw_init(&w, dst, cap)
 
-	fw_bytes(&w, "# Gengar Scenario (v2)\n[gengar]\nschema_version = ", 50)
+	fw_bytes(&w, "# Gengar Scenario (v2)\n[gengar]\nschema_version = ", 49)
 	fw_u64(&w, schema_ver as u64)
 	fw_bytes(&w, "\nsim_version = ", 15)
 	fw_u64(&w, sim_ver as u64)

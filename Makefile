@@ -12,12 +12,15 @@ HOST_ARCH     := $(shell uname -m)
 ifeq ($(HOST_ARCH),aarch64)
 HOST_ABI      := aapcs64
 HOST_C_OBJ    := $(BUILD_DIR)/vapor_c_arm64.o
+HOST_GENGAR_C_OBJ := $(BUILD_DIR)/gengar_c_arm64.o
 else ifeq ($(HOST_ARCH),arm64)
 HOST_ABI      := aapcs64
 HOST_C_OBJ    := $(BUILD_DIR)/vapor_c_arm64.o
+HOST_GENGAR_C_OBJ := $(BUILD_DIR)/gengar_c_arm64.o
 else
 HOST_ABI      := sysv_x64
 HOST_C_OBJ    := $(BUILD_DIR)/vapor_c_x64.o
+HOST_GENGAR_C_OBJ := $(BUILD_DIR)/gengar_c_x64.o
 endif
 
 SAPPHIRE_FLAGS ?=
@@ -27,14 +30,18 @@ DEPFILES := \
 	$(BUILD_DIR)/vapor_test_arm64.d \
 	$(BUILD_DIR)/vapor_c_x64.d \
 	$(BUILD_DIR)/vapor_c_arm64.d \
+	$(BUILD_DIR)/gengar_c_x64.d \
+	$(BUILD_DIR)/gengar_c_arm64.d \
 	$(BUILD_DIR)/vapor_x64.d \
 	$(BUILD_DIR)/vapor_arm64.d \
+	$(BUILD_DIR)/custom_timer_x64.d \
+	$(BUILD_DIR)/custom_timer_arm64.d \
 	$(BUILD_DIR)/vapor_smoke_x64.d \
 	$(BUILD_DIR)/vapor_smoke_arm64.d
 
-.PHONY: all check test lib test-c cli test-cli test-baseline test-multiwire exe bench clean
+.PHONY: all check test lib test-c test-gengar cli test-cli test-examples test-baseline test-multiwire exe bench bench-m2 clean
 
-all: check test lib test-c cli test-cli test-baseline test-multiwire exe
+all: check test lib test-c test-gengar cli test-cli test-examples test-baseline test-multiwire exe
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -45,7 +52,9 @@ check:
 	$(SAPPHIRE) check --emit exe --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only tests/compose_sibling_test.asm
 	$(SAPPHIRE) check --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only tests/host_test.asm
 	$(SAPPHIRE) check --emit obj --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only c_api/c_abi.asm
+	$(SAPPHIRE) check --emit obj --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only c_api/gengar_abi.asm
 	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only cli/vapor_host.asm
+	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only examples/custom_timer_host.asm
 
 # Native + cross-arch host verification suites (depfile-tracked)
 $(BUILD_DIR)/vapor_test_x64: tests/host_test.asm | $(BUILD_DIR)
@@ -80,9 +89,30 @@ $(BUILD_DIR)/libvapor.a: $(HOST_C_OBJ)
 $(BUILD_DIR)/libvapor.so: $(HOST_C_OBJ)
 	$(CC) -shared -o $@ $<
 
-LIB_TARGETS := $(BUILD_DIR)/vapor_c_x64.o $(BUILD_DIR)/vapor_c_arm64.o $(BUILD_DIR)/libvapor.a
+$(BUILD_DIR)/gengar_c_x64.o: c_api/gengar_abi.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --emit obj --prune --target sysv_x64 --deps $(BUILD_DIR)/gengar_c_x64.d -o $@ $<
+	@if command -v nm >/dev/null 2>&1; then \
+		U=$$(nm -u $@ | wc -l); \
+		test "$$U" -eq 0 || { echo "FAIL: $@ has $$U undefined symbols"; nm -u $@; exit 1; }; \
+	fi
+
+$(BUILD_DIR)/gengar_c_arm64.o: c_api/gengar_abi.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --emit obj --prune --target aapcs64 --deps $(BUILD_DIR)/gengar_c_arm64.d -o $@ $<
+	@if command -v nm >/dev/null 2>&1; then \
+		U=$$(nm -u $@ | wc -l); \
+		test "$$U" -eq 0 || { echo "FAIL: $@ has $$U undefined symbols"; nm -u $@; exit 1; }; \
+	fi
+
+$(BUILD_DIR)/libgengar.a: $(HOST_GENGAR_C_OBJ)
+	$(AR) rcs $@ $<
+
+$(BUILD_DIR)/libgengar.so: $(HOST_GENGAR_C_OBJ)
+	$(CC) -shared -o $@ $<
+
+LIB_TARGETS := $(BUILD_DIR)/vapor_c_x64.o $(BUILD_DIR)/vapor_c_arm64.o $(BUILD_DIR)/libvapor.a \
+               $(BUILD_DIR)/gengar_c_x64.o $(BUILD_DIR)/gengar_c_arm64.o $(BUILD_DIR)/libgengar.a
 ifeq ($(HOST_OS),Linux)
-LIB_TARGETS += $(BUILD_DIR)/libvapor.so
+LIB_TARGETS += $(BUILD_DIR)/libvapor.so $(BUILD_DIR)/libgengar.so
 endif
 
 lib: $(LIB_TARGETS)
@@ -96,6 +126,20 @@ test-c: lib include/vapor.h tests/c_api_test.c
 	else \
 		echo "[SKIP] ELF64 C ABI link test requires Linux host"; \
 	fi
+
+test-gengar: lib include/gengar.h tests/gengar_m2_test.c
+	@if [ "$(HOST_OS)" = "Linux" ]; then \
+		$(CC) -fPIE -pie -std=c99 -O2 -Wall -Wextra -Werror -I include tests/gengar_m2_test.c $(BUILD_DIR)/libgengar.a -o $(BUILD_DIR)/gengar_m2_test_static && \
+		./$(BUILD_DIR)/gengar_m2_test_static && \
+		$(CC) -std=c99 -O2 -Wall -Wextra -Werror -I include tests/gengar_m2_test.c -L$(BUILD_DIR) -Wl,-rpath,$(abspath $(BUILD_DIR)) -lgengar -o $(BUILD_DIR)/gengar_m2_test_shared && \
+		./$(BUILD_DIR)/gengar_m2_test_shared; \
+	else \
+		echo "[SKIP] ELF64 Gengar C ABI test requires Linux host"; \
+	fi
+
+bench-m2: lib include/gengar.h tests/m2_bench.c
+	$(CC) -std=c99 -O2 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -I include tests/m2_bench.c $(BUILD_DIR)/libgengar.a $(BUILD_DIR)/libvapor.a -o $(BUILD_DIR)/m2_bench
+	./$(BUILD_DIR)/m2_bench
 
 # M0 golden baseline regression check
 test-baseline: lib include/vapor.h tests/m0_baseline_probe.c tests/baseline/m0_golden.json
@@ -130,7 +174,39 @@ $(BUILD_DIR)/vapor: $(if $(filter aapcs64,$(HOST_ABI)),$(BUILD_DIR)/vapor_arm64,
 	cp $< $@
 	@chmod +x $@
 
-cli: $(BUILD_DIR)/vapor $(BUILD_DIR)/vapor_x64 $(BUILD_DIR)/vapor_arm64
+$(BUILD_DIR)/gengar_x64: $(BUILD_DIR)/vapor_x64
+	cp $< $@
+	@chmod +x $@
+
+$(BUILD_DIR)/gengar_arm64: $(BUILD_DIR)/vapor_arm64
+	cp $< $@
+	@chmod +x $@
+
+$(BUILD_DIR)/gengar: $(BUILD_DIR)/vapor
+	cp $< $@
+	@chmod +x $@
+
+cli: $(BUILD_DIR)/vapor $(BUILD_DIR)/vapor_x64 $(BUILD_DIR)/vapor_arm64 $(BUILD_DIR)/gengar $(BUILD_DIR)/gengar_x64 $(BUILD_DIR)/gengar_arm64
+
+$(BUILD_DIR)/custom_timer_x64: examples/custom_timer_host.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target sysv_x64 --deps $(BUILD_DIR)/custom_timer_x64.d -o $@ $<
+	@chmod +x $@
+
+$(BUILD_DIR)/custom_timer_arm64: examples/custom_timer_host.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target aapcs64 --deps $(BUILD_DIR)/custom_timer_arm64.d -o $@ $<
+	@chmod +x $@
+
+test-examples: $(BUILD_DIR)/custom_timer_x64 $(BUILD_DIR)/custom_timer_arm64
+	@if [ "$(HOST_ABI)" = "aapcs64" ]; then \
+		A64="$$(./$(BUILD_DIR)/custom_timer_arm64)" && \
+		X64="$$($${QEMU_X64:-qemu-x86_64} ./$(BUILD_DIR)/custom_timer_x64)"; \
+	else \
+		X64="$$(./$(BUILD_DIR)/custom_timer_x64)" && \
+		A64="$$($${QEMU_A64:-qemu-aarch64} ./$(BUILD_DIR)/custom_timer_arm64)"; \
+	fi && \
+	printf '%s\n' "$$A64" && \
+	test "$$A64" = "$$X64" && \
+	echo "[PASS] custom_timer example cross-arch parity"
 
 test-cli: cli
 	./$(BUILD_DIR)/vapor moves >/dev/null

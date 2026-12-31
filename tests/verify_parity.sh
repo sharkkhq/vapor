@@ -80,6 +80,11 @@ if [ "$MODE" = "--cli" ] || [ "$MODE" = "--all" ]; then
     test "$K1" = "$K2" || { echo "FAIL: CLI shrink mismatch" >&2; exit 1; }
     echo "[PASS] CLI shrink parity (examples/sandstorm_recovery.toml)"
 
+    M1="$(run_bin "$RUN_X64" "$CLI_X64" migrate examples/sandstorm_recovery.toml --descriptive)"
+    M2="$(run_bin "$RUN_ARM64" "$CLI_A64" migrate examples/sandstorm_recovery.toml --descriptive)"
+    test "$M1" = "$M2" || { echo "FAIL: CLI migration mismatch" >&2; exit 1; }
+    echo "[PASS] CLI migration parity"
+
     # Verify against frozen M0 CLI golden JSON when present
     if [ -f "tests/baseline/m0_cli_golden.json" ] && command -v python3 >/dev/null 2>&1; then
         python3 - "$CLI_A64" "$RUN_ARM64" << 'PY'
