@@ -485,6 +485,10 @@ function finalize_exhaustive_claim(exp: *GengarExplorer)
 	allocations none
 	syscalls none
 	calls none
+	if exp.cfg.strategy == EXPLORE_STRAT_COV_GUIDED then
+		exp.stats.exhaustive_claim = 0
+		return
+	end
 	if exp.stats.stop_reason == EXPLORE_STOP_EXHAUSTED and
 		exp.stats.pruned_count == 0 and
 		exp.stats.unexplored_frontier == 0 and
@@ -600,33 +604,31 @@ function visited_contains_or_add(exp: *GengarExplorer, ev: *const GengarStateEvi
 	return false
 end
 
-function corpus_contains_duplicate(exp: *const GengarExplorer, cand: *const GengarCorpusEntry): bool
-	allocations none
-	syscalls none
-	local i: u32 = 0
-	while i < exp.corpus_len do
-		local cur: *const GengarCorpusEntry = &exp.corpus[i]
-		// Deduplicate strictly by BOTH failure identity AND comparable state evidence
-		// (never treating a hash collision as state equivalence!)
-		if explore_fail_id_eq(cur, cand) and explore_evidence_eq(&cur.evidence, &cand.evidence) then
-			return true
-		end
-		i += 1
-	end
-	return false
-end
-
 function corpus_try_retain(exp: *GengarExplorer, cand: *const GengarCorpusEntry): bool
 	allocations none
 	syscalls none
 	if (exp.corpus as u64) == 0 or exp.corpus_cap == 0 then
+		exp.truncated = 1
 		return false
 	end
-	if corpus_contains_duplicate(exp, cand) then
-		exp.stats.dedup_dropped += 1
-		return false
+	local i: u32 = 0
+	while i < exp.corpus_len do
+		local cur: *GengarCorpusEntry = &exp.corpus[i]
+		// Deduplicate strictly by BOTH failure identity AND comparable state evidence
+		// (never treating a hash collision as state equivalence!).
+		// Keep the canonical representative so worker merge order never affects results.
+		if explore_fail_id_eq(cur, cand) and explore_evidence_eq(&cur.evidence, &cand.evidence) then
+			if corpus_less(cand, cur) then
+				smem.copy(cur as *u8, cand as *const u8, sizeof(GengarCorpusEntry))
+			end
+			exp.stats.dedup_dropped += 1
+			return false
+		end
+		i += 1
 	end
 	if exp.corpus_len >= exp.corpus_cap then
+		// Honestly mark truncated so exhaustive_claim is never falsely asserted when findings are dropped
+		exp.truncated = 1
 		return false
 	end
 	smem.copy(&exp.corpus[exp.corpus_len] as *u8, cand as *const u8, sizeof(GengarCorpusEntry))
@@ -843,6 +845,7 @@ export function explore_merge_results(dst: *GengarExplorer, src: *const GengarEx
 	dst.stats.failures_divergent += src.stats.failures_divergent
 	dst.stats.pruned_count += src.stats.pruned_count
 	dst.stats.unexplored_frontier += src.stats.unexplored_frontier
+	dst.stats.dedup_dropped += src.stats.dedup_dropped
 	dst.stats.virtual_time_ns += src.stats.virtual_time_ns
 	if src.stats.max_depth_reached > dst.stats.max_depth_reached then
 		dst.stats.max_depth_reached = src.stats.max_depth_reached
@@ -852,6 +855,9 @@ export function explore_merge_results(dst: *GengarExplorer, src: *const GengarEx
 	end
 	if src.stats.exhaustive_claim == 0 then
 		dst.stats.exhaustive_claim = 0
+	end
+	if src.stats.stop_reason ~= EXPLORE_STOP_RUNNING and src.stats.stop_reason ~= EXPLORE_STOP_EXHAUSTED then
+		dst.stats.stop_reason = src.stats.stop_reason
 	end
 
 	if (dst.cov as u64) ~= 0 and (src.cov as u64) ~= 0 then
@@ -866,6 +872,9 @@ export function explore_merge_results(dst: *GengarExplorer, src: *const GengarEx
 	while i < src.corpus_len do
 		corpus_try_retain(dst, &src.corpus[i])
 		i += 1
+	end
+	if dst.truncated ~= 0 then
+		dst.stats.exhaustive_claim = 0
 	end
 	explore_sort_corpus(dst)
 	return vt.VAPOR_OK
@@ -1032,7 +1041,7 @@ export function explore_state_save(
 	put_le32(out_buf, 120, exp.stats.max_depth_reached)
 	put_le32(out_buf, 124, exp.stats.stop_reason)
 	put_le32(out_buf, 128, exp.stats.dedup_dropped)
-	put_le32(out_buf, 132, exp.truncated | (exp.seeded << 1))
+	put_le32(out_buf, 132, (exp.truncated & 1) | ((exp.seeded & 1) << 1) | ((exp.cfg.flags & 0x3FFFFFFF) << 2))
 	put_le64(out_buf, 136, exp.rng.s0)
 	put_le64(out_buf, 144, exp.rng.s1)
 	put_le64(out_buf, 152, exp.rng.s2)
@@ -1115,6 +1124,21 @@ export function explore_state_load(
 	local vlen: u32 = get_le32(data, 200)
 	local cov_sz: usize = get_le32(data, 204) as usize
 
+	// Guard against multiplication overflow and invalid header enums BEFORE mutating exp
+	if flen > 0x00FFFFFF or clen > 0x00FFFFFF or vlen > 0x00FFFFFF or cov_sz > 0x10000000 then
+		return vt.GENGAR_ERR_CORRUPT
+	end
+	local l_strat: u32 = get_le32(data, 8)
+	local l_prune: u32 = get_le32(data, 12)
+	local l_wid: u32 = get_le32(data, 20)
+	local l_wc: u32 = get_le32(data, 24)
+	if l_strat < EXPLORE_STRAT_SEED_SWEEP or l_strat > EXPLORE_STRAT_COV_GUIDED then
+		return vt.GENGAR_ERR_CORRUPT
+	end
+	if l_prune > EXPLORE_PRUNE_EXACT_EVIDENCE or l_wc == 0 or l_wid >= l_wc then
+		return vt.GENGAR_ERR_CORRUPT
+	end
+
 	local expected_len: usize = EXPLORE_HDR_SIZE +
 		(flen as usize) * 96 +
 		(clen as usize) * 160 +
@@ -1143,22 +1167,46 @@ export function explore_state_load(
 		return vt.GENGAR_ERR_INCOMPATIBLE
 	end
 
-	// Restore coverage first (it validates before mutating itself)
+	// Validate all frontier & corpus path_len bounds BEFORE mutating exp
+	local vpos: usize = EXPLORE_HDR_SIZE
+	local vi: u32 = 0
+	while vi < flen do
+		if get_le32(data, vpos + 28) > EXPLORE_MAX_PATH then
+			return vt.GENGAR_ERR_CORRUPT
+		end
+		vpos += 96
+		vi += 1
+	end
+	vi = 0
+	while vi < clen do
+		if get_le32(data, vpos + 88) > EXPLORE_MAX_PATH then
+			return vt.GENGAR_ERR_CORRUPT
+		end
+		vpos += 160
+		vi += 1
+	end
+
+	// Restore coverage first (it validates before mutating itself; reset if cov_sz == 0)
 	local cov_off: usize = EXPLORE_HDR_SIZE + (flen as usize) * 96 + (clen as usize) * 160 + (vlen as usize) * 48
 	if cov_sz > 0 then
 		local crc: i32 = vcov.cov_v2_deserialize(exp.cov, &data[cov_off], cov_sz)
 		if crc ~= vt.VAPOR_OK then
 			return crc
 		end
+	elseif (exp.cov as u64) ~= 0 then
+		vcov.cov_v2_reset(exp.cov)
 	end
 
 	// Restore config, stats, rng, cursors
-	exp.cfg.strategy = get_le32(data, 8)
-	exp.cfg.prune_mode = get_le32(data, 12)
+	exp.cfg.strategy = l_strat
+	exp.cfg.prune_mode = l_prune
 	exp.cfg.stop_on_first_fail = get_le32(data, 16)
-	exp.cfg.worker_id = get_le32(data, 20)
-	exp.cfg.worker_count = get_le32(data, 24)
+	exp.cfg.worker_id = l_wid
+	exp.cfg.worker_count = l_wc
 	exp.cfg.max_depth = get_le32(data, 28)
+	if exp.cfg.max_depth > EXPLORE_MAX_PATH then
+		exp.cfg.max_depth = EXPLORE_MAX_PATH
+	end
 	exp.cfg.max_executions = get_le64(data, 32)
 	exp.cfg.max_frontier_bytes = get_le64(data, 40)
 	exp.cfg.max_virtual_time_ns = get_le64(data, 48)
@@ -1178,6 +1226,7 @@ export function explore_state_load(
 	local flags_word: u32 = get_le32(data, 132)
 	exp.truncated = flags_word & 1
 	exp.seeded = (flags_word >> 1) & 1
+	exp.cfg.flags = (flags_word >> 2) & 0x3FFFFFFF
 
 	exp.rng.s0 = get_le64(data, 136)
 	exp.rng.s1 = get_le64(data, 144)

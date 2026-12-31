@@ -2150,6 +2150,8 @@ function cmd_check(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 
 	local cfg: vscn.VaporScenarioConfig
 	local meta: vscn.GengarScenarioMeta
+	smem.zero(&cfg as *u8, sizeof(vscn.VaporScenarioConfig))
+	smem.zero(&meta as *u8, sizeof(vscn.GengarScenarioMeta))
 	local prc: i32 = vscn.scenario_parse_toml_v2(&ws.toml_in[0] as *const u8, nread as usize, &cfg, &meta, &ws.moves_in[0], MAX_MOVES)
 	local errs: u32 = 0
 	if prc ~= vt.VAPOR_OK then
@@ -2172,7 +2174,7 @@ function cmd_check(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 			if mv.intensity_pct > 100 then
 				errs += 1
 			end
-			if mv.cap_id > MAX_CAPS then
+			if mv.cap_id >= vt.GENGAR_CAP_ID_RESERVED_MIN then
 				errs += 1
 			end
 			if mv.target_node ~= vt.NODE_ALL and mv.target_node >= CLK_NODES then
@@ -2342,10 +2344,30 @@ function write_bank_ggr_artifact(
 	path: *const u8,
 	entry: *const vexp.GengarCorpusEntry
 ): bool
+	local seq: [16]u32
+	local seq_len: u32 = entry.path_len
+	if seq_len == 0 then
+		// Sweep / cov-guided entry: reconstruct the exact 6-step schedule derived from entry.seed
+		local r: vt.VaporRng
+		vt.rng_seed(&r, entry.seed)
+		local j: u32 = 0
+		while j < 6 do
+			seq[j] = (vt.rng_next_u64(&r) & 1) as u32
+			j += 1
+		end
+		seq_len = 6
+	else
+		local j: u32 = 0
+		while j < seq_len and j < 16 do
+			seq[j] = entry.choices[j]
+			j += 1
+		end
+	end
+
 	local rec: vrep.GgrRecorder
 	vrep.ggr_recorder_init(&rec, &ws.ggr_recs[0], 512)
 	local k: u32 = 0
-	while k < entry.path_len and k < 16 do
+	while k < seq_len and k < 16 do
 		vrep.ggr_recorder_emit(
 			&rec,
 			(k as u64) * 1000000,
@@ -2354,7 +2376,7 @@ function write_bank_ggr_artifact(
 			3001,
 			vt.NODE_ALL,
 			4,
-			entry.choices[k] as i32,
+			seq[k] as i32,
 			k as u64,
 			0,
 			entry.evidence.snap_hash
@@ -2423,10 +2445,28 @@ function write_bank_toml_repro(
 	ob_cstr(&ob, ", fail_inv = ")
 	ob_u64(&ob, entry.fail_inv_code as u64)
 	ob_cstr(&ob, ", choices = [")
+	local seq: [16]u32
+	local seq_len: u32 = entry.path_len
+	if seq_len == 0 then
+		local r: vt.VaporRng
+		vt.rng_seed(&r, entry.seed)
+		local j: u32 = 0
+		while j < 6 do
+			seq[j] = (vt.rng_next_u64(&r) & 1) as u32
+			j += 1
+		end
+		seq_len = 6
+	else
+		local j: u32 = 0
+		while j < seq_len and j < 16 do
+			seq[j] = entry.choices[j]
+			j += 1
+		end
+	end
 	local k: u32 = 0
-	while k < entry.path_len and k < 16 do
+	while k < seq_len and k < 16 do
 		if k > 0 then ob_cstr(&ob, ", ") end
-		ob_u64(&ob, entry.choices[k] as u64)
+		ob_u64(&ob, seq[k] as u64)
 		k += 1
 	end
 	ob_cstr(&ob, "]\n")
@@ -2474,7 +2514,7 @@ function cmd_explore(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 			if i + 1 >= argc then write_err_cstr("gengar explore: --budget requires integer\n") return 2 end
 			i += 1
 			local v, ok = parse_u64_cstr(argv[i])
-			if not ok or v == 0 then write_err_cstr("gengar explore: invalid --budget\n") return 2 end
+			if not ok or v == 0 or v > 0xFFFFFFFF then write_err_cstr("gengar explore: invalid --budget\n") return 2 end
 			budget = v
 		elseif cstr_eq(arg, "--depth") then
 			if i + 1 >= argc then write_err_cstr("gengar explore: --depth requires integer\n") return 2 end
@@ -2514,6 +2554,11 @@ function cmd_explore(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 		i += 1
 	end
 
+	if workers > 1 and (state_path as u64) ~= 0 then
+		write_err_cstr("gengar explore: --state persistence is currently supported with --workers 1 only\n")
+		return 2
+	end
+
 	init_cli_cov(&ws.exp_cov, &ws.exp_sbits[0], &ws.exp_tbits[0], &ws.exp_obits[0], &ws.exp_ibits[0])
 	local ecfg: vexp.GengarExploreConfig
 	smem.zero(&ecfg as *u8, sizeof(vexp.GengarExploreConfig))
@@ -2527,6 +2572,7 @@ function cmd_explore(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 	ecfg.base_seed = seed
 	ecfg.branch_factor = 2
 	ecfg.total_work = budget as u32
+	ecfg.flags = bank_mode & 3
 
 	vexp.explore_init(&ws.exp_main, &ecfg, &ws.exp_front[0], 512, &ws.exp_corp[0], 256)
 	vexp.explore_attach_cov(&ws.exp_main, &ws.exp_cov)
@@ -2541,9 +2587,17 @@ function cmd_explore(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 					write_err_cstr("gengar explore: failed to load --state\n")
 					return 1
 				end
-				// Extend budget for resumed run if caller passed a higher --budget
+				if (ws.exp_main.cfg.flags & 3) ~= (bank_mode & 3) then
+					write_err_cstr("gengar explore: --state model mismatch\n")
+					return 1
+				end
+				// Extend budget (and sweep work_end) for resumed run if caller passed a higher --budget
 				if budget > ws.exp_main.cfg.max_executions then
 					ws.exp_main.cfg.max_executions = budget
+					if ws.exp_main.cfg.strategy == vexp.EXPLORE_STRAT_SEED_SWEEP or ws.exp_main.cfg.strategy == vexp.EXPLORE_STRAT_COV_GUIDED then
+						ws.exp_main.cfg.total_work = budget as u32
+						ws.exp_main.work_end = budget
+					end
 					ws.exp_main.stats.stop_reason = vexp.EXPLORE_STOP_RUNNING
 				end
 			end
@@ -2552,8 +2606,10 @@ function cmd_explore(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 		vexp.explore_sort_corpus(&ws.exp_main)
 		if (state_path as u64) ~= 0 then
 			local sw: usize = 0
-			if vexp.explore_state_save(&ws.exp_main, &ws.ggr_buf2[0], 65536, &sw) == vt.VAPOR_OK then
-				hio.write_file(state_path, &ws.ggr_buf2[0] as *const u8, sw)
+			if vexp.explore_state_save(&ws.exp_main, &ws.ggr_buf2[0], 65536, &sw) ~= vt.VAPOR_OK or
+				hio.write_file(state_path, &ws.ggr_buf2[0] as *const u8, sw) < 0 then
+				write_err_cstr("gengar explore: failed to save --state\n")
+				return 1
 			end
 		end
 	else
@@ -2572,10 +2628,12 @@ function cmd_explore(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 			vexp.explore_merge_results(&ws.exp_main, &ws.exp_worker)
 			wid += 1
 		end
-		if ws.exp_main.stats.unexplored_frontier == 0 and ws.exp_main.truncated == 0 then
+		if ws.exp_main.stats.exhaustive_claim ~= 0 and ws.exp_main.stats.unexplored_frontier == 0 and ws.exp_main.truncated == 0 then
 			ws.exp_main.stats.stop_reason = vexp.EXPLORE_STOP_EXHAUSTED
 		else
-			ws.exp_main.stats.stop_reason = vexp.EXPLORE_STOP_WORK_LIMIT
+			if ws.exp_main.stats.stop_reason == vexp.EXPLORE_STOP_RUNNING or ws.exp_main.stats.stop_reason == vexp.EXPLORE_STOP_EXHAUSTED then
+				ws.exp_main.stats.stop_reason = vexp.EXPLORE_STOP_WORK_LIMIT
+			end
 			ws.exp_main.stats.exhaustive_claim = 0
 		end
 	end
@@ -2608,10 +2666,16 @@ function cmd_explore(ws: *CliWorkspace, argc: u64, argv: **const u8): i32
 	if first_fail_idx >= 0 then
 		local fe: *const vexp.GengarCorpusEntry = &ws.exp_main.corpus[first_fail_idx as usize]
 		if (out_ggr_path as u64) ~= 0 then
-			write_bank_ggr_artifact(ws, out_ggr_path, fe)
+			if not write_bank_ggr_artifact(ws, out_ggr_path, fe) then
+				write_err_cstr("gengar explore: failed to write --out-ggr\n")
+				return 1
+			end
 		end
 		if (out_toml_path as u64) ~= 0 then
-			write_bank_toml_repro(ws, out_toml_path, bank_mode, fe)
+			if not write_bank_toml_repro(ws, out_toml_path, bank_mode, fe) then
+				write_err_cstr("gengar explore: failed to write --out-toml\n")
+				return 1
+			end
 		end
 	end
 
