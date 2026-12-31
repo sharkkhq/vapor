@@ -1,0 +1,95 @@
+// tests/ruby_exe1_service_test.hydro — Pinned Ruby OS EXE1 Service Harness Integration Test
+// Exercises a self-contained deterministic EXE1-style service (IPC frame dispatch + durable journal
+// flush + cooperative task yield under Gengar M3/M5 simulated services) so downstream integration
+// verification works both standalone and when paired with a Ruby OS EXE1 workspace.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/storage_v2.hydro" as sto2
+import "src/clock_v2.hydro" as clk2
+import "src/scheduler.hydro" as sched
+import "src/choice.hydro" as vch
+
+export const EXE1_MAGIC: u32 = 0x31455845 // "EXE1"
+
+region text
+
+function hex_digit(v: u8): u8
+	allocations none
+	syscalls none
+	calls none
+	if v < 10 then
+		return 48 + v
+	end
+	return 65 + (v - 10)
+end
+
+export function ruby_exe1_harness_run(out_hex16: *u8): i32
+	allocations none
+	syscalls none
+
+	// 1. Simulated EXE1 durable journal over StorageV2
+	local sto: sto2.GengarStorageV2
+	local entries: [16]sto2.GengarStorageV2Entry
+	sto2.storage_v2_init(&sto, &entries[0], 16)
+
+	local wrote: u32 = 0
+	local frame_val: u64 = 0x4558453152554259 // "EXE1RUBY"
+	if sto2.storage_v2_write(&sto, 0, 1, frame_val, 16, 1000, &wrote) ~= vt.VAPOR_OK or wrote ~= 16 then
+		return 1
+	end
+	if sto2.storage_v2_sync(&sto, 0, 2000) ~= vt.VAPOR_OK then
+		return 2
+	end
+	// Simulated power loss + recovery: durable EXE1 frame must survive intact
+	sto2.storage_v2_on_node_crash(&sto, 0, 3000)
+	sto2.storage_v2_on_node_restart(&sto, 0, 3500)
+	local rval: u64 = 0
+	local rlen: u32 = 0
+	if sto2.storage_v2_read(&sto, 0, 1, 4000, &rval, &rlen) ~= vt.VAPOR_OK or rlen ~= 16 or rval ~= frame_val then
+		return 3
+	end
+
+	// 2. Simulated EXE1 cooperative service tasks + deterministic choice-point enumeration
+	local sc: sched.GengarScheduler
+	local tasks: [8]sched.GengarTask
+	sched.sched_init(&sc, &tasks[0], 8, 50)
+	if sched.sched_spawn(&sc, 10, 0, 1, 0) ~= vt.VAPOR_OK then return 5 end
+	if sched.sched_spawn(&sc, 20, 0, 1, 0) ~= vt.VAPOR_OK then return 6 end
+
+	local cp: vch.GengarChoicePoint
+	if vch.choice_enum_tasks(&sc, 1, 2000, &cp) ~= vt.VAPOR_OK or cp.count ~= 2 then
+		return 7
+	end
+	// Stable identity ordering: task 10 < task 20 at equal priority
+	if cp.options[0].option_id ~= 10 or cp.options[1].option_id ~= 20 then
+		return 8
+	end
+
+	// 3. Simulated ClockV2 monotonic timer
+	local clk: clk2.GengarClockV2
+	local cnodes: [2]clk2.GengarClockV2Node
+	local timers: [4]clk2.GengarClockTimer
+	clk2.clock_v2_init(&clk, &cnodes[0], 2, &timers[0], 4)
+	if clk2.clock_v2_timer_set(&clk, 0, 1, clk2.CLK_DOMAIN_MONO, 5000000, 0xCAFE) ~= vt.VAPOR_OK then
+		return 9
+	end
+	local wake: u64 = clk2.clock_v2_next_wakeup_ns(&clk)
+	if wake ~= 5000000 then
+		return 10
+	end
+
+	local h: u64 = vt.hash_mix_u64(sto2.storage_v2_snap_hash(&sto), wake)
+	h = vt.hash_mix_u64(h, cp.options[0].option_id | (cp.options[1].option_id << 32))
+	local k: usize = 0
+	while k < 16 do
+		local shift: u64 = ((15 - k) * 4) as u64
+		out_hex16[k] = hex_digit(((h >> shift) & 0xF) as u8)
+		k += 1
+	end
+	return 0
+end
+
+end

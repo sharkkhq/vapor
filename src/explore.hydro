@@ -510,6 +510,25 @@ export function explore_next_item(exp: *GengarExplorer, out_item: *GengarFrontie
 		end
 	end
 
+	// Check if finite space is already completely exhausted before declaring a work/vtime limit
+	local has_more: bool = exp.frontier_len > 0
+	if not has_more and (exp.cfg.strategy == EXPLORE_STRAT_SEED_SWEEP or exp.cfg.strategy == EXPLORE_STRAT_COV_GUIDED) then
+		if exp.next_work_idx < exp.work_end then
+			has_more = true
+		end
+	end
+	if not has_more then
+		if exp.stats.stop_reason == EXPLORE_STOP_RUNNING then
+			if exp.truncated ~= 0 then
+				exp.stats.stop_reason = EXPLORE_STOP_MEM_LIMIT
+			else
+				exp.stats.stop_reason = EXPLORE_STOP_EXHAUSTED
+			end
+		end
+		finalize_exhaustive_claim(exp)
+		return EXPLORE_DONE
+	end
+
 	// Check caller-selected limits before vending next work item
 	if exp.cfg.stop_on_first_fail ~= 0 and exp.stats.failures_found > 0 then
 		exp.stats.stop_reason = EXPLORE_STOP_FIRST_FAIL

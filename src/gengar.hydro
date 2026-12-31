@@ -18,7 +18,7 @@ export import "invariants.hydro" as invariants
 export import "process.hydro" as process
 export import "net_v2.hydro" as net_v2
 export import "storage_v2.hydro" as storage_v2
-export import "fs.hydro" as fs
+export import "fs.hydro" as vfs
 export import "clock_v2.hydro" as clock_v2
 export import "scheduler.hydro" as scheduler
 export import "resources.hydro" as resources

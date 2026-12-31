@@ -1,0 +1,109 @@
+// examples/hydro_pkg_example.hydro — Gengar Hydro 2.0 Package Consumer Example
+// Imports the unified src/gengar.hydro facade and runs a deterministic multi-episode
+// exploration + coverage v2 + scenario generation pass.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/gengar.hydro" as gengar
+
+region text
+
+function hex_digit(v: u8): u8
+	allocations none
+	syscalls none
+	calls none
+	if v < 10 then
+		return 48 + v
+	end
+	return 65 + (v - 10)
+end
+
+export function hydro_pkg_demo(out_hex16: *u8): i32
+	allocations none
+	syscalls none
+
+	// 1. Generate a valid v2 scenario from catalog metadata via gengar.choice
+	local gcfg: gengar.choice.GengarGenConfig
+	smem.zero(&gcfg as *u8, sizeof(gengar.choice.GengarGenConfig))
+	gcfg.seed = 0x504B474D35000001
+	gcfg.step_dt_ns = 1000000
+	gcfg.app_input_seed = 777
+	gcfg.node_count = 4
+	gcfg.max_steps = 40
+	gcfg.cap_mask = (1 << gengar.types.CAP_KIND_NET) | (1 << gengar.types.CAP_KIND_STORAGE) | (1 << gengar.types.CAP_KIND_CLOCK)
+	gcfg.min_moves = 3
+	gcfg.max_moves = 6
+
+	local scn: gengar.choice.GengarGenScenario
+	local moves: [8]gengar.types.VaporMove
+	local gres: gengar.choice.GengarGenResult
+	if gengar.choice.gen_scenario(&gcfg, &scn, &moves[0], 8, &gres) ~= gengar.types.VAPOR_OK then
+		return 1
+	end
+	if gengar.choice.gen_validate_scenario(&scn, &moves[0], gres.move_count, gcfg.cap_mask) ~= gengar.types.VAPOR_OK then
+		return 2
+	end
+
+	// 2. Initialize Coverage v2 + Explorer via gengar.coverage & gengar.explore
+	local sbits: [16]u64
+	local tbits: [16]u64
+	local obits: [16]u64
+	local ibits: [16]u64
+	local cov: gengar.coverage.GengarCoverageV2
+	local ccfg: gengar.coverage.GengarCovV2Config
+	ccfg.state_bits = &sbits[0]
+	ccfg.trans_bits = &tbits[0]
+	ccfg.op_bits = &obits[0]
+	ccfg.inv_bits = &ibits[0]
+	ccfg.state_words = 16
+	ccfg.trans_words = 16
+	ccfg.op_words = 16
+	ccfg.inv_words = 16
+	if gengar.coverage.cov_v2_init(&cov, &ccfg) ~= gengar.types.VAPOR_OK then
+		return 3
+	end
+
+	local frontier: [32]gengar.explore.GengarFrontierItem
+	local corpus: [32]gengar.explore.GengarCorpusEntry
+	local exp: gengar.explore.GengarExplorer
+	local ecfg: gengar.explore.GengarExploreConfig
+	smem.zero(&ecfg as *u8, sizeof(gengar.explore.GengarExploreConfig))
+	ecfg.strategy = gengar.explore.EXPLORE_STRAT_SEED_SWEEP
+	ecfg.worker_count = 1
+	ecfg.max_executions = 8
+	ecfg.total_work = 8
+	ecfg.base_seed = gcfg.seed
+
+	if gengar.explore.explore_init(&exp, &ecfg, &frontier[0], 32, &corpus[0], 32) ~= gengar.types.VAPOR_OK then
+		return 4
+	end
+	gengar.explore.explore_attach_cov(&exp, &cov)
+
+	local item: gengar.explore.GengarFrontierItem
+	local ev: gengar.explore.GengarExploreEvalOut
+	while gengar.explore.explore_next_item(&exp, &item) == gengar.explore.EXPLORE_NEXT_ITEM do
+		smem.zero(&ev as *u8, sizeof(gengar.explore.GengarExploreEvalOut))
+		ev.passed = 1
+		ev.evidence.step = 10
+		ev.evidence.live_nodes = 4
+		ev.evidence.virtual_time_ns = 10000000
+		ev.evidence.snap_hash = gengar.types.hash_mix_u64(item.seed, gres.move_count as u64)
+		gengar.explore.explore_report_result(&exp, &item, &ev)
+	end
+
+	if exp.stats.executions ~= 8 or exp.stats.exhaustive_claim ~= 1 then
+		return 5
+	end
+
+	local h: u64 = gengar.types.hash_mix_u64(exp.stats.cov_digest, scn.seed)
+	local i: usize = 0
+	while i < 16 do
+		local shift: u64 = ((15 - i) * 4) as u64
+		out_hex16[i] = hex_digit(((h >> shift) & 0xF) as u8)
+		i += 1
+	end
+	return 0
+end
+
+end
