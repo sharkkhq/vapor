@@ -39,9 +39,9 @@ DEPFILES := \
 	$(BUILD_DIR)/vapor_smoke_x64.d \
 	$(BUILD_DIR)/vapor_smoke_arm64.d
 
-.PHONY: all check test lib test-c test-gengar test-m3 cli test-cli test-examples test-baseline test-multiwire exe bench bench-m2 bench-m3 clean
+.PHONY: all check test lib test-c test-gengar test-m3 test-m4 cli test-cli test-examples test-baseline test-multiwire exe bench bench-m2 bench-m3 clean
 
-all: check test lib test-c test-gengar test-m3 cli test-cli test-examples test-baseline test-multiwire exe
+all: check test lib test-c test-gengar test-m3 test-m4 cli test-cli test-examples test-baseline test-multiwire exe
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -147,6 +147,17 @@ test-m3: lib include/gengar.h tests/gengar_m3_test.c
 		./$(BUILD_DIR)/gengar_m3_test_shared; \
 	else \
 		echo "[SKIP] ELF64 Gengar M3 C ABI test requires Linux host"; \
+	fi
+
+test-m4: lib cli include/gengar.h tests/gengar_m4_test.c tests/verify_m4_parity.sh
+	@if [ "$(HOST_OS)" = "Linux" ]; then \
+		$(CC) -fPIE -pie -std=c11 -O2 -Wall -Wextra -Werror -I include tests/gengar_m4_test.c $(BUILD_DIR)/libgengar.a -o $(BUILD_DIR)/gengar_m4_test_static && \
+		./$(BUILD_DIR)/gengar_m4_test_static && \
+		$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I include tests/gengar_m4_test.c -L$(BUILD_DIR) -Wl,-rpath,$(abspath $(BUILD_DIR)) -lgengar -o $(BUILD_DIR)/gengar_m4_test_shared && \
+		./$(BUILD_DIR)/gengar_m4_test_shared && \
+		bash ./tests/verify_m4_parity.sh $(BUILD_DIR); \
+	else \
+		echo "[SKIP] ELF64 Gengar M4 C ABI test requires Linux host"; \
 	fi
 
 bench-m3: lib include/gengar.h tests/m3_bench.c

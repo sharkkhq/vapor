@@ -670,7 +670,9 @@ function proc_section(c: *Codec, p: *vp.GengarProcess)
 		local nc: u32 = capacity(c, p.node_cap); local lc: u32 = capacity(c, p.listener_cap)
 		layout(c, p as *u8, "xxxxpp4444888", 13)
 		for i in 0 ..< nc do layout(c, &p.nodes[i] as *u8, "44888888", 8) end
-		for i in 0 ..< p.listener_count do
+		local lcnt: u32 = u32_io(c, p.listener_count)
+		if lcnt > lc then c.rc = vt.GENGAR_ERR_CORRUPT; return end
+		for i in 0 ..< lcnt do
 			local idx: u32 = i
 			if c.mode == LOAD or c.mode == VALID then
 				if not space(c, 4) then return end
@@ -692,7 +694,9 @@ function net_section(c: *Codec, n: *vn.GengarNetV2)
 	if yes and ptr(n as *u8) then
 		local lc: u32 = capacity(c, n.link_cap); local pc: u32 = capacity(c, n.pkt_cap); local bc: u32 = capacity(c, n.payload_cap)
 		layout(c, n as *u8, "xxxxxxxp4444444448888888888", 27)
-		for i in 0 ..< n.link_count do layout(c, &n.links[i] as *u8, "444444448888", 12) end
+		local lcnt: u32 = u32_io(c, n.link_count)
+		if lcnt > lc then c.rc = vt.GENGAR_ERR_CORRUPT; return end
+		for i in 0 ..< lcnt do layout(c, &n.links[i] as *u8, "444444448888", 12) end
 		for i in 0 ..< pc do layout(c, &n.pkts[i] as *u8, "888844444p", 10) end
 		local used: u32 = u32_io(c, n.payload_used)
 		if c.mode == LOAD then n.payload_used = used end
@@ -711,7 +715,9 @@ function storage_section(c: *Codec, s: *vst.GengarStorageV2)
 	if yes and ptr(s as *u8) then
 		local ec: u32 = capacity(c, s.entry_cap)
 		layout(c, s as *u8, "xxxp444444488888888", 19)
-		for i in 0 ..< s.entry_count do layout(c, &s.entries[i] as *u8, "4488844448", 10) end
+		local ecnt: u32 = u32_io(c, s.entry_count)
+		if ecnt > ec then c.rc = vt.GENGAR_ERR_CORRUPT; return end
+		for i in 0 ..< ecnt do layout(c, &s.entries[i] as *u8, "4488844448", 10) end
 	end
 	end_section(c, st)
 end
@@ -725,9 +731,9 @@ function clock_section(c: *Codec, x: *vc.GengarClockV2)
 	if yes and ptr(x as *u8) then
 		local nc: u32 = capacity(c, x.node_cap); local tc: u32 = capacity(c, x.timer_cap)
 		layout(c, x as *u8, "xxxx8pp44", 9)
-		for i in 0 ..< nc do layout(c, &x.nodes[i] as *u8, "88888844pp", 10) end
+		for i in 0 ..< nc do layout(c, &x.nodes[i] as *u8, "888888444p", 10) end
 		for i in 0 ..< tc do
-			layout(c, &x.timers[i] as *u8, "444484p", 7)
+			layout(c, &x.timers[i] as *u8, "444484p8", 8)
 		end
 	end
 	end_section(c, st)
@@ -742,7 +748,9 @@ function hook_section(c: *Codec, h: *vh.GengarHookRegistry)
 	if yes and ptr(h as *u8) then
 		local hc: u32 = capacity(c, h.hook_cap); local pc: u32 = capacity(c, h.policy_cap)
 		layout(c, h as *u8, "xxxp444p44444p8888", 19)
-		for i in 0 ..< h.hook_count do
+		local hcnt: u32 = u32_io(c, h.hook_count)
+		if hcnt > hc then c.rc = vt.GENGAR_ERR_CORRUPT; return end
+		for i in 0 ..< hcnt do
 			local idx: u32 = i
 			if c.mode == LOAD or c.mode == VALID then
 				if not space(c, 4) then return end
@@ -751,14 +759,10 @@ function hook_section(c: *Codec, h: *vh.GengarHookRegistry)
 			end
 			layout(c, &h.hooks[idx] as *u8, "4444444pxx8888", 14)
 		end
-		for i in 0 ..< h.policy_count do
-			local idx: u32 = i
-			if c.mode == LOAD or c.mode == VALID then
-				if not space(c, 4) then return end
-				idx = find_policy(h, get32(at(c, c.pos)))
-				if idx == 0xFFFFFFFF then c.rc = vt.GENGAR_ERR_INCOMPATIBLE; return end
-			end
-			layout(c, &h.policies[idx] as *u8, "44444444444444444444p88888", 26)
+		local pcnt: u32 = u32_io(c, h.policy_count)
+		if pcnt > pc then c.rc = vt.GENGAR_ERR_CORRUPT; return end
+		for i in 0 ..< pcnt do
+			layout(c, &h.policies[i] as *u8, "44444444444444444444p88888", 26)
 		end
 	end
 	end_section(c, st)
@@ -831,7 +835,9 @@ function inv_section(c: *Codec, x: *vi.GengarInvTracker)
 	if yes and ptr(x as *u8) then
 		local wc: u32 = capacity(c, x.watch_cap)
 		layout(c, x as *u8, "xxp4444444888", 13)
-		for i in 0 ..< x.watch_count do layout(c, &x.watches[i] as *u8, "44448844", 8) end
+		local wcnt: u32 = u32_io(c, x.watch_count)
+		if wcnt > wc then c.rc = vt.GENGAR_ERR_CORRUPT; return end
+		for i in 0 ..< wcnt do layout(c, &x.watches[i] as *u8, "44448844", 8) end
 	end
 	end_section(c, st)
 end

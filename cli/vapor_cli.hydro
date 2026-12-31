@@ -1051,7 +1051,7 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 
 		if res.passed == 0 then
 			if (record_ggr_path as u64) ~= 0 then
-				local wrc: i32 = save_ref_ggr_artifact(ws, &cfg, cur_seed, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, &res, record_ggr_path)
+				local wrc: i32 = save_ref_ggr_artifact(ws, &cfg, cur_seed, &ws.toml_in[0] as *const u8, nread as u32, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, &res, record_ggr_path)
 				if wrc ~= vt.VAPOR_OK then
 					write_err_cstr("vapor run: failed to write .ggr artifact\n")
 					return 1
@@ -1081,7 +1081,7 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 		end
 		passed_seeds += 1
 		if si == 0 and (record_ggr_path as u64) ~= 0 then
-			local wrc: i32 = save_ref_ggr_artifact(ws, &cfg, cur_seed, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, &res, record_ggr_path)
+			local wrc: i32 = save_ref_ggr_artifact(ws, &cfg, cur_seed, &ws.toml_in[0] as *const u8, nread as u32, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, &res, record_ggr_path)
 			if wrc ~= vt.VAPOR_OK then
 				write_err_cstr("vapor run: failed to write .ggr artifact\n")
 				return 1
@@ -1665,25 +1665,14 @@ function save_ref_ggr_artifact(
 	ws: *CliWorkspace,
 	cfg: *const vscn.VaporScenarioConfig,
 	cur_seed: u64,
+	scenario_ptr: *const u8,
+	scenario_len: u32,
 	moves: *const vt.VaporMove,
 	move_count: u32,
 	res: *const vt.VaporResult,
 	out_path: *const u8
 ): i32
-	local scfg: vscn.VaporScenarioConfig
-	smem.copy(&scfg as *u8, cfg as *const u8, sizeof(vscn.VaporScenarioConfig))
-	scfg.seed = cur_seed
-	scfg.seeds = 1
-	local meta: vscn.GengarScenarioMeta
-	smem.zero(&meta as *u8, sizeof(vscn.GengarScenarioMeta))
-	meta.schema_version = vt.SCENARIO_VERSION_V2
-	meta.sim_version = vt.SIM_VERSION_VAPOR_V1
-	local flen: usize = vscn.scenario_format_toml_v2(&scfg, &meta, moves, move_count, &ws.toml_out[0], TOML_BUF_CAP)
-	if flen == 0 then
-		return vt.GENGAR_ERR_BUF_TOO_SMALL
-	end
-
-	local step_dt_ns: u64 = (scfg.step_ms as u64) * 1000000
+	local step_dt_ns: u64 = (cfg.step_ms as u64) * 1000000
 	if step_dt_ns == 0 then step_dt_ns = 1000000 end
 	local cap_count: u32 = fill_ref_cap_manifest(&ws.ggr_caps[0])
 	local rec_count: u32 = build_ref_trace_records(&ws.ggr_recs[0], 512, step_dt_ns, moves, move_count, res)
@@ -1693,10 +1682,10 @@ function save_ref_ggr_artifact(
 	b.hdr.artifact_kind = vrep.GGR_ARTIFACT_REPLAY
 	b.hdr.sim_version = vt.SIM_VERSION_VAPOR_V1
 	b.hdr.seed = cur_seed
-	b.hdr.steps = scfg.steps
+	b.hdr.steps = cfg.steps
 	b.hdr.step_dt_ns = step_dt_ns
-	b.scenario_ptr = &ws.toml_out[0] as *const u8
-	b.scenario_len = flen as u32
+	b.scenario_ptr = scenario_ptr
+	b.scenario_len = scenario_len
 	b.caps_ptr = &ws.ggr_caps[0] as *const vrep.GgrCapEntry
 	b.cap_count = cap_count
 	b.decisions_ptr = &ws.ggr_recs[0] as *const vrep.GgrRecord
@@ -1823,6 +1812,7 @@ function cmd_replay(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 	end
 
 	setup_ref_engine(ws, cbs, target_mode, cfg.step_ms)
+	rederive_auto_move_seeds(&ws.moves_in[0], cfg.move_count, dec.hdr.seed)
 	local act_res: vt.VaporResult
 	local erc: i32 = veng.engine_run_steps(&ws.eng, dec.hdr.seed, dec.hdr.steps, &ws.moves_in[0] as *const vt.VaporMove, cfg.move_count, &act_res)
 	if erc ~= vt.VAPOR_OK then

@@ -164,8 +164,9 @@ function trial(s: *Search, n: u32, steps: u32, prefix: u32): bool
 	local res: vt.VaporResult
 	local shared: u32 = s.cached_prefix_len
 	if prefix < shared then shared = prefix end
-	if n ~= r.orig_move_count or steps ~= r.orig_steps then shared = 0 end
-	if shared > 0 and s.left > 0 then
+	if shared > n then shared = n end
+	if shared > 0 and p.scratch_moves[shared - 1].at_step > steps then shared = 0 end
+	if shared > 0 and p.ckpt_prefix_fn ~= 0 and (p.flags & SHRINK_FLAG_USE_CKPT_PREFIX) ~= 0 and s.left > 0 then
 		r.checkpoint_hits += 1
 		smem.zero(&res as *u8, sizeof(vt.VaporResult))
 		s.rc = disp.call_shrink_eval(p.ckpt_prefix_fn, p.user_ctx, &cfg as *const u8, p.scratch_moves as *const u8, n, &res as *u8)
@@ -175,7 +176,11 @@ function trial(s: *Search, n: u32, steps: u32, prefix: u32): bool
 	end
 	s.rc = fresh(s.k, p, &cfg, p.scratch_moves, &res)
 	if not matches(s, &res) then return false end
-	s.cached_prefix_len = shared
+	if p.ckpt_prefix_fn ~= 0 and (p.flags & SHRINK_FLAG_USE_CKPT_PREFIX) ~= 0 then
+		s.cached_prefix_len = n
+	else
+		s.cached_prefix_len = 0
+	end
 	copy_moves(p.out_moves, p.scratch_moves, n)
 	p.out_count = n
 	p.out_cfg.move_count = n
