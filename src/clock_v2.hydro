@@ -1,0 +1,430 @@
+// Gengar M3 clocks. The caller advances causal_now_ns; only reset rewinds it.
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/hooks.hydro" as vhk
+import "src/observe.hydro" as vobs
+
+export const CLK_DOMAIN_CAUSAL: u32 = 0
+export const CLK_DOMAIN_MONO: u32 = 1
+export const CLK_DOMAIN_WALL: u32 = 2
+
+export struct GengarClockV2Node
+	mono_drift_ppm: i64
+	last_mono_ns: u64
+	wall_skew_ns: i64
+	wall_drift_ppm: i64
+	wall_jump_ns: i64
+	frozen_wall_ns: u64
+	mono_frozen: u32
+	wall_frozen: u32
+	crashed: u32
+	_pad: u32
+end
+const assert(sizeof(GengarClockV2Node) == 64)
+
+export struct GengarClockTimer
+	timer_id: u32
+	node_id: u32
+	clock_domain: u32
+	active: u32
+	fire_at_ns: u64
+	fired: u32
+	_pad: u32
+	user_ctx: u64
+end
+const assert(sizeof(GengarClockTimer) == 40)
+
+export struct GengarClockV2
+	nodes: *GengarClockV2Node
+	timers: *GengarClockTimer
+	hooks: *vhk.GengarHookRegistry
+	obs: *vobs.GengarObserver
+	causal_now_ns: u64
+	node_cap: u32
+	timer_cap: u32
+	cap_id: u32
+	cur_step: u32
+end
+const assert(sizeof(GengarClockV2) == 56)
+
+region text
+
+export function clock_v2_reset(clk: *GengarClockV2)
+	allocations none
+	syscalls none
+	clk.causal_now_ns = 0
+	clk.cur_step = 0
+	if clk.node_cap > 0 then
+		smem.zero(clk.nodes as *u8, (clk.node_cap as usize) * sizeof(GengarClockV2Node))
+	end
+	if clk.timer_cap > 0 then
+		smem.zero(clk.timers as *u8, (clk.timer_cap as usize) * sizeof(GengarClockTimer))
+	end
+end
+
+export function clock_v2_init(clk: *GengarClockV2, nodes: *GengarClockV2Node, node_cap: u32, timers: *GengarClockTimer, timer_cap: u32)
+	allocations none
+	syscalls none
+	smem.zero(clk as *u8, sizeof(GengarClockV2))
+	clk.nodes = nodes
+	clk.timers = timers
+	if (nodes as u64) ~= 0 then clk.node_cap = node_cap end
+	if (timers as u64) ~= 0 then clk.timer_cap = timer_cap end
+	clk.cap_id = vt.CAP_KIND_CLOCK
+	clock_v2_reset(clk)
+end
+
+export function clock_v2_set_hooks(clk: *GengarClockV2, hooks: *vhk.GengarHookRegistry)
+	allocations none
+	syscalls none
+	clk.hooks = hooks
+end
+
+export function clock_v2_set_observer(clk: *GengarClockV2, obs: *vobs.GengarObserver)
+	allocations none
+	syscalls none
+	clk.obs = obs
+end
+
+function intercept(clk: *GengarClockV2, node: u32, op: u32, domain: u32, id: u32, deadline: u64): i32
+	allocations none
+	syscalls none
+	if node >= clk.node_cap then return vt.VAPOR_ERR_INVAL end
+	if clk.nodes[node].crashed ~= 0 then return vt.VAPOR_ERR_CRASHED end
+	if (clk.hooks as u64) == 0 and (clk.obs as u64) == 0 then return vt.VAPOR_OK end
+	local req: vhk.GengarOpReq
+	local dec: vhk.GengarHookDecision
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(clk.hooks)
+	req.now_ns = clk.causal_now_ns
+	req.op_kind = op
+	req.cap_id = clk.cap_id
+	req.node_id = node
+	req.peer_node = vt.NODE_ALL
+	req.handle_or_key = id as u64
+	req.aux_u32 = domain
+	req.size_or_len = deadline
+	local rc: i32 = vhk.hooks_eval(clk.hooks, &req, &dec)
+	if rc ~= 0 then return rc end
+	if (clk.obs as u64) ~= 0 and ((clk.hooks as u64) == 0 or (clk.hooks.obs as u64) ~= (clk.obs as u64)) then
+		vobs.obs_emit(clk.obs, req.now_ns, clk.cur_step, vobs.OBS_KIND_OP_DECISION, clk.cap_id, node, op, dec.action as i32, req.op_id, dec.rng_draw, dec.matched_hook_id as u64)
+	end
+	if dec.action == vhk.DECISION_FAIL then
+		if dec.err_code ~= 0 then return dec.err_code end
+		return vt.VAPOR_ERR_DISABLED
+	end
+	if dec.action == vhk.DECISION_STALL then return vt.VAPOR_ERR_STALLED end
+	if dec.action ~= vhk.DECISION_PASS or (dec.flags & vhk.DEC_MOD_DELAY) ~= 0 then
+		return vt.GENGAR_ERR_NOT_READY
+	end
+	return vt.VAPOR_OK
+end
+
+// Split both factors so only the final quotient can saturate. Fractional
+// drift rounds toward zero, including for negative ppm and INT64_MIN.
+function drift_magnitude(now: u64, ppm: u64): u64
+	allocations none
+	syscalls none
+	local scale: u64 = 1000000
+	local r: u64 = now % scale
+	local tail: u64 = r * (ppm / scale) + (r * (ppm % scale)) / scale
+	return vt.sat_add_u64(vt.sat_mul_u64(now / scale, ppm), tail)
+end
+
+function adjusted(now: u64, ppm: i64, offset: i64): u64
+	allocations none
+	syscalls none
+	if ppm == 0 then return vt.sat_add_u64_i64(now, offset) end
+	if ppm < 0 then
+		local mag: u64 = (0 as u64) - (ppm as u64)
+		if mag > 1000000 then
+			if offset <= 0 then return 0 end
+			local loss: u64 = drift_magnitude(now, mag - 1000000)
+			if loss >= (offset as u64) then return 0 end
+			return (offset as u64) - loss
+		end
+		return vt.sat_add_u64_i64(now - drift_magnitude(now, mag), offset)
+	end
+	// Subtract negative skew before saturating the positive drift.
+	if offset < 0 then
+		local skew: u64 = (0 as u64) - (offset as u64)
+		if skew > now then
+			local deficit: u64 = skew - now
+			local whole: u64 = now / 1000000
+			local rem: u64 = now % 1000000
+			local rate: u64 = ppm as u64
+			local tail: u64 = drift_magnitude(rem, rate)
+			if tail >= deficit then return vt.sat_add_u64(vt.sat_mul_u64(whole, rate), tail - deficit) end
+			deficit = deficit - tail
+			if whole <= deficit / rate then return 0 end
+			return vt.sat_add_u64(vt.sat_mul_u64(whole - deficit / rate - 1, rate), rate - deficit % rate)
+		end
+	end
+	return vt.sat_add_u64(vt.sat_add_u64_i64(now, offset), drift_magnitude(now, ppm as u64))
+end
+
+function reading(n: *const GengarClockV2Node, domain: u32, now: u64): u64
+	allocations none
+	syscalls none
+	if domain == CLK_DOMAIN_CAUSAL then return now end
+	if domain == CLK_DOMAIN_MONO then
+		if n.mono_frozen ~= 0 then return n.last_mono_ns end
+		local value: u64 = adjusted(now, n.mono_drift_ppm, 0)
+		if value < n.last_mono_ns then return n.last_mono_ns end
+		return value
+	end
+	if n.wall_frozen ~= 0 then return n.frozen_wall_ns end
+	return adjusted(now, n.wall_drift_ppm, vt.sat_add_i64(n.wall_skew_ns, n.wall_jump_ns))
+end
+
+export function clock_v2_set_mono_drift(clk: *GengarClockV2, node: u32, ppm: i64): i32
+	allocations none
+	syscalls none
+	if node >= clk.node_cap then return vt.VAPOR_ERR_INVAL end
+	clk.nodes[node].mono_drift_ppm = ppm
+	return vt.VAPOR_OK
+end
+
+export function clock_v2_set_wall_skew(clk: *GengarClockV2, node: u32, skew_ns: i64): i32
+	allocations none
+	syscalls none
+	if node >= clk.node_cap then return vt.VAPOR_ERR_INVAL end
+	clk.nodes[node].wall_skew_ns = skew_ns
+	return vt.VAPOR_OK
+end
+
+export function clock_v2_set_wall_drift(clk: *GengarClockV2, node: u32, ppm: i64): i32
+	allocations none
+	syscalls none
+	if node >= clk.node_cap then return vt.VAPOR_ERR_INVAL end
+	clk.nodes[node].wall_drift_ppm = ppm
+	return vt.VAPOR_OK
+end
+
+export function clock_v2_wall_jump(clk: *GengarClockV2, node: u32, delta_ns: i64): i32
+	allocations none
+	syscalls none
+	if node >= clk.node_cap then return vt.VAPOR_ERR_INVAL end
+	clk.nodes[node].wall_jump_ns = vt.sat_add_i64(clk.nodes[node].wall_jump_ns, delta_ns)
+	return vt.VAPOR_OK
+end
+
+export function clock_v2_freeze(clk: *GengarClockV2, node: u32, domain: u32): i32
+	allocations none
+	syscalls none
+	if node >= clk.node_cap then return vt.VAPOR_ERR_INVAL end
+	local n: *GengarClockV2Node = &clk.nodes[node]
+	if domain == CLK_DOMAIN_MONO then
+		n.last_mono_ns = reading(n, domain, clk.causal_now_ns)
+		n.mono_frozen = 1
+	elseif domain == CLK_DOMAIN_WALL then
+		n.frozen_wall_ns = reading(n, domain, clk.causal_now_ns)
+		n.wall_frozen = 1
+	else
+		return vt.VAPOR_ERR_INVAL
+	end
+	return vt.VAPOR_OK
+end
+
+export function clock_v2_unfreeze(clk: *GengarClockV2, node: u32, domain: u32): i32
+	allocations none
+	syscalls none
+	if node >= clk.node_cap then return vt.VAPOR_ERR_INVAL end
+	if domain == CLK_DOMAIN_MONO then
+		clk.nodes[node].mono_frozen = 0
+	elseif domain == CLK_DOMAIN_WALL then
+		clk.nodes[node].wall_frozen = 0
+		clk.nodes[node].frozen_wall_ns = 0
+	else
+		return vt.VAPOR_ERR_INVAL
+	end
+	return vt.VAPOR_OK
+end
+
+export function clock_v2_mono_ns(clk: *GengarClockV2, node: u32, out_ns: *u64): i32
+	allocations none
+	syscalls none
+	if (out_ns as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	local rc: i32 = intercept(clk, node, vhk.OP_TIME_NOW, CLK_DOMAIN_MONO, 0, 0)
+	if rc ~= 0 then return rc end
+	local n: *GengarClockV2Node = &clk.nodes[node]
+	n.last_mono_ns = reading(n, CLK_DOMAIN_MONO, clk.causal_now_ns)
+	out_ns[0] = n.last_mono_ns
+	return vt.VAPOR_OK
+end
+
+export function clock_v2_wall_ns(clk: *GengarClockV2, node: u32, out_ns: *u64): i32
+	allocations none
+	syscalls none
+	if (out_ns as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	local rc: i32 = intercept(clk, node, vhk.OP_TIME_NOW, CLK_DOMAIN_WALL, 0, 0)
+	if rc ~= 0 then return rc end
+	out_ns[0] = reading(&clk.nodes[node], CLK_DOMAIN_WALL, clk.causal_now_ns)
+	return vt.VAPOR_OK
+end
+
+// IDs are caller-assigned and unique across all active timers.
+export function clock_v2_timer_set(clk: *GengarClockV2, node: u32, timer_id: u32, domain: u32, fire_at_ns: u64, user_ctx: u64): i32
+	allocations none
+	syscalls none
+	if domain > CLK_DOMAIN_WALL then return vt.VAPOR_ERR_INVAL end
+	local rc: i32 = intercept(clk, node, vhk.OP_TIME_TIMER_SET, domain, timer_id, fire_at_ns)
+	if rc ~= 0 then return rc end
+	local slot: u32 = clk.timer_cap
+	for i in 0 ..< clk.timer_cap do
+		if clk.timers[i].active == 0 then
+			if slot == clk.timer_cap then slot = i end
+		elseif clk.timers[i].timer_id == timer_id then
+			return vt.GENGAR_ERR_DUPLICATE_ID
+		end
+	end
+	if slot == clk.timer_cap then return vt.VAPOR_ERR_FULL end
+	local t: *GengarClockTimer = &clk.timers[slot]
+	t.timer_id = timer_id
+	t.node_id = node
+	t.clock_domain = domain
+	t.active = 1
+	t.fire_at_ns = fire_at_ns
+	t.fired = 0
+	t.user_ctx = user_ctx
+	return vt.VAPOR_OK
+end
+
+export function clock_v2_timer_cancel(clk: *GengarClockV2, timer_id: u32): i32
+	allocations none
+	syscalls none
+	for i in 0 ..< clk.timer_cap do
+		local t: *GengarClockTimer = &clk.timers[i]
+		if t.active ~= 0 and t.timer_id == timer_id then
+			local rc: i32 = intercept(clk, t.node_id, vhk.OP_TIME_TIMER_CANCEL, t.clock_domain, timer_id, t.fire_at_ns)
+			if rc ~= 0 then return rc end
+			t.active = 0
+			return vt.VAPOR_OK
+		end
+	end
+	return vt.VAPOR_ERR_NOT_FOUND
+end
+
+export function clock_v2_poll_timer(clk: *GengarClockV2, out_timer: *GengarClockTimer): i32
+	allocations none
+	syscalls none
+	if (out_timer as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	local best: u32 = clk.timer_cap
+	for i in 0 ..< clk.timer_cap do
+		local t: *GengarClockTimer = &clk.timers[i]
+		if t.active ~= 0 then
+			local n: *GengarClockV2Node = &clk.nodes[t.node_id]
+			local value: u64 = reading(n, t.clock_domain, clk.causal_now_ns)
+			if t.clock_domain == CLK_DOMAIN_MONO then n.last_mono_ns = value end
+			if value >= t.fire_at_ns then
+				if best == clk.timer_cap or t.fire_at_ns < clk.timers[best].fire_at_ns or (t.fire_at_ns == clk.timers[best].fire_at_ns and t.timer_id < clk.timers[best].timer_id) then
+					best = i
+				end
+			end
+		end
+	end
+	if best == clk.timer_cap then return vt.GENGAR_ERR_NOT_READY end
+	clk.timers[best].active = 0
+	clk.timers[best].fired = 1
+	smem.copy(out_timer as *u8, &clk.timers[best] as *const u8, sizeof(GengarClockTimer))
+	return vt.VAPOR_OK
+end
+
+// Find the first causal tick reaching a domain deadline. Binary search uses
+// the same integer rounding as reads and never commits speculative readings.
+function wakeup(n: *const GengarClockV2Node, t: *const GengarClockTimer, now: u64, best: u64): u64
+	allocations none
+	syscalls none
+	local domain: u32 = t.clock_domain
+	local deadline: u64 = t.fire_at_ns
+	if reading(n, domain, now) >= deadline then return now end
+	if domain == CLK_DOMAIN_CAUSAL then return deadline end
+	if domain == CLK_DOMAIN_MONO then
+		if n.mono_frozen ~= 0 or n.mono_drift_ppm <= -1000000 then return best end
+		if n.mono_drift_ppm == 0 then return deadline end
+	else
+		if n.wall_frozen ~= 0 or n.wall_drift_ppm <= -1000000 then return best end
+		if n.wall_drift_ppm == 0 then
+			local offset: i64 = vt.sat_add_i64(n.wall_skew_ns, n.wall_jump_ns)
+			if offset >= 0 then return deadline - (offset as u64) end
+			return vt.sat_add_u64(deadline, (0 as u64) - (offset as u64))
+		end
+	end
+	local lo: u64 = now
+	local hi: u64 = best
+	while hi - lo > 1 do
+		local mid: u64 = lo + (hi - lo) / 2
+		if reading(n, domain, mid) >= deadline then hi = mid else lo = mid end
+	end
+	return hi
+end
+
+export function clock_v2_next_wakeup_ns(clk: *const GengarClockV2): u64
+	allocations none
+	syscalls none
+	local best: u64 = 0xFFFFFFFFFFFFFFFF
+	for i in 0 ..< clk.timer_cap do
+		local t: *const GengarClockTimer = &clk.timers[i]
+		if t.active ~= 0 then
+			local at: u64 = wakeup(&clk.nodes[t.node_id], t, clk.causal_now_ns, best)
+			if at == clk.causal_now_ns then return at end
+			if at < best then best = at end
+		end
+	end
+	return best
+end
+
+// Reboot loses pending timers, not clock configuration or monotonic history.
+export function clock_v2_on_node_crash(clk: *GengarClockV2, node: u32): i32
+	allocations none
+	syscalls none
+	if node >= clk.node_cap then return vt.VAPOR_ERR_INVAL end
+	clk.nodes[node].crashed = 1
+	for i in 0 ..< clk.timer_cap do
+		if clk.timers[i].node_id == node then clk.timers[i].active = 0 end
+	end
+	return vt.VAPOR_OK
+end
+
+export function clock_v2_on_node_restart(clk: *GengarClockV2, node: u32): i32
+	allocations none
+	syscalls none
+	if node >= clk.node_cap then return vt.VAPOR_ERR_INVAL end
+	clk.nodes[node].crashed = 0
+	return vt.VAPOR_OK
+end
+
+export function clock_v2_snap_hash(clk: *const GengarClockV2): u64
+	allocations none
+	syscalls none
+	local h: u64 = vt.hash_mix_u64(vt.DOMAIN_CLOCK, clk.causal_now_ns)
+	h = vt.hash_mix_u64(h, clk.node_cap as u64)
+	h = vt.hash_mix_u64(h, clk.timer_cap as u64)
+	for i in 0 ..< clk.node_cap do
+		local n: *const GengarClockV2Node = &clk.nodes[i]
+		h = vt.hash_mix_u64(h, n.mono_drift_ppm as u64)
+		h = vt.hash_mix_u64(h, n.last_mono_ns)
+		h = vt.hash_mix_u64(h, n.wall_skew_ns as u64)
+		h = vt.hash_mix_u64(h, n.wall_drift_ppm as u64)
+		h = vt.hash_mix_u64(h, n.wall_jump_ns as u64)
+		h = vt.hash_mix_u64(h, n.frozen_wall_ns)
+		h = vt.hash_mix_u64(h, n.mono_frozen as u64)
+		h = vt.hash_mix_u64(h, n.wall_frozen as u64)
+		h = vt.hash_mix_u64(h, n.crashed as u64)
+	end
+	// Inactive slots and opaque host contexts do not affect replay.
+	for i in 0 ..< clk.timer_cap do
+		local t: *const GengarClockTimer = &clk.timers[i]
+		if t.active ~= 0 then
+			h = vt.hash_mix_u64(h, t.timer_id as u64)
+			h = vt.hash_mix_u64(h, t.node_id as u64)
+			h = vt.hash_mix_u64(h, t.clock_domain as u64)
+			h = vt.hash_mix_u64(h, t.fire_at_ns)
+		end
+	end
+	return h
+end
+
+end
