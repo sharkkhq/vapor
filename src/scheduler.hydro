@@ -1,0 +1,507 @@
+// src/scheduler.hydro — Gengar M3 Cooperative Deterministic Task Scheduler
+// Models yield, block (wait/timer), wake, and task completion. Exposes the ready set
+// and selected task as deterministic hookable choices. Distinguishes deadlock from
+// waiting on a future virtual-time timer wakeup.
+// Zero heap, zero libc, zero float/SIMD, 100% deterministic across x86_64 and aarch64.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/hooks.hydro" as vhk
+import "src/observe.hydro" as vobs
+
+export const TASK_FREE:          u32 = 0
+export const TASK_READY:         u32 = 1
+export const TASK_RUNNING:       u32 = 2
+export const TASK_BLOCKED_WAIT:  u32 = 3
+export const TASK_BLOCKED_TIMER: u32 = 4
+export const TASK_COMPLETED:     u32 = 5
+
+export struct GengarTask
+	task_id:     u32 // +0x00 unique non-zero task ID
+	node_id:     u32 // +0x04 owning node
+	state:       u32 // +0x08 TASK_*
+	priority:    i32 // +0x0C lower runs first
+	wait_key:    u64 // +0x10 wait channel key when TASK_BLOCKED_WAIT
+	wake_at_ns:  u64 // +0x18 virtual wakeup time when TASK_BLOCKED_TIMER
+	yield_count: u64 // +0x20
+	run_count:   u64 // +0x28
+	user_ctx:    u64 // +0x30 opaque context
+end
+
+const assert(sizeof(GengarTask) == 56)
+
+export struct GengarScheduler
+	tasks:           *GengarTask           // +0x00
+	hooks:           *vhk.GengarHookRegistry // +0x08
+	obs:             *vobs.GengarObserver  // +0x10
+	task_cap:        u32                   // +0x18
+	task_count:      u32                   // +0x1C
+	cap_id:          u32                   // +0x20
+	current_task_id: u32                   // +0x24
+	cur_step:        u32                   // +0x28
+	_pad:            u32                   // +0x2C
+	last_now_ns:     u64                   // +0x30
+	pick_count:      u64                   // +0x38
+	deadlock_count:  u64                   // +0x40
+	faults_injected: u64                   // +0x48
+end
+
+const assert(sizeof(GengarScheduler) == 80)
+
+region text
+
+function find_task(sched: *const GengarScheduler, task_id: u32): i32
+	allocations none
+	syscalls none
+	calls none
+	if (sched.tasks as u64) == 0 or task_id == 0 then
+		return -1
+	end
+	for i in 0 ..< sched.task_cap do
+		if sched.tasks[i].state ~= TASK_FREE and sched.tasks[i].task_id == task_id then
+			return i as i32
+		end
+	end
+	return -1
+end
+
+export function sched_init(sched: *GengarScheduler, tasks: *GengarTask, task_cap: u32, cap_id: u32)
+	allocations none
+	syscalls none
+	smem.zero(sched as *u8, sizeof(GengarScheduler))
+	sched.tasks = tasks
+	if (tasks as u64) ~= 0 then
+		sched.task_cap = task_cap
+	end
+	sched.cap_id = cap_id
+	sched_reset(sched)
+end
+
+export function sched_set_hooks(sched: *GengarScheduler, hooks: *vhk.GengarHookRegistry)
+	allocations none
+	syscalls none
+	calls none
+	if (sched as u64) ~= 0 then
+		sched.hooks = hooks
+	end
+end
+
+export function sched_set_observer(sched: *GengarScheduler, obs: *vobs.GengarObserver)
+	allocations none
+	syscalls none
+	calls none
+	if (sched as u64) ~= 0 then
+		sched.obs = obs
+	end
+end
+
+export function sched_reset(sched: *GengarScheduler): i32
+	allocations none
+	syscalls none
+	if (sched as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if (sched.tasks as u64) ~= 0 and sched.task_cap > 0 then
+		smem.zero(sched.tasks as *u8, (sched.task_cap as usize) * sizeof(GengarTask))
+	end
+	sched.task_count = 0
+	sched.current_task_id = 0
+	sched.cur_step = 0
+	sched.last_now_ns = 0
+	sched.pick_count = 0
+	sched.deadlock_count = 0
+	sched.faults_injected = 0
+	return vt.VAPOR_OK
+end
+
+export function sched_spawn(sched: *GengarScheduler, task_id: u32, node_id: u32, priority: i32, user_ctx: u64): i32
+	allocations none
+	syscalls none
+	if (sched as u64) == 0 or (sched.tasks as u64) == 0 or task_id == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if find_task(sched, task_id) >= 0 then
+		return vt.GENGAR_ERR_DUPLICATE_ID
+	end
+	for i in 0 ..< sched.task_cap do
+		if sched.tasks[i].state == TASK_FREE then
+			local t: *GengarTask = &sched.tasks[i]
+			smem.zero(t as *u8, sizeof(GengarTask))
+			t.task_id = task_id
+			t.node_id = node_id
+			t.state = TASK_READY
+			t.priority = priority
+			t.user_ctx = user_ctx
+			sched.task_count = sched.task_count + 1
+			return vt.VAPOR_OK
+		end
+	end
+	return vt.VAPOR_ERR_FULL
+end
+
+export function sched_yield(sched: *GengarScheduler, task_id: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (sched as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local idx: i32 = find_task(sched, task_id)
+	if idx < 0 then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	local t: *GengarTask = &sched.tasks[idx as u32]
+	if t.state ~= TASK_RUNNING and t.state ~= TASK_READY then
+		return vt.GENGAR_ERR_NOT_READY
+	end
+	t.state = TASK_READY
+	t.yield_count = t.yield_count + 1
+	if sched.current_task_id == task_id then
+		sched.current_task_id = 0
+	end
+	sched.last_now_ns = now_ns
+	return vt.VAPOR_OK
+end
+
+export function sched_block_wait(sched: *GengarScheduler, task_id: u32, wait_key: u64, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (sched as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local idx: i32 = find_task(sched, task_id)
+	if idx < 0 then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	local t: *GengarTask = &sched.tasks[idx as u32]
+	if t.state == TASK_COMPLETED or t.state == TASK_FREE then
+		return vt.GENGAR_ERR_NOT_READY
+	end
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(sched.hooks)
+	req.now_ns = now_ns
+	req.op_kind = vhk.OP_SCHED_BLOCK
+	req.cap_id = sched.cap_id
+	req.node_id = t.node_id
+	req.handle_or_key = wait_key
+	req.aux_u32 = task_id
+	local dec: vhk.GengarHookDecision
+	local hrc: i32 = vhk.hooks_eval(sched.hooks, &req, &dec)
+	if hrc ~= vt.VAPOR_OK then
+		return hrc
+	end
+	if dec.action == vhk.DECISION_FAIL then
+		sched.faults_injected = sched.faults_injected + 1
+		if dec.err_code ~= 0 then
+			return dec.err_code
+		end
+		return vt.VAPOR_ERR_DISABLED
+	end
+	t.state = TASK_BLOCKED_WAIT
+	t.wait_key = wait_key
+	t.wake_at_ns = 0
+	if sched.current_task_id == task_id then
+		sched.current_task_id = 0
+	end
+	sched.last_now_ns = now_ns
+	return vt.VAPOR_OK
+end
+
+export function sched_block_timer(sched: *GengarScheduler, task_id: u32, wake_at_ns: u64, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (sched as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local idx: i32 = find_task(sched, task_id)
+	if idx < 0 then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	local t: *GengarTask = &sched.tasks[idx as u32]
+	if t.state == TASK_COMPLETED or t.state == TASK_FREE then
+		return vt.GENGAR_ERR_NOT_READY
+	end
+	t.state = TASK_BLOCKED_TIMER
+	t.wait_key = 0
+	t.wake_at_ns = wake_at_ns
+	if sched.current_task_id == task_id then
+		sched.current_task_id = 0
+	end
+	sched.last_now_ns = now_ns
+	return vt.VAPOR_OK
+end
+
+export function sched_wake_key(sched: *GengarScheduler, wait_key: u64, now_ns: u64): u32
+	allocations none
+	syscalls none
+	if (sched as u64) == 0 or (sched.tasks as u64) == 0 then
+		return 0
+	end
+	sched.last_now_ns = now_ns
+	local woken: u32 = 0
+	for i in 0 ..< sched.task_cap do
+		if sched.tasks[i].state == TASK_BLOCKED_WAIT and sched.tasks[i].wait_key == wait_key then
+			sched.tasks[i].state = TASK_READY
+			sched.tasks[i].wait_key = 0
+			woken = woken + 1
+		end
+	end
+	return woken
+end
+
+export function sched_wake_task(sched: *GengarScheduler, task_id: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (sched as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local idx: i32 = find_task(sched, task_id)
+	if idx < 0 then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	local t: *GengarTask = &sched.tasks[idx as u32]
+	if t.state == TASK_BLOCKED_WAIT or t.state == TASK_BLOCKED_TIMER then
+		t.state = TASK_READY
+		t.wait_key = 0
+		t.wake_at_ns = 0
+		sched.last_now_ns = now_ns
+		return vt.VAPOR_OK
+	end
+	return vt.GENGAR_ERR_NOT_READY
+end
+
+export function sched_complete(sched: *GengarScheduler, task_id: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (sched as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local idx: i32 = find_task(sched, task_id)
+	if idx < 0 then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	sched.tasks[idx as u32].state = TASK_COMPLETED
+	sched.tasks[idx as u32].wait_key = 0
+	sched.tasks[idx as u32].wake_at_ns = 0
+	if sched.current_task_id == task_id then
+		sched.current_task_id = 0
+	end
+	sched.last_now_ns = now_ns
+	return vt.VAPOR_OK
+end
+
+export function sched_on_node_crash(sched: *GengarScheduler, node_id: u32, now_ns: u64): u32
+	allocations none
+	syscalls none
+	if (sched as u64) == 0 or (sched.tasks as u64) == 0 then
+		return 0
+	end
+	sched.last_now_ns = now_ns
+	local killed: u32 = 0
+	for i in 0 ..< sched.task_cap do
+		if sched.tasks[i].state ~= TASK_FREE and sched.tasks[i].state ~= TASK_COMPLETED and sched.tasks[i].node_id == node_id then
+			if sched.current_task_id == sched.tasks[i].task_id then
+				sched.current_task_id = 0
+			end
+			sched.tasks[i].state = TASK_COMPLETED
+			sched.tasks[i].wait_key = 0
+			sched.tasks[i].wake_at_ns = 0
+			killed = killed + 1
+		end
+	end
+	return killed
+end
+
+export function sched_advance_timers(sched: *GengarScheduler, now_ns: u64): u32
+	allocations none
+	syscalls none
+	if (sched as u64) == 0 or (sched.tasks as u64) == 0 then
+		return 0
+	end
+	sched.last_now_ns = now_ns
+	local woken: u32 = 0
+	for i in 0 ..< sched.task_cap do
+		if sched.tasks[i].state == TASK_BLOCKED_TIMER and sched.tasks[i].wake_at_ns <= now_ns then
+			sched.tasks[i].state = TASK_READY
+			sched.tasks[i].wake_at_ns = 0
+			woken = woken + 1
+		end
+	end
+	return woken
+end
+
+export function sched_ready_count(sched: *const GengarScheduler): u32
+	allocations none
+	syscalls none
+	calls none
+	if (sched as u64) == 0 or (sched.tasks as u64) == 0 then
+		return 0
+	end
+	local n: u32 = 0
+	for i in 0 ..< sched.task_cap do
+		if sched.tasks[i].state == TASK_READY then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+export function sched_ready_list(sched: *const GengarScheduler, out_ids: *u32, cap: u32): u32
+	allocations none
+	syscalls none
+	calls none
+	if (sched as u64) == 0 or (sched.tasks as u64) == 0 or (out_ids as u64) == 0 or cap == 0 then
+		return 0
+	end
+	local n: u32 = 0
+	for i in 0 ..< sched.task_cap do
+		if sched.tasks[i].state == TASK_READY and n < cap then
+			out_ids[n] = sched.tasks[i].task_id
+			n = n + 1
+		end
+	end
+	return n
+end
+
+export function sched_next_wakeup_ns(sched: *const GengarScheduler, now_ns: u64): u64
+	allocations none
+	syscalls none
+	calls none
+	local best: u64 = 0xFFFFFFFFFFFFFFFF
+	if (sched as u64) == 0 or (sched.tasks as u64) == 0 then
+		return best
+	end
+	for i in 0 ..< sched.task_cap do
+		if sched.tasks[i].state == TASK_BLOCKED_TIMER then
+			local t: u64 = sched.tasks[i].wake_at_ns
+			if t < now_ns then
+				t = now_ns
+			end
+			if t < best then
+				best = t
+			end
+		end
+	end
+	return best
+end
+
+// Select next ready task deterministically: (priority ASC, run_count ASC, task_id ASC).
+// Evaluates OP_SCHED_YIELD hook so a hook can REDIRECT to any ready task_id.
+// Distinguishes deadlock (GENGAR_ERR_DEADLOCK) from waiting on a future timer (GENGAR_ERR_NOT_READY).
+export function sched_select_next(sched: *GengarScheduler, now_ns: u64, out_task_id: *u32): i32
+	allocations none
+	syscalls none
+	if (sched as u64) == 0 or (out_task_id as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	out_task_id[0] = 0
+	sched_advance_timers(sched, now_ns)
+
+	local best: i32 = -1
+	local blocked_wait: u32 = 0
+	local blocked_timer: u32 = 0
+	local ready_cnt: u32 = 0
+	for i in 0 ..< sched.task_cap do
+		local t: *const GengarTask = &sched.tasks[i]
+		if t.state == TASK_READY then
+			ready_cnt = ready_cnt + 1
+			if best < 0 then
+				best = i as i32
+			else
+				local bt: *const GengarTask = &sched.tasks[best as u32]
+				if t.priority < bt.priority then
+					best = i as i32
+				elseif t.priority == bt.priority then
+					if t.run_count < bt.run_count then
+						best = i as i32
+					elseif t.run_count == bt.run_count and t.task_id < bt.task_id then
+						best = i as i32
+					end
+				end
+			end
+		elseif t.state == TASK_BLOCKED_WAIT then
+			blocked_wait = blocked_wait + 1
+		elseif t.state == TASK_BLOCKED_TIMER then
+			blocked_timer = blocked_timer + 1
+		end
+	end
+
+	if best < 0 then
+		if blocked_timer > 0 then
+			return vt.GENGAR_ERR_NOT_READY
+		end
+		if blocked_wait > 0 then
+			sched.deadlock_count = sched.deadlock_count + 1
+			return vt.GENGAR_ERR_DEADLOCK
+		end
+		return vt.VAPOR_OK
+	end
+
+	local chosen_idx: u32 = best as u32
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(sched.hooks)
+	req.now_ns = now_ns
+	req.op_kind = vhk.OP_SCHED_YIELD
+	req.cap_id = sched.cap_id
+	req.node_id = sched.tasks[chosen_idx].node_id
+	req.handle_or_key = sched.tasks[chosen_idx].task_id as u64
+	req.aux_u32 = ready_cnt
+
+	local dec: vhk.GengarHookDecision
+	local hrc: i32 = vhk.hooks_eval(sched.hooks, &req, &dec)
+	if hrc ~= vt.VAPOR_OK then
+		return hrc
+	end
+	if dec.action == vhk.DECISION_FAIL then
+		sched.faults_injected = sched.faults_injected + 1
+		if dec.err_code ~= 0 then
+			return dec.err_code
+		end
+		return vt.VAPOR_ERR_DISABLED
+	end
+	if dec.action == vhk.DECISION_STALL then
+		sched.faults_injected = sched.faults_injected + 1
+		return vt.VAPOR_ERR_STALLED
+	end
+	if dec.action == vhk.DECISION_REDIRECT or (dec.flags & vhk.DEC_MOD_REDIRECT) ~= 0 then
+		local ridx: i32 = find_task(sched, dec.redirect_node)
+		if ridx >= 0 and sched.tasks[ridx as u32].state == TASK_READY then
+			chosen_idx = ridx as u32
+			sched.faults_injected = sched.faults_injected + 1
+		end
+	end
+
+	sched.tasks[chosen_idx].state = TASK_RUNNING
+	sched.tasks[chosen_idx].run_count = sched.tasks[chosen_idx].run_count + 1
+	sched.current_task_id = sched.tasks[chosen_idx].task_id
+	sched.pick_count = sched.pick_count + 1
+	out_task_id[0] = sched.tasks[chosen_idx].task_id
+	return vt.VAPOR_OK
+end
+
+export function sched_snap_hash(sched: *const GengarScheduler): u64
+	allocations none
+	syscalls none
+	if (sched as u64) == 0 then
+		return 0
+	end
+	local h: u64 = 0x5343484544534E50 // "SCHEDSNP"
+	h = vt.hash_mix_u64(h, sched.current_task_id as u64)
+	h = vt.hash_mix_u64(h, sched.pick_count)
+	h = vt.hash_mix_u64(h, sched.deadlock_count)
+	for i in 0 ..< sched.task_cap do
+		local t: *const GengarTask = &sched.tasks[i]
+		if t.state ~= TASK_FREE then
+			h = vt.hash_mix_u64(h, ((t.task_id as u64) << 32) | (t.state as u64))
+			h = vt.hash_mix_u64(h, t.wait_key)
+			h = vt.hash_mix_u64(h, t.wake_at_ns)
+			h = vt.hash_mix_u64(h, t.run_count)
+		end
+	end
+	return h
+end
+
+end

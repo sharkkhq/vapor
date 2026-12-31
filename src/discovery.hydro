@@ -1,0 +1,452 @@
+// src/discovery.hydro — Gengar M3 Virtual-Time Service Discovery & Membership
+// Models membership registration/unregistration, virtual-time TTL expiry,
+// per-node resolver caches (serving stale answers when partitioned or expired),
+// and resolver failures via hooks or network partition state.
+// Zero heap, zero libc, zero float/SIMD, 100% deterministic across x86_64 and aarch64.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/hooks.hydro" as vhk
+import "src/observe.hydro" as vobs
+
+export struct GengarDiscRecord
+	service_id:       u32 // +0x00
+	node_id:          u32 // +0x04
+	port:             u32 // +0x08
+	active:           u32 // +0x0C
+	version:          u64 // +0x10
+	registered_at_ns: u64 // +0x18
+	ttl_ns:           u64 // +0x20 0 = infinite
+end
+
+const assert(sizeof(GengarDiscRecord) == 40)
+
+export struct GengarDiscCacheEntry
+	client_node:   u32 // +0x00
+	service_id:    u32 // +0x04
+	target_node:   u32 // +0x08
+	port:          u32 // +0x0C
+	valid:         u32 // +0x10
+	_pad:          u32 // +0x14
+	version:       u64 // +0x18
+	cached_at_ns:  u64 // +0x20
+	expires_at_ns: u64 // +0x28
+end
+
+const assert(sizeof(GengarDiscCacheEntry) == 48)
+
+export struct GengarDiscovery
+	records:          *GengarDiscRecord     // +0x00
+	cache:            *GengarDiscCacheEntry // +0x08
+	hooks:            *vhk.GengarHookRegistry // +0x10
+	obs:              *vobs.GengarObserver  // +0x18
+	record_cap:       u32                   // +0x20
+	cache_cap:        u32                   // +0x24
+	cap_id:           u32                   // +0x28
+	cur_step:         u32                   // +0x2C
+	partition_mask:   u64                   // +0x30 bit (node & 63) set => client partitioned from registry
+	next_version:     u64                   // +0x38
+	resolve_count:    u64                   // +0x40
+	stale_count:      u64                   // +0x48
+	fail_count:       u64                   // +0x50
+	faults_injected:  u64                   // +0x58
+end
+
+const assert(sizeof(GengarDiscovery) == 96)
+
+region text
+
+function node_bit(n: u32): u64
+	allocations none
+	syscalls none
+	calls none
+	if n >= 64 then
+		return 0
+	end
+	return (1 as u64) << (n as u64)
+end
+
+function is_partitioned(disc: *const GengarDiscovery, node_id: u32): bool
+	allocations none
+	syscalls none
+	if node_id >= 64 then
+		return false
+	end
+	return (disc.partition_mask & node_bit(node_id)) ~= 0
+end
+
+export function disc_init(disc: *GengarDiscovery, records: *GengarDiscRecord, record_cap: u32, cache: *GengarDiscCacheEntry, cache_cap: u32, cap_id: u32)
+	allocations none
+	syscalls none
+	smem.zero(disc as *u8, sizeof(GengarDiscovery))
+	disc.records = records
+	if (records as u64) ~= 0 then
+		disc.record_cap = record_cap
+	end
+	disc.cache = cache
+	if (cache as u64) ~= 0 then
+		disc.cache_cap = cache_cap
+	end
+	disc.cap_id = cap_id
+	disc_reset(disc)
+end
+
+export function disc_set_hooks(disc: *GengarDiscovery, hooks: *vhk.GengarHookRegistry)
+	allocations none
+	syscalls none
+	calls none
+	if (disc as u64) ~= 0 then
+		disc.hooks = hooks
+	end
+end
+
+export function disc_set_observer(disc: *GengarDiscovery, obs: *vobs.GengarObserver)
+	allocations none
+	syscalls none
+	calls none
+	if (disc as u64) ~= 0 then
+		disc.obs = obs
+	end
+end
+
+export function disc_reset(disc: *GengarDiscovery): i32
+	allocations none
+	syscalls none
+	if (disc as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if (disc.records as u64) ~= 0 and disc.record_cap > 0 then
+		smem.zero(disc.records as *u8, (disc.record_cap as usize) * sizeof(GengarDiscRecord))
+	end
+	if (disc.cache as u64) ~= 0 and disc.cache_cap > 0 then
+		smem.zero(disc.cache as *u8, (disc.cache_cap as usize) * sizeof(GengarDiscCacheEntry))
+	end
+	disc.cur_step = 0
+	disc.partition_mask = 0
+	disc.next_version = 1
+	disc.resolve_count = 0
+	disc.stale_count = 0
+	disc.fail_count = 0
+	disc.faults_injected = 0
+	return vt.VAPOR_OK
+end
+
+export function disc_set_partition(disc: *GengarDiscovery, node_id: u32, partitioned: u32)
+	allocations none
+	syscalls none
+	if (disc as u64) == 0 then
+		return
+	end
+	if partitioned ~= 0 then
+		disc.partition_mask = disc.partition_mask | node_bit(node_id)
+	else
+		disc.partition_mask = disc.partition_mask & (~node_bit(node_id))
+	end
+end
+
+export function disc_register(disc: *GengarDiscovery, service_id: u32, node_id: u32, port: u32, ttl_ns: u64, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (disc as u64) == 0 or (disc.records as u64) == 0 or service_id == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(disc.hooks)
+	req.now_ns = now_ns
+	req.op_kind = vhk.OP_DISC_REGISTER
+	req.cap_id = disc.cap_id
+	req.node_id = node_id
+	req.handle_or_key = service_id as u64
+	req.size_or_len = ttl_ns
+	local dec: vhk.GengarHookDecision
+	local hrc: i32 = vhk.hooks_eval(disc.hooks, &req, &dec)
+	if hrc ~= vt.VAPOR_OK then
+		return hrc
+	end
+	if dec.action == vhk.DECISION_FAIL then
+		disc.fail_count = disc.fail_count + 1
+		disc.faults_injected = disc.faults_injected + 1
+		if dec.err_code ~= 0 then
+			return dec.err_code
+		end
+		return vt.VAPOR_ERR_DISABLED
+	end
+	if dec.action == vhk.DECISION_DROP then
+		disc.faults_injected = disc.faults_injected + 1
+		return vt.VAPOR_OK
+	end
+
+	// Update existing or allocate free slot
+	local slot: i32 = -1
+	for i in 0 ..< disc.record_cap do
+		if disc.records[i].active ~= 0 and disc.records[i].service_id == service_id then
+			slot = i as i32
+			break
+		end
+	end
+	if slot < 0 then
+		for i in 0 ..< disc.record_cap do
+			if disc.records[i].active == 0 then
+				slot = i as i32
+				break
+			end
+		end
+	end
+	if slot < 0 then
+		return vt.VAPOR_ERR_FULL
+	end
+
+	local r: *GengarDiscRecord = &disc.records[slot as u32]
+	r.service_id = service_id
+	r.node_id = node_id
+	r.port = port
+	r.active = 1
+	r.version = disc.next_version
+	disc.next_version = disc.next_version + 1
+	r.registered_at_ns = now_ns
+	r.ttl_ns = ttl_ns
+	return vt.VAPOR_OK
+end
+
+export function disc_unregister(disc: *GengarDiscovery, service_id: u32, node_id: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (disc as u64) == 0 or (disc.records as u64) == 0 or service_id == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(disc.hooks)
+	req.now_ns = now_ns
+	req.op_kind = vhk.OP_DISC_UNREGISTER
+	req.cap_id = disc.cap_id
+	req.node_id = node_id
+	req.handle_or_key = service_id as u64
+	local dec: vhk.GengarHookDecision
+	local hrc: i32 = vhk.hooks_eval(disc.hooks, &req, &dec)
+	if hrc ~= vt.VAPOR_OK then
+		return hrc
+	end
+	if dec.action == vhk.DECISION_FAIL then
+		disc.faults_injected = disc.faults_injected + 1
+		if dec.err_code ~= 0 then
+			return dec.err_code
+		end
+		return vt.VAPOR_ERR_DISABLED
+	end
+	for i in 0 ..< disc.record_cap do
+		if disc.records[i].active ~= 0 and disc.records[i].service_id == service_id and disc.records[i].node_id == node_id then
+			disc.records[i].active = 0
+			return vt.VAPOR_OK
+		end
+	end
+	return vt.VAPOR_ERR_NOT_FOUND
+end
+
+export function disc_expire(disc: *GengarDiscovery, now_ns: u64): u32
+	allocations none
+	syscalls none
+	if (disc as u64) == 0 or (disc.records as u64) == 0 then
+		return 0
+	end
+	local expired: u32 = 0
+	for i in 0 ..< disc.record_cap do
+		local r: *GengarDiscRecord = &disc.records[i]
+		if r.active ~= 0 and r.ttl_ns > 0 then
+			local exp: u64 = vt.sat_add_u64(r.registered_at_ns, r.ttl_ns)
+			if now_ns >= exp then
+				r.active = 0
+				expired = expired + 1
+			end
+		end
+	end
+	return expired
+end
+
+// On node crash: clear volatile client resolver cache for node_id.
+// Authoritative records registered by node_id expire naturally via TTL (modeling stale membership).
+export function disc_on_node_crash(disc: *GengarDiscovery, node_id: u32, now_ns: u64): u32
+	allocations none
+	syscalls none
+	if (disc as u64) == 0 then
+		return 0
+	end
+	local cleared: u32 = 0
+	if (disc.cache as u64) ~= 0 then
+		for i in 0 ..< disc.cache_cap do
+			if disc.cache[i].valid ~= 0 and disc.cache[i].client_node == node_id then
+				disc.cache[i].valid = 0
+				cleared = cleared + 1
+			end
+		end
+	end
+	if (disc.obs as u64) ~= 0 and disc.obs.enabled ~= 0 then
+		vobs.obs_emit(disc.obs, now_ns, disc.cur_step, vobs.OBS_KIND_LIFECYCLE, disc.cap_id, node_id, vhk.OP_PROC_CRASH, cleared as i32, 0, 0, 0)
+	end
+	return cleared
+end
+
+function update_cache(disc: *GengarDiscovery, client_node: u32, r: *const GengarDiscRecord, now_ns: u64)
+	allocations none
+	syscalls none
+	if (disc.cache as u64) == 0 or disc.cache_cap == 0 then
+		return
+	end
+	local slot: i32 = -1
+	for i in 0 ..< disc.cache_cap do
+		if disc.cache[i].valid ~= 0 and disc.cache[i].client_node == client_node and disc.cache[i].service_id == r.service_id then
+			slot = i as i32
+			break
+		end
+	end
+	if slot < 0 then
+		for i in 0 ..< disc.cache_cap do
+			if disc.cache[i].valid == 0 then
+				slot = i as i32
+				break
+			end
+		end
+	end
+	if slot < 0 then
+		slot = 0
+	end
+	local c: *GengarDiscCacheEntry = &disc.cache[slot as u32]
+	c.client_node = client_node
+	c.service_id = r.service_id
+	c.target_node = r.node_id
+	c.port = r.port
+	c.valid = 1
+	c.version = r.version
+	c.cached_at_ns = now_ns
+	if r.ttl_ns > 0 then
+		c.expires_at_ns = vt.sat_add_u64(r.registered_at_ns, r.ttl_ns)
+	else
+		c.expires_at_ns = 0xFFFFFFFFFFFFFFFF
+	end
+end
+
+export function disc_resolve(disc: *GengarDiscovery, client_node: u32, service_id: u32, now_ns: u64, allow_stale: u32, out_node: *u32, out_port: *u32, out_version: *u64, out_is_stale: *u32): i32
+	allocations none
+	syscalls none
+	if (disc as u64) == 0 or (out_node as u64) == 0 or (out_port as u64) == 0 or service_id == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if (out_is_stale as u64) ~= 0 then
+		out_is_stale[0] = 0
+	end
+	disc.resolve_count = disc.resolve_count + 1
+	disc_expire(disc, now_ns)
+
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(disc.hooks)
+	req.now_ns = now_ns
+	req.op_kind = vhk.OP_DISC_RESOLVE
+	req.cap_id = disc.cap_id
+	req.node_id = client_node
+	req.handle_or_key = service_id as u64
+	local dec: vhk.GengarHookDecision
+	local hrc: i32 = vhk.hooks_eval(disc.hooks, &req, &dec)
+	if hrc ~= vt.VAPOR_OK then
+		return hrc
+	end
+	if dec.action == vhk.DECISION_FAIL then
+		disc.fail_count = disc.fail_count + 1
+		disc.faults_injected = disc.faults_injected + 1
+		if dec.err_code ~= 0 then
+			return dec.err_code
+		end
+		return vt.GENGAR_ERR_TIMEOUT
+	end
+	if dec.action == vhk.DECISION_DROP or dec.action == vhk.DECISION_STALL then
+		disc.fail_count = disc.fail_count + 1
+		disc.faults_injected = disc.faults_injected + 1
+		return vt.GENGAR_ERR_TIMEOUT
+	end
+	if dec.action == vhk.DECISION_REDIRECT or (dec.flags & vhk.DEC_MOD_REDIRECT) ~= 0 then
+		disc.faults_injected = disc.faults_injected + 1
+		out_node[0] = dec.redirect_node
+		out_port[0] = 0
+		if (out_version as u64) ~= 0 then
+			out_version[0] = 0
+		end
+		return vt.VAPOR_OK
+	end
+
+	// If client is NOT partitioned from registry, consult authoritative records first
+	if not is_partitioned(disc, client_node) and (disc.records as u64) ~= 0 then
+		for i in 0 ..< disc.record_cap do
+			local r: *const GengarDiscRecord = &disc.records[i]
+			if r.active ~= 0 and r.service_id == service_id then
+				update_cache(disc, client_node, r, now_ns)
+				out_node[0] = r.node_id
+				out_port[0] = r.port
+				if (out_version as u64) ~= 0 then
+					out_version[0] = r.version
+				end
+				if dec.action == vhk.DECISION_CORRUPT or (dec.flags & vhk.DEC_MOD_CORRUPT) ~= 0 then
+					out_port[0] = out_port[0] ^ 0xFF
+					disc.faults_injected = disc.faults_injected + 1
+				end
+				return vt.VAPOR_OK
+			end
+		end
+	end
+
+	// Fallback to client's local resolver cache (serves stale answer if allow_stale != 0)
+	if (disc.cache as u64) ~= 0 then
+		for i in 0 ..< disc.cache_cap do
+			local c: *const GengarDiscCacheEntry = &disc.cache[i]
+			if c.valid ~= 0 and c.client_node == client_node and c.service_id == service_id then
+				local expired: bool = now_ns >= c.expires_at_ns
+				if not expired or allow_stale ~= 0 then
+					out_node[0] = c.target_node
+					out_port[0] = c.port
+					if (out_version as u64) ~= 0 then
+						out_version[0] = c.version
+					end
+					if (out_is_stale as u64) ~= 0 then
+						out_is_stale[0] = 1
+					end
+					disc.stale_count = disc.stale_count + 1
+					return vt.VAPOR_OK
+				end
+				return vt.GENGAR_ERR_STALE
+			end
+		end
+	end
+
+	if is_partitioned(disc, client_node) then
+		disc.fail_count = disc.fail_count + 1
+		return vt.GENGAR_ERR_TIMEOUT
+	end
+	return vt.VAPOR_ERR_NOT_FOUND
+end
+
+export function disc_snap_hash(disc: *const GengarDiscovery): u64
+	allocations none
+	syscalls none
+	if (disc as u64) == 0 then
+		return 0
+	end
+	local h: u64 = 0x44495343534E4150 // "DISCSNAP"
+	h = vt.hash_mix_u64(h, disc.partition_mask)
+	h = vt.hash_mix_u64(h, disc.next_version)
+	h = vt.hash_mix_u64(h, disc.stale_count)
+	h = vt.hash_mix_u64(h, disc.fail_count)
+	if (disc.records as u64) ~= 0 then
+		for i in 0 ..< disc.record_cap do
+			local r: *const GengarDiscRecord = &disc.records[i]
+			if r.active ~= 0 then
+				h = vt.hash_mix_u64(h, ((r.service_id as u64) << 32) | (r.node_id as u64))
+				h = vt.hash_mix_u64(h, r.version)
+			end
+		end
+	end
+	return h
+end
+
+end

@@ -1,0 +1,325 @@
+// Centralized node lifecycle. Notifications are ordered, and reset is distinct from reboot.
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/hooks.hydro" as vhk
+import "src/observe.hydro" as vobs
+import "vapor/dispatch.asm" as disp
+
+export const PROC_STATE_UP: u32 = 0
+export const PROC_STATE_CRASHED: u32 = 1
+export const PROC_STATE_RESTARTING: u32 = 2
+export const PROC_STATE_DEAD: u32 = 3
+export const PROC_EVT_CRASH: u32 = 1
+export const PROC_EVT_RESTART: u32 = 2
+export const PROC_EVT_RESET: u32 = 3
+export const PROC_TIER_NET: u32 = 10
+export const PROC_TIER_STORAGE: u32 = 20
+export const PROC_TIER_CLOCK: u32 = 30
+export const PROC_TIER_SCHED: u32 = 40
+export const PROC_TIER_RES: u32 = 50
+export const PROC_TIER_FS: u32 = 60
+export const PROC_TIER_DISC: u32 = 70
+export const PROC_TIER_APP: u32 = 80
+
+export struct GengarProcNode
+	state: u32
+	pending_io_count: u32
+	incarnation: u64
+	volatile_gen: u64
+	crash_count: u64
+	restart_count: u64
+	last_crash_ns: u64
+	last_restart_ns: u64
+end
+const assert(sizeof(GengarProcNode) == 56)
+
+export struct GengarProcListener
+	listener_id: u32
+	tier: u32
+	reg_order: u32
+	enabled: u32
+	notify_fn: u64
+	user_ctx: u64
+end
+const assert(sizeof(GengarProcListener) == 32)
+
+export struct GengarProcess
+	nodes: *GengarProcNode
+	listeners: *GengarProcListener
+	hooks: *vhk.GengarHookRegistry
+	obs: *vobs.GengarObserver
+	node_cap: u32
+	listener_cap: u32
+	listener_count: u32
+	next_reg_order: u32
+	cap_id: u32
+	cur_step: u32
+	total_crashes: u64
+	total_restarts: u64
+	faults_injected: u64
+end
+const assert(sizeof(GengarProcess) == 80)
+
+region text
+
+function proc_request(proc: *GengarProcess, kind: u32, node: u32, now_ns: u64, dec: *vhk.GengarHookDecision): i32
+	allocations none
+	syscalls none
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(proc.hooks)
+	req.now_ns = now_ns
+	req.op_kind = kind
+	req.cap_id = proc.cap_id
+	req.node_id = node
+	req.peer_node = vt.NODE_ALL
+	return vhk.hooks_eval(proc.hooks, &req, dec)
+end
+
+function proc_notify(proc: *GengarProcess, node: u32, event: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	local i: u32 = 0
+	while i < proc.listener_count do
+		local l: *GengarProcListener = &proc.listeners[i]
+		if l.enabled ~= 0 and l.notify_fn ~= 0 then
+			local rc: i32 = disp.call_proc_notify(l.notify_fn, l.user_ctx, node, event, now_ns)
+			if rc ~= vt.VAPOR_OK then
+				return rc
+			end
+		end
+		i += 1
+	end
+	return vt.VAPOR_OK
+end
+
+export function proc_init(proc: *GengarProcess, nodes: *GengarProcNode, node_cap: u32, listeners: *GengarProcListener, listener_cap: u32, cap_id: u32)
+	allocations none
+	syscalls none
+	smem.zero(proc as *u8, sizeof(GengarProcess))
+	proc.nodes = nodes
+	if (nodes as u64) ~= 0 then proc.node_cap = node_cap end
+	proc.listeners = listeners
+	if (listeners as u64) ~= 0 then proc.listener_cap = listener_cap end
+	proc.cap_id = cap_id
+	proc_reset(proc)
+end
+
+export function proc_set_hooks(proc: *GengarProcess, hooks: *vhk.GengarHookRegistry)
+	allocations none
+	syscalls none
+	calls none
+	if (proc as u64) ~= 0 then proc.hooks = hooks end
+end
+
+export function proc_set_observer(proc: *GengarProcess, obs: *vobs.GengarObserver)
+	allocations none
+	syscalls none
+	calls none
+	if (proc as u64) ~= 0 then proc.obs = obs end
+end
+
+// Inter-episode reset: all nodes restart at generation 1, not an intra-episode reboot.
+export function proc_reset(proc: *GengarProcess): i32
+	allocations none
+	syscalls none
+	if (proc as u64) == 0 then return vt.VAPOR_ERR_INVAL end
+	if (proc.nodes as u64) ~= 0 and proc.node_cap > 0 then
+		smem.zero(proc.nodes as *u8, (proc.node_cap as usize) * sizeof(GengarProcNode))
+	end
+	for i in 0 ..< proc.node_cap do
+		proc.nodes[i].state = PROC_STATE_UP
+		proc.nodes[i].incarnation = 1
+		proc.nodes[i].volatile_gen = 1
+	end
+	proc.cur_step = 0
+	proc.total_crashes = 0
+	proc.total_restarts = 0
+	proc.faults_injected = 0
+	for i in 0 ..< proc.node_cap do
+		vobs.obs_emit(proc.obs, 0, proc.cur_step, vobs.OBS_KIND_LIFECYCLE, proc.cap_id, i, PROC_EVT_RESET, PROC_STATE_UP as i32, 1, 1, 0)
+		local rc: i32 = proc_notify(proc, i, PROC_EVT_RESET, 0)
+		if rc ~= vt.VAPOR_OK then return rc end
+	end
+	return vt.VAPOR_OK
+end
+
+export function proc_register_listener(proc: *GengarProcess, listener_id: u32, tier: u32, notify_fn: u64, user_ctx: u64): i32
+	allocations none
+	syscalls none
+	if (proc as u64) == 0 or (proc.listeners as u64) == 0 or listener_id == 0 or notify_fn == 0 then return vt.VAPOR_ERR_INVAL end
+	for i in 0 ..< proc.listener_count do
+		if proc.listeners[i].listener_id == listener_id then return vt.GENGAR_ERR_DUPLICATE_ID end
+	end
+	if proc.listener_count >= proc.listener_cap then return vt.VAPOR_ERR_FULL end
+	local idx: u32 = proc.listener_count
+	local l: *GengarProcListener = &proc.listeners[idx]
+	l.listener_id = listener_id
+	l.tier = tier
+	l.reg_order = proc.next_reg_order
+	proc.next_reg_order += 1
+	l.enabled = 1
+	l.notify_fn = notify_fn
+	l.user_ctx = user_ctx
+	proc.listener_count += 1
+	local j: u32 = idx
+	while j > 0 do
+		local prev: *GengarProcListener = &proc.listeners[j - 1]
+		local cur: *GengarProcListener = &proc.listeners[j]
+		if prev.tier < cur.tier or (prev.tier == cur.tier and prev.reg_order <= cur.reg_order) then break end
+		local tmp: GengarProcListener = prev[0]
+		prev[0] = cur[0]
+		cur[0] = tmp
+		j -= 1
+	end
+	return vt.VAPOR_OK
+end
+
+export function proc_is_up(proc: *const GengarProcess, node_id: u32): bool
+	allocations none
+	syscalls none
+	calls none
+	if (proc as u64) == 0 or (proc.nodes as u64) == 0 or node_id >= proc.node_cap then return false end
+	return proc.nodes[node_id].state == PROC_STATE_UP
+end
+
+export function proc_is_crashed(proc: *const GengarProcess, node_id: u32): bool
+	allocations none
+	syscalls none
+	calls none
+	if (proc as u64) == 0 or (proc.nodes as u64) == 0 or node_id >= proc.node_cap then return false end
+	return proc.nodes[node_id].state == PROC_STATE_CRASHED
+end
+
+export function proc_incarnation(proc: *const GengarProcess, node_id: u32): u64
+	allocations none
+	syscalls none
+	calls none
+	if (proc as u64) == 0 or (proc.nodes as u64) == 0 or node_id >= proc.node_cap then return 0 end
+	return proc.nodes[node_id].incarnation
+end
+
+export function proc_volatile_gen(proc: *const GengarProcess, node_id: u32): u64
+	allocations none
+	syscalls none
+	calls none
+	if (proc as u64) == 0 or (proc.nodes as u64) == 0 or node_id >= proc.node_cap then return 0 end
+	return proc.nodes[node_id].volatile_gen
+end
+
+export function proc_io_begin(proc: *GengarProcess, node_id: u32): i32
+	allocations none
+	syscalls none
+	calls none
+	if (proc as u64) == 0 or (proc.nodes as u64) == 0 or node_id >= proc.node_cap then return vt.VAPOR_ERR_INVAL end
+	local n: *GengarProcNode = &proc.nodes[node_id]
+	if n.state ~= PROC_STATE_UP then return vt.VAPOR_ERR_CRASHED end
+	if n.pending_io_count == 0xFFFFFFFF then return vt.VAPOR_ERR_FULL end
+	n.pending_io_count += 1
+	return vt.VAPOR_OK
+end
+
+export function proc_io_end(proc: *GengarProcess, node_id: u32): i32
+	allocations none
+	syscalls none
+	calls none
+	if (proc as u64) == 0 or (proc.nodes as u64) == 0 or node_id >= proc.node_cap then return vt.VAPOR_ERR_INVAL end
+	local n: *GengarProcNode = &proc.nodes[node_id]
+	if n.pending_io_count == 0 then return vt.GENGAR_ERR_NOT_READY end
+	n.pending_io_count -= 1
+	return vt.VAPOR_OK
+end
+
+function proc_action(dec: *vhk.GengarHookDecision): i32
+	allocations none
+	syscalls none
+	calls none
+	if dec.action == vhk.DECISION_FAIL then
+		if dec.err_code ~= 0 then return dec.err_code end
+		return vt.VAPOR_ERR_DISABLED
+	end
+	if dec.action == vhk.DECISION_DROP then return vt.VAPOR_OK end
+	return vt.GENGAR_ERR_NOT_READY
+end
+
+export function proc_crash(proc: *GengarProcess, node_id: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (proc as u64) == 0 or (proc.nodes as u64) == 0 or node_id >= proc.node_cap then return vt.VAPOR_ERR_INVAL end
+	local dec: vhk.GengarHookDecision
+	local rc: i32 = proc_request(proc, vhk.OP_PROC_CRASH, node_id, now_ns, &dec)
+	if rc ~= vt.VAPOR_OK then return rc end
+	if dec.action ~= vhk.DECISION_PASS and dec.action ~= vhk.DECISION_DELAY then
+		proc.faults_injected += 1
+		return proc_action(&dec)
+	end
+	local n: *GengarProcNode = &proc.nodes[node_id]
+	if n.state == PROC_STATE_CRASHED then
+		n.crash_count += 1
+		return vt.VAPOR_OK
+	end
+	if n.state ~= PROC_STATE_UP then return vt.GENGAR_ERR_NOT_READY end
+	if dec.action == vhk.DECISION_DELAY then proc.faults_injected += 1 end
+	n.state = PROC_STATE_CRASHED
+	n.pending_io_count = 0
+	n.volatile_gen += 1
+	n.crash_count += 1
+	proc.total_crashes += 1
+	n.last_crash_ns = now_ns
+	vobs.obs_emit(proc.obs, now_ns, proc.cur_step, vobs.OBS_KIND_LIFECYCLE, proc.cap_id, node_id, vhk.OP_PROC_CRASH, PROC_STATE_CRASHED as i32, n.incarnation, n.volatile_gen, n.crash_count)
+	return proc_notify(proc, node_id, PROC_EVT_CRASH, now_ns)
+end
+
+export function proc_restart(proc: *GengarProcess, node_id: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (proc as u64) == 0 or (proc.nodes as u64) == 0 or node_id >= proc.node_cap then return vt.VAPOR_ERR_INVAL end
+	local dec: vhk.GengarHookDecision
+	local rc: i32 = proc_request(proc, vhk.OP_PROC_RESTART, node_id, now_ns, &dec)
+	if rc ~= vt.VAPOR_OK then return rc end
+	if dec.action ~= vhk.DECISION_PASS and dec.action ~= vhk.DECISION_DELAY then
+		proc.faults_injected += 1
+		return proc_action(&dec)
+	end
+	local n: *GengarProcNode = &proc.nodes[node_id]
+	if n.state ~= PROC_STATE_CRASHED then return vt.GENGAR_ERR_NOT_READY end
+	if dec.action == vhk.DECISION_DELAY then proc.faults_injected += 1 end
+	n.state = PROC_STATE_RESTARTING
+	n.incarnation += 1
+	n.volatile_gen += 1
+	n.restart_count += 1
+	proc.total_restarts += 1
+	n.last_restart_ns = now_ns
+	n.state = PROC_STATE_UP
+	vobs.obs_emit(proc.obs, now_ns, proc.cur_step, vobs.OBS_KIND_LIFECYCLE, proc.cap_id, node_id, vhk.OP_PROC_RESTART, PROC_STATE_UP as i32, n.incarnation, n.volatile_gen, n.restart_count)
+	return proc_notify(proc, node_id, PROC_EVT_RESTART, now_ns)
+end
+
+export function proc_snap_hash(proc: *const GengarProcess): u64
+	allocations none
+	syscalls none
+	if (proc as u64) == 0 then return 0 end
+	local h: u64 = 0x47454E4750524F43
+	h = vt.hash_mix_u64(h, proc.cap_id as u64)
+	h = vt.hash_mix_u64(h, proc.node_cap as u64)
+	h = vt.hash_mix_u64(h, proc.cur_step as u64)
+	h = vt.hash_mix_u64(h, proc.total_crashes)
+	h = vt.hash_mix_u64(h, proc.total_restarts)
+	h = vt.hash_mix_u64(h, proc.faults_injected)
+	for i in 0 ..< proc.node_cap do
+		local n: *const GengarProcNode = &proc.nodes[i]
+		h = vt.hash_mix_u64(h, n.state as u64)
+		h = vt.hash_mix_u64(h, n.pending_io_count as u64)
+		h = vt.hash_mix_u64(h, n.incarnation)
+		h = vt.hash_mix_u64(h, n.volatile_gen)
+		h = vt.hash_mix_u64(h, n.crash_count)
+		h = vt.hash_mix_u64(h, n.restart_count)
+		h = vt.hash_mix_u64(h, n.last_crash_ns)
+		h = vt.hash_mix_u64(h, n.last_restart_ns)
+	end
+	return h
+end
+
+end

@@ -1,0 +1,422 @@
+// src/resources.hydro — Gengar M3 Simulated Resource Limits & Pressure
+// Models per-node memory quotas, file descriptor limits, and queue slot pressure,
+// keeping simulated limits strictly separate from simulator buffer exhaustion.
+// Zero heap, zero libc, zero float/SIMD, 100% deterministic across x86_64 and aarch64.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/hooks.hydro" as vhk
+import "src/observe.hydro" as vobs
+
+export struct GengarResNode
+	mem_limit:        u64 // +0x00 0 = unlimited
+	mem_used:         u64 // +0x08
+	mem_peak:         u64 // +0x10
+	fd_limit:         u32 // +0x18 0 = unlimited
+	fd_used:          u32 // +0x1C
+	fd_peak:          u32 // +0x20
+	queue_limit:      u32 // +0x24 0 = unlimited
+	queue_used:       u32 // +0x28
+	next_fd:          u32 // +0x2C
+	alloc_count:      u64 // +0x30
+	alloc_fail_count: u64 // +0x38
+	fd_open_count:    u64 // +0x40
+	fd_fail_count:    u64 // +0x48
+end
+
+const assert(sizeof(GengarResNode) == 80)
+
+export struct GengarResAlloc
+	alloc_id: u64 // +0x00
+	bytes:    u64 // +0x08
+	node_id:  u32 // +0x10
+	active:   u32 // +0x14
+end
+
+const assert(sizeof(GengarResAlloc) == 24)
+
+export struct GengarResources
+	nodes:           *GengarResNode        // +0x00
+	allocs:          *GengarResAlloc       // +0x08
+	hooks:           *vhk.GengarHookRegistry // +0x10
+	obs:             *vobs.GengarObserver  // +0x18
+	node_cap:        u32                   // +0x20
+	alloc_cap:       u32                   // +0x24
+	cap_id:          u32                   // +0x28
+	cur_step:        u32                   // +0x2C
+	next_alloc_id:   u64                   // +0x30
+	faults_injected: u64                   // +0x38
+end
+
+const assert(sizeof(GengarResources) == 64)
+
+region text
+
+export function res_init(res: *GengarResources, nodes: *GengarResNode, node_cap: u32, allocs: *GengarResAlloc, alloc_cap: u32, cap_id: u32)
+	allocations none
+	syscalls none
+	smem.zero(res as *u8, sizeof(GengarResources))
+	res.nodes = nodes
+	if (nodes as u64) ~= 0 then
+		res.node_cap = node_cap
+	end
+	res.allocs = allocs
+	if (allocs as u64) ~= 0 then
+		res.alloc_cap = alloc_cap
+	end
+	res.cap_id = cap_id
+	res_reset(res)
+end
+
+export function res_set_hooks(res: *GengarResources, hooks: *vhk.GengarHookRegistry)
+	allocations none
+	syscalls none
+	calls none
+	if (res as u64) ~= 0 then
+		res.hooks = hooks
+	end
+end
+
+export function res_set_observer(res: *GengarResources, obs: *vobs.GengarObserver)
+	allocations none
+	syscalls none
+	calls none
+	if (res as u64) ~= 0 then
+		res.obs = obs
+	end
+end
+
+export function res_reset(res: *GengarResources): i32
+	allocations none
+	syscalls none
+	if (res as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if (res.allocs as u64) ~= 0 and res.alloc_cap > 0 then
+		smem.zero(res.allocs as *u8, (res.alloc_cap as usize) * sizeof(GengarResAlloc))
+	end
+	for i in 0 ..< res.node_cap do
+		res.nodes[i].mem_used = 0
+		res.nodes[i].mem_peak = 0
+		res.nodes[i].fd_used = 0
+		res.nodes[i].fd_peak = 0
+		res.nodes[i].queue_used = 0
+		res.nodes[i].next_fd = 3
+		res.nodes[i].alloc_count = 0
+		res.nodes[i].alloc_fail_count = 0
+		res.nodes[i].fd_open_count = 0
+		res.nodes[i].fd_fail_count = 0
+	end
+	res.cur_step = 0
+	res.next_alloc_id = 1
+	res.faults_injected = 0
+	return vt.VAPOR_OK
+end
+
+export function res_set_limits(res: *GengarResources, node_id: u32, mem_limit: u64, fd_limit: u32, queue_limit: u32): i32
+	allocations none
+	syscalls none
+	calls none
+	if (res as u64) == 0 or (res.nodes as u64) == 0 or node_id >= res.node_cap then
+		return vt.VAPOR_ERR_INVAL
+	end
+	res.nodes[node_id].mem_limit = mem_limit
+	res.nodes[node_id].fd_limit = fd_limit
+	res.nodes[node_id].queue_limit = queue_limit
+	return vt.VAPOR_OK
+end
+
+export function res_alloc(res: *GengarResources, node_id: u32, bytes: u64, now_ns: u64, out_alloc_id: *u64): i32
+	allocations none
+	syscalls none
+	if (res as u64) == 0 or (res.nodes as u64) == 0 or node_id >= res.node_cap or (out_alloc_id as u64) == 0 or bytes == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	out_alloc_id[0] = 0
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(res.hooks)
+	req.now_ns = now_ns
+	req.op_kind = vhk.OP_RES_ALLOC
+	req.cap_id = res.cap_id
+	req.node_id = node_id
+	req.size_or_len = bytes
+	local dec: vhk.GengarHookDecision
+	local hrc: i32 = vhk.hooks_eval(res.hooks, &req, &dec)
+	if hrc ~= vt.VAPOR_OK then
+		return hrc
+	end
+	local nd: *GengarResNode = &res.nodes[node_id]
+	if dec.action == vhk.DECISION_FAIL then
+		nd.alloc_fail_count = nd.alloc_fail_count + 1
+		res.faults_injected = res.faults_injected + 1
+		if dec.err_code ~= 0 then
+			return dec.err_code
+		end
+		return vt.GENGAR_ERR_NO_MEM
+	end
+	if dec.action == vhk.DECISION_STALL then
+		nd.alloc_fail_count = nd.alloc_fail_count + 1
+		res.faults_injected = res.faults_injected + 1
+		return vt.VAPOR_ERR_STALLED
+	end
+
+	// Check simulated memory limit (GENGAR_ERR_NO_MEM — distinct from simulator buffer VAPOR_ERR_FULL!)
+	if nd.mem_limit > 0 then
+		local next_used: u64 = vt.sat_add_u64(nd.mem_used, bytes)
+		if next_used > nd.mem_limit then
+			nd.alloc_fail_count = nd.alloc_fail_count + 1
+			return vt.GENGAR_ERR_NO_MEM
+		end
+	end
+
+	// Find simulator tracking slot (VAPOR_ERR_FULL if simulator tracking table is exhausted)
+	local slot: u32 = res.alloc_cap
+	if (res.allocs as u64) ~= 0 then
+		for i in 0 ..< res.alloc_cap do
+			if res.allocs[i].active == 0 then
+				slot = i
+				break
+			end
+		end
+	end
+	if slot >= res.alloc_cap then
+		return vt.VAPOR_ERR_FULL
+	end
+
+	local aid: u64 = res.next_alloc_id
+	res.next_alloc_id = aid + 1
+	res.allocs[slot].alloc_id = aid
+	res.allocs[slot].bytes = bytes
+	res.allocs[slot].node_id = node_id
+	res.allocs[slot].active = 1
+
+	nd.mem_used = vt.sat_add_u64(nd.mem_used, bytes)
+	if nd.mem_used > nd.mem_peak then
+		nd.mem_peak = nd.mem_used
+	end
+	nd.alloc_count = nd.alloc_count + 1
+	out_alloc_id[0] = aid
+	return vt.VAPOR_OK
+end
+
+export function res_free(res: *GengarResources, node_id: u32, alloc_id: u64, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (res as u64) == 0 or (res.nodes as u64) == 0 or (res.allocs as u64) == 0 or node_id >= res.node_cap or alloc_id == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(res.hooks)
+	req.now_ns = now_ns
+	req.op_kind = vhk.OP_RES_FREE
+	req.cap_id = res.cap_id
+	req.node_id = node_id
+	req.handle_or_key = alloc_id
+	local dec: vhk.GengarHookDecision
+	local hrc: i32 = vhk.hooks_eval(res.hooks, &req, &dec)
+	if hrc ~= vt.VAPOR_OK then
+		return hrc
+	end
+	if dec.action == vhk.DECISION_FAIL then
+		res.faults_injected = res.faults_injected + 1
+		if dec.err_code ~= 0 then
+			return dec.err_code
+		end
+		return vt.VAPOR_ERR_DISABLED
+	end
+	for i in 0 ..< res.alloc_cap do
+		if res.allocs[i].active ~= 0 and res.allocs[i].alloc_id == alloc_id and res.allocs[i].node_id == node_id then
+			local bytes: u64 = res.allocs[i].bytes
+			res.allocs[i].active = 0
+			res.allocs[i].alloc_id = 0
+			res.allocs[i].bytes = 0
+			if res.nodes[node_id].mem_used >= bytes then
+				res.nodes[node_id].mem_used = res.nodes[node_id].mem_used - bytes
+			else
+				res.nodes[node_id].mem_used = 0
+			end
+			return vt.VAPOR_OK
+		end
+	end
+	return vt.VAPOR_ERR_NOT_FOUND
+end
+
+export function res_fd_open(res: *GengarResources, node_id: u32, now_ns: u64, out_fd: *u32): i32
+	allocations none
+	syscalls none
+	if (res as u64) == 0 or (res.nodes as u64) == 0 or node_id >= res.node_cap or (out_fd as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	out_fd[0] = 0
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(res.hooks)
+	req.now_ns = now_ns
+	req.op_kind = vhk.OP_RES_FD_OPEN
+	req.cap_id = res.cap_id
+	req.node_id = node_id
+	local dec: vhk.GengarHookDecision
+	local hrc: i32 = vhk.hooks_eval(res.hooks, &req, &dec)
+	if hrc ~= vt.VAPOR_OK then
+		return hrc
+	end
+	local nd: *GengarResNode = &res.nodes[node_id]
+	if dec.action == vhk.DECISION_FAIL then
+		nd.fd_fail_count = nd.fd_fail_count + 1
+		res.faults_injected = res.faults_injected + 1
+		if dec.err_code ~= 0 then
+			return dec.err_code
+		end
+		return vt.GENGAR_ERR_NO_FD
+	end
+	if dec.action == vhk.DECISION_STALL then
+		nd.fd_fail_count = nd.fd_fail_count + 1
+		res.faults_injected = res.faults_injected + 1
+		return vt.VAPOR_ERR_STALLED
+	end
+	if nd.fd_limit > 0 and nd.fd_used >= nd.fd_limit then
+		nd.fd_fail_count = nd.fd_fail_count + 1
+		return vt.GENGAR_ERR_NO_FD
+	end
+	nd.fd_used = nd.fd_used + 1
+	if nd.fd_used > nd.fd_peak then
+		nd.fd_peak = nd.fd_used
+	end
+	nd.fd_open_count = nd.fd_open_count + 1
+	local fd: u32 = nd.next_fd
+	nd.next_fd = fd + 1
+	out_fd[0] = fd
+	return vt.VAPOR_OK
+end
+
+export function res_fd_close(res: *GengarResources, node_id: u32, fd: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (res as u64) == 0 or (res.nodes as u64) == 0 or node_id >= res.node_cap or fd == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(res.hooks)
+	req.now_ns = now_ns
+	req.op_kind = vhk.OP_RES_FD_CLOSE
+	req.cap_id = res.cap_id
+	req.node_id = node_id
+	req.handle_or_key = fd as u64
+	local dec: vhk.GengarHookDecision
+	local hrc: i32 = vhk.hooks_eval(res.hooks, &req, &dec)
+	if hrc ~= vt.VAPOR_OK then
+		return hrc
+	end
+	if dec.action == vhk.DECISION_FAIL then
+		res.faults_injected = res.faults_injected + 1
+		if dec.err_code ~= 0 then
+			return dec.err_code
+		end
+		return vt.VAPOR_ERR_DISABLED
+	end
+	if res.nodes[node_id].fd_used == 0 then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	res.nodes[node_id].fd_used = res.nodes[node_id].fd_used - 1
+	return vt.VAPOR_OK
+end
+
+export function res_queue_acquire(res: *GengarResources, node_id: u32, count: u32): i32
+	allocations none
+	syscalls none
+	calls none
+	if (res as u64) == 0 or (res.nodes as u64) == 0 or node_id >= res.node_cap then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local nd: *GengarResNode = &res.nodes[node_id]
+	if nd.queue_limit > 0 and (nd.queue_used + count) > nd.queue_limit then
+		return vt.VAPOR_ERR_FULL
+	end
+	nd.queue_used = nd.queue_used + count
+	return vt.VAPOR_OK
+end
+
+export function res_queue_release(res: *GengarResources, node_id: u32, count: u32): i32
+	allocations none
+	syscalls none
+	calls none
+	if (res as u64) == 0 or (res.nodes as u64) == 0 or node_id >= res.node_cap then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local nd: *GengarResNode = &res.nodes[node_id]
+	if count >= nd.queue_used then
+		nd.queue_used = 0
+	else
+		nd.queue_used = nd.queue_used - count
+	end
+	return vt.VAPOR_OK
+end
+
+// On node crash: release all volatile allocations, open FDs, and queue slots for node_id.
+export function res_on_node_crash(res: *GengarResources, node_id: u32, now_ns: u64): u32
+	allocations none
+	syscalls none
+	if (res as u64) == 0 or (res.nodes as u64) == 0 or node_id >= res.node_cap then
+		return 0
+	end
+	local freed: u32 = 0
+	if (res.allocs as u64) ~= 0 then
+		for i in 0 ..< res.alloc_cap do
+			if res.allocs[i].active ~= 0 and res.allocs[i].node_id == node_id then
+				res.allocs[i].active = 0
+				res.allocs[i].alloc_id = 0
+				res.allocs[i].bytes = 0
+				freed = freed + 1
+			end
+		end
+	end
+	local nd: *GengarResNode = &res.nodes[node_id]
+	freed = freed + nd.fd_used + nd.queue_used
+	nd.mem_used = 0
+	nd.fd_used = 0
+	nd.queue_used = 0
+	nd.next_fd = 3
+	if (res.obs as u64) ~= 0 and res.obs.enabled ~= 0 then
+		vobs.obs_emit(res.obs, now_ns, res.cur_step, vobs.OBS_KIND_LIFECYCLE, res.cap_id, node_id, vhk.OP_PROC_CRASH, freed as i32, 0, 0, 0)
+	end
+	return freed
+end
+
+export function res_is_clean(res: *const GengarResources, node_id: u32): u32
+	allocations none
+	syscalls none
+	calls none
+	if (res as u64) == 0 or (res.nodes as u64) == 0 or node_id >= res.node_cap then
+		return 0
+	end
+	local nd: *const GengarResNode = &res.nodes[node_id]
+	if nd.mem_used == 0 and nd.fd_used == 0 and nd.queue_used == 0 then
+		return 1
+	end
+	return 0
+end
+
+export function res_snap_hash(res: *const GengarResources): u64
+	allocations none
+	syscalls none
+	if (res as u64) == 0 then
+		return 0
+	end
+	local h: u64 = 0x524553534E415033 // "RESSNAP3"
+	h = vt.hash_mix_u64(h, res.next_alloc_id)
+	h = vt.hash_mix_u64(h, res.faults_injected)
+	for i in 0 ..< res.node_cap do
+		local nd: *const GengarResNode = &res.nodes[i]
+		h = vt.hash_mix_u64(h, nd.mem_used)
+		h = vt.hash_mix_u64(h, ((nd.fd_used as u64) << 32) | (nd.queue_used as u64))
+		h = vt.hash_mix_u64(h, nd.alloc_fail_count)
+	end
+	return h
+end
+
+end

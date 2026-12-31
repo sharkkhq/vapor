@@ -1,0 +1,908 @@
+// src/net_v2.hydro — Gengar M3 Directional Network Capability
+// Directional links, bandwidth serialization pacing, queue pressure, connection state,
+// deterministic delivery ordering (deliver_at_ns, link_seq, pkt_seq), push/pull equivalence,
+// partition healing, crash/reboot queue semantics, and hook interception.
+// Zero heap, zero libc, zero float/SIMD, 100% deterministic across x86_64 and aarch64.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/hooks.hydro" as vhk
+import "src/observe.hydro" as vobs
+import "vapor/dispatch.asm" as disp
+
+// ============================================================================
+// Connection & Packet Flags
+// ============================================================================
+
+export const CONN_CLOSED:      u32 = 0
+export const CONN_CONNECTING:  u32 = 1
+export const CONN_ESTABLISHED: u32 = 2
+export const CONN_HALF_CLOSED: u32 = 3
+
+export const NET2_PKT_OCCUPIED:  u32 = 1
+export const NET2_PKT_CORRUPTED: u32 = 2
+export const NET2_PKT_DUP:       u32 = 4
+
+// ============================================================================
+// POD Structs (Caller-Owned Storage)
+// ============================================================================
+
+export struct GengarNetLink
+	src_node:        u32 // +0x00
+	dst_node:        u32 // +0x04
+	partitioned:     u32 // +0x08 1 = directional src -> dst blocked
+	max_queue_pkts:  u32 // +0x0C 0 = unlimited
+	max_queue_bytes: u32 // +0x10 0 = unlimited
+	queued_pkts:     u32 // +0x14
+	queued_bytes:    u32 // +0x18
+	conn_state:      u32 // +0x1C CONN_*
+	base_latency_ns: u64 // +0x20
+	bandwidth_bps:   u64 // +0x28 bytes/sec (0 = unlimited)
+	next_free_tx_ns: u64 // +0x30 serialization pacing clock
+	link_seq:        u64 // +0x38 monotonic per-link sequence
+end
+
+const assert(sizeof(GengarNetLink) == 64)
+
+export struct GengarNetV2Pkt
+	deliver_at_ns: u64 // +0x00
+	link_seq:      u64 // +0x08
+	pkt_seq:       u64 // +0x10
+	op_id:         u64 // +0x18
+	src_node:      u32 // +0x20
+	dst_node:      u32 // +0x24
+	payload_off:   u32 // +0x28
+	payload_len:   u32 // +0x2C
+	flags:         u32 // +0x30
+	_pad:          u32 // +0x34
+end
+
+const assert(sizeof(GengarNetV2Pkt) == 56)
+
+export struct GengarNetV2
+	links:            *GengarNetLink       // +0x00
+	pkts:             *GengarNetV2Pkt      // +0x08
+	payload_buf:      *u8                  // +0x10
+	hooks:            *vhk.GengarHookRegistry // +0x18
+	obs:              *vobs.GengarObserver // +0x20
+	deliver_fn:       u64                  // +0x28
+	deliver_ctx:      u64                  // +0x30
+	link_cap:         u32                  // +0x38
+	link_count:       u32                  // +0x3C
+	pkt_cap:          u32                  // +0x40
+	pkt_in_flight:    u32                  // +0x44
+	payload_cap:      u32                  // +0x48
+	payload_used:     u32                  // +0x4C
+	node_cap:         u32                  // +0x50
+	cap_id:           u32                  // +0x54
+	cur_step:         u32                  // +0x58
+	_pad:             u32                  // +0x5C
+	crashed_mask:     u64                  // +0x60
+	last_now_ns:      u64                  // +0x68
+	pkt_seq:          u64                  // +0x70
+	sent_count:       u64                  // +0x78
+	delivered_count:  u64                  // +0x80
+	dropped_count:    u64                  // +0x88
+	queue_drop_count: u64                  // +0x90
+	corrupted_count:  u64                  // +0x98
+	faults_injected:  u64                  // +0xA0
+end
+
+const assert(sizeof(GengarNetV2) == 168)
+
+region text
+
+function node_bit(n: u32): u64
+	allocations none
+	syscalls none
+	calls none
+	if n >= 64 then
+		return 0
+	end
+	return (1 as u64) << (n as u64)
+end
+
+function is_node_crashed(net: *const GengarNetV2, node_id: u32): bool
+	allocations none
+	syscalls none
+	if node_id >= 64 then
+		return false
+	end
+	return (net.crashed_mask & node_bit(node_id)) ~= 0
+end
+
+function find_link(net: *const GengarNetV2, src: u32, dst: u32): i32
+	allocations none
+	syscalls none
+	calls none
+	if (net.links as u64) == 0 then
+		return -1
+	end
+	for i in 0 ..< net.link_count do
+		if net.links[i].src_node == src and net.links[i].dst_node == dst then
+			return i as i32
+		end
+	end
+	return -1
+end
+
+function compact_payload_if_empty(net: *GengarNetV2)
+	allocations none
+	syscalls none
+	calls none
+	if net.pkt_in_flight == 0 then
+		net.payload_used = 0
+	end
+end
+
+// ============================================================================
+// Lifecycle & Configuration
+// ============================================================================
+
+export function net_v2_init(net: *GengarNetV2, links: *GengarNetLink, link_cap: u32, pkts: *GengarNetV2Pkt, pkt_cap: u32, payload_buf: *u8, payload_cap: u32, node_cap: u32, cap_id: u32)
+	allocations none
+	syscalls none
+	smem.zero(net as *u8, sizeof(GengarNetV2))
+	net.links = links
+	if (links as u64) ~= 0 then
+		net.link_cap = link_cap
+	end
+	net.pkts = pkts
+	if (pkts as u64) ~= 0 then
+		net.pkt_cap = pkt_cap
+	end
+	net.payload_buf = payload_buf
+	if (payload_buf as u64) ~= 0 then
+		net.payload_cap = payload_cap
+	end
+	net.node_cap = node_cap
+	net.cap_id = cap_id
+	net_v2_reset(net)
+end
+
+export function net_v2_set_hooks(net: *GengarNetV2, hooks: *vhk.GengarHookRegistry)
+	allocations none
+	syscalls none
+	calls none
+	if (net as u64) ~= 0 then
+		net.hooks = hooks
+	end
+end
+
+export function net_v2_set_observer(net: *GengarNetV2, obs: *vobs.GengarObserver)
+	allocations none
+	syscalls none
+	calls none
+	if (net as u64) ~= 0 then
+		net.obs = obs
+	end
+end
+
+export function net_v2_set_deliver_cb(net: *GengarNetV2, deliver_fn: u64, deliver_ctx: u64)
+	allocations none
+	syscalls none
+	calls none
+	if (net as u64) ~= 0 then
+		net.deliver_fn = deliver_fn
+		net.deliver_ctx = deliver_ctx
+	end
+end
+
+export function net_v2_reset(net: *GengarNetV2): i32
+	allocations none
+	syscalls none
+	if (net as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if (net.pkts as u64) ~= 0 and net.pkt_cap > 0 then
+		smem.zero(net.pkts as *u8, (net.pkt_cap as usize) * sizeof(GengarNetV2Pkt))
+	end
+	for i in 0 ..< net.link_count do
+		net.links[i].partitioned = 0
+		net.links[i].queued_pkts = 0
+		net.links[i].queued_bytes = 0
+		net.links[i].conn_state = CONN_CLOSED
+		net.links[i].next_free_tx_ns = 0
+		net.links[i].link_seq = 0
+	end
+	net.pkt_in_flight = 0
+	net.payload_used = 0
+	net.cur_step = 0
+	net.crashed_mask = 0
+	net.last_now_ns = 0
+	net.pkt_seq = 0
+	net.sent_count = 0
+	net.delivered_count = 0
+	net.dropped_count = 0
+	net.queue_drop_count = 0
+	net.corrupted_count = 0
+	net.faults_injected = 0
+	return vt.VAPOR_OK
+end
+
+export function net_v2_config_link(net: *GengarNetV2, src: u32, dst: u32, base_latency_ns: u64, bandwidth_bps: u64, max_queue_pkts: u32, max_queue_bytes: u32): i32
+	allocations none
+	syscalls none
+	if (net as u64) == 0 or (net.links as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local idx: i32 = find_link(net, src, dst)
+	if idx < 0 then
+		if net.link_count >= net.link_cap then
+			return vt.VAPOR_ERR_FULL
+		end
+		idx = net.link_count as i32
+		net.link_count = net.link_count + 1
+		smem.zero(&net.links[idx as u32] as *u8, sizeof(GengarNetLink))
+		net.links[idx as u32].src_node = src
+		net.links[idx as u32].dst_node = dst
+	end
+	local l: *GengarNetLink = &net.links[idx as u32]
+	l.base_latency_ns = base_latency_ns
+	l.bandwidth_bps = bandwidth_bps
+	l.max_queue_pkts = max_queue_pkts
+	l.max_queue_bytes = max_queue_bytes
+	return vt.VAPOR_OK
+end
+
+export function net_v2_set_partition(net: *GengarNetV2, src: u32, dst: u32, partitioned: u32): i32
+	allocations none
+	syscalls none
+	if (net as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local idx: i32 = find_link(net, src, dst)
+	if idx < 0 then
+		local rc: i32 = net_v2_config_link(net, src, dst, 0, 0, 0, 0)
+		if rc ~= vt.VAPOR_OK then
+			return rc
+		end
+		idx = find_link(net, src, dst)
+	end
+	if partitioned ~= 0 then
+		net.links[idx as u32].partitioned = 1
+	else
+		net.links[idx as u32].partitioned = 0
+	end
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// Connection Lifecycle
+// ============================================================================
+
+export function net_v2_connect(net: *GengarNetV2, src: u32, dst: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (net as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if is_node_crashed(net, src) or is_node_crashed(net, dst) then
+		return vt.VAPOR_ERR_CRASHED
+	end
+	local idx: i32 = find_link(net, src, dst)
+	if idx < 0 then
+		local rc: i32 = net_v2_config_link(net, src, dst, 0, 0, 0, 0)
+		if rc ~= vt.VAPOR_OK then
+			return rc
+		end
+		idx = find_link(net, src, dst)
+	end
+	if net.links[idx as u32].partitioned ~= 0 then
+		return vt.GENGAR_ERR_TIMEOUT
+	end
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(net.hooks)
+	req.now_ns = now_ns
+	req.op_kind = vhk.OP_NET_CONNECT
+	req.cap_id = net.cap_id
+	req.node_id = src
+	req.peer_node = dst
+
+	local dec: vhk.GengarHookDecision
+	local hrc: i32 = vhk.hooks_eval(net.hooks, &req, &dec)
+	if hrc ~= vt.VAPOR_OK then
+		return hrc
+	end
+	if dec.action == vhk.DECISION_FAIL then
+		net.faults_injected = net.faults_injected + 1
+		if dec.err_code ~= 0 then
+			return dec.err_code
+		end
+		return vt.GENGAR_ERR_CLOSED
+	end
+	if dec.action == vhk.DECISION_DROP or dec.action == vhk.DECISION_STALL then
+		net.faults_injected = net.faults_injected + 1
+		return vt.VAPOR_ERR_STALLED
+	end
+	net.links[idx as u32].conn_state = CONN_ESTABLISHED
+	return vt.VAPOR_OK
+end
+
+export function net_v2_disconnect(net: *GengarNetV2, src: u32, dst: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (net as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	local idx: i32 = find_link(net, src, dst)
+	if idx < 0 then
+		return vt.VAPOR_ERR_NOT_FOUND
+	end
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = vhk.hooks_next_op_id(net.hooks)
+	req.now_ns = now_ns
+	req.op_kind = vhk.OP_NET_DISCONNECT
+	req.cap_id = net.cap_id
+	req.node_id = src
+	req.peer_node = dst
+	local dec: vhk.GengarHookDecision
+	local hrc: i32 = vhk.hooks_eval(net.hooks, &req, &dec)
+	if hrc ~= vt.VAPOR_OK then
+		return hrc
+	end
+	if dec.action == vhk.DECISION_FAIL then
+		net.faults_injected = net.faults_injected + 1
+		if dec.err_code ~= 0 then
+			return dec.err_code
+		end
+		return vt.VAPOR_ERR_DISABLED
+	end
+	net.links[idx as u32].conn_state = CONN_CLOSED
+	return vt.VAPOR_OK
+end
+
+export function net_v2_conn_state(net: *const GengarNetV2, src: u32, dst: u32): u32
+	allocations none
+	syscalls none
+	if (net as u64) == 0 then
+		return CONN_CLOSED
+	end
+	local idx: i32 = find_link(net, src, dst)
+	if idx < 0 then
+		return CONN_CLOSED
+	end
+	return net.links[idx as u32].conn_state
+end
+
+// ============================================================================
+// Send Path (Atomic Capacity Check, Bandwidth Pacing, Queue Pressure, Hooks)
+// ============================================================================
+
+export function net_v2_send(net: *GengarNetV2, src: u32, dst: u32, data: *const u8, len: u32, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (net as u64) == 0 or (net.pkts as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if len > 0 and (data as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if is_node_crashed(net, src) then
+		return vt.VAPOR_ERR_CRASHED
+	end
+
+	local op_id: u64 = vhk.hooks_next_op_id(net.hooks)
+	local req: vhk.GengarOpReq
+	smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+	req.op_id = op_id
+	req.now_ns = now_ns
+	req.op_kind = vhk.OP_NET_SEND
+	req.cap_id = net.cap_id
+	req.node_id = src
+	req.peer_node = dst
+	req.size_or_len = len as u64
+	req.payload_ptr = data as u64
+	req.payload_len = len
+	req.payload_cap = len
+
+	local dec: vhk.GengarHookDecision
+	local hrc: i32 = vhk.hooks_eval(net.hooks, &req, &dec)
+	if hrc ~= vt.VAPOR_OK then
+		return hrc
+	end
+
+	if dec.action == vhk.DECISION_FAIL then
+		net.faults_injected = net.faults_injected + 1
+		if dec.err_code ~= 0 then
+			return dec.err_code
+		end
+		return vt.VAPOR_ERR_DISABLED
+	end
+	if dec.action == vhk.DECISION_STALL then
+		net.faults_injected = net.faults_injected + 1
+		return vt.VAPOR_ERR_STALLED
+	end
+	if dec.action == vhk.DECISION_DROP then
+		net.dropped_count = net.dropped_count + 1
+		net.faults_injected = net.faults_injected + 1
+		return vt.VAPOR_OK
+	end
+
+	local actual_dst: u32 = dst
+	if dec.action == vhk.DECISION_REDIRECT or (dec.flags & vhk.DEC_MOD_REDIRECT) ~= 0 then
+		actual_dst = dec.redirect_node
+		net.faults_injected = net.faults_injected + 1
+	end
+
+	local copies: u32 = 1
+	if dec.action == vhk.DECISION_DUPLICATE or (dec.flags & vhk.DEC_MOD_DUPLICATE) ~= 0 then
+		local extra: u32 = dec.dup_count
+		if extra == 0 then
+			extra = 1
+		end
+		copies = vt.sat_add_u32(1, extra)
+		net.faults_injected = net.faults_injected + 1
+	end
+
+	local extra_delay_ns: u64 = 0
+	if dec.action == vhk.DECISION_DELAY or (dec.flags & vhk.DEC_MOD_DELAY) ~= 0 then
+		extra_delay_ns = dec.delay_ns
+		net.faults_injected = net.faults_injected + 1
+	end
+
+	local do_corrupt: bool = (dec.action == vhk.DECISION_CORRUPT) or ((dec.flags & vhk.DEC_MOD_CORRUPT) ~= 0)
+
+	// Look up directional link (optional; unconfigured link has 0 latency, unlimited bw/queue)
+	local lidx: i32 = find_link(net, src, actual_dst)
+	if lidx >= 0 then
+		local lnk: *GengarNetLink = &net.links[lidx as u32]
+		if lnk.partitioned ~= 0 then
+			net.dropped_count = net.dropped_count + 1
+			net.faults_injected = net.faults_injected + 1
+			return vt.VAPOR_OK
+		end
+		// Check link queue pressure atomically before mutating anything
+		if lnk.max_queue_pkts > 0 and (lnk.queued_pkts + copies) > lnk.max_queue_pkts then
+			net.queue_drop_count = net.queue_drop_count + 1
+			return vt.VAPOR_ERR_FULL
+		end
+		local total_bytes_u64: u64 = (len as u64) * (copies as u64)
+		if lnk.max_queue_bytes > 0 and ((lnk.queued_bytes as u64) + total_bytes_u64) > (lnk.max_queue_bytes as u64) then
+			net.queue_drop_count = net.queue_drop_count + 1
+			return vt.VAPOR_ERR_FULL
+		end
+	end
+
+	// Check simulator packet & payload buffer capacity atomically before mutating anything!
+	compact_payload_if_empty(net)
+	if (net.pkt_in_flight + copies) > net.pkt_cap then
+		return vt.VAPOR_ERR_FULL
+	end
+	local need_payload: u64 = (len as u64) * (copies as u64)
+	if need_payload > 0 and ((net.payload_buf as u64) == 0 or ((net.payload_used as u64) + need_payload) > (net.payload_cap as u64)) then
+		return vt.VAPOR_ERR_FULL
+	end
+
+	// Compute deterministic delivery time including bandwidth serialization pacing
+	local base_lat: u64 = 0
+	local tx_start: u64 = now_ns
+	local ser_ns: u64 = 0
+	local lseq: u64 = 0
+	if lidx >= 0 then
+		local lnk: *GengarNetLink = &net.links[lidx as u32]
+		base_lat = lnk.base_latency_ns
+		if lnk.bandwidth_bps > 0 and len > 0 then
+			if lnk.next_free_tx_ns > tx_start then
+				tx_start = lnk.next_free_tx_ns
+			end
+			// Deterministic integer division: ceil-floor truncation toward zero, minimum 1ns if len>0
+			ser_ns = ((len as u64) * 1000000000) / lnk.bandwidth_bps
+			if ser_ns == 0 then
+				ser_ns = 1
+			end
+			lnk.next_free_tx_ns = vt.sat_add_u64(tx_start, ser_ns * (copies as u64))
+		end
+		lnk.queued_pkts = lnk.queued_pkts + copies
+		lnk.queued_bytes = lnk.queued_bytes + (need_payload as u32)
+	end
+
+	// Enqueue all copies
+	for c in 0 ..< copies do
+		local slot: u32 = net.pkt_cap
+		for i in 0 ..< net.pkt_cap do
+			if (net.pkts[i].flags & NET2_PKT_OCCUPIED) == 0 then
+				slot = i
+				break
+			end
+		end
+		if slot >= net.pkt_cap then
+			return vt.VAPOR_ERR_FULL
+		end
+		local off: u32 = net.payload_used
+		if len > 0 then
+			smem.copy(&net.payload_buf[off as usize], data, len as usize)
+			if do_corrupt then
+				local bidx: u32 = dec.corrupt_byte_idx % len
+				local xmask: u8 = (dec.corrupt_xor_mask & 0xFF) as u8
+				if xmask == 0 then
+					xmask = 0xFF
+				end
+				net.payload_buf[(off + bidx) as usize] = net.payload_buf[(off + bidx) as usize] ^ xmask
+				net.corrupted_count = net.corrupted_count + 1
+				net.faults_injected = net.faults_injected + 1
+			end
+			net.payload_used = net.payload_used + len
+		end
+
+		net.pkt_seq = net.pkt_seq + 1
+		if lidx >= 0 then
+			net.links[lidx as u32].link_seq = net.links[lidx as u32].link_seq + 1
+			lseq = net.links[lidx as u32].link_seq
+		else
+			lseq = net.pkt_seq
+		end
+
+		local p: *GengarNetV2Pkt = &net.pkts[slot]
+		local copy_ser: u64 = ser_ns * ((c + 1) as u64)
+		p.deliver_at_ns = vt.sat_add_u64(vt.sat_add_u64(tx_start, copy_ser), vt.sat_add_u64(base_lat, extra_delay_ns))
+		p.link_seq = lseq
+		p.pkt_seq = net.pkt_seq
+		p.op_id = op_id
+		p.src_node = src
+		p.dst_node = actual_dst
+		p.payload_off = off
+		p.payload_len = len
+		p.flags = NET2_PKT_OCCUPIED
+		if do_corrupt then
+			p.flags = p.flags | NET2_PKT_CORRUPTED
+		end
+		if c > 0 then
+			p.flags = p.flags | NET2_PKT_DUP
+		end
+		net.pkt_in_flight = net.pkt_in_flight + 1
+	end
+
+	net.sent_count = net.sent_count + 1
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// Deterministic Packet Selection (Shared by Push & Pull for Proven Equivalence)
+// Order: (deliver_at_ns ASC, link_seq ASC, pkt_seq ASC)
+// ============================================================================
+
+function find_next_due_slot(net: *const GengarNetV2, now_ns: u64, filter_dst: u32): i32
+	allocations none
+	syscalls none
+	calls none
+	local best: i32 = -1
+	for i in 0 ..< net.pkt_cap do
+		local p: *const GengarNetV2Pkt = &net.pkts[i]
+		if (p.flags & NET2_PKT_OCCUPIED) == 0 then
+			continue
+		end
+		if p.deliver_at_ns > now_ns then
+			continue
+		end
+		if filter_dst ~= vt.NODE_ALL and p.dst_node ~= filter_dst then
+			continue
+		end
+		if best < 0 then
+			best = i as i32
+		else
+			local bp: *const GengarNetV2Pkt = &net.pkts[best as u32]
+			if p.deliver_at_ns < bp.deliver_at_ns then
+				best = i as i32
+			elseif p.deliver_at_ns == bp.deliver_at_ns then
+				if p.link_seq < bp.link_seq then
+					best = i as i32
+				elseif p.link_seq == bp.link_seq and p.pkt_seq < bp.pkt_seq then
+					best = i as i32
+				end
+			end
+		end
+	end
+	return best
+end
+
+function release_pkt_slot(net: *GengarNetV2, slot: u32)
+	allocations none
+	syscalls none
+	local p: *GengarNetV2Pkt = &net.pkts[slot]
+	local lidx: i32 = find_link(net, p.src_node, p.dst_node)
+	if lidx >= 0 then
+		local lnk: *GengarNetLink = &net.links[lidx as u32]
+		if lnk.queued_pkts > 0 then
+			lnk.queued_pkts = lnk.queued_pkts - 1
+		end
+		if lnk.queued_bytes >= p.payload_len then
+			lnk.queued_bytes = lnk.queued_bytes - p.payload_len
+		else
+			lnk.queued_bytes = 0
+		end
+	end
+	p.flags = 0
+	if net.pkt_in_flight > 0 then
+		net.pkt_in_flight = net.pkt_in_flight - 1
+	end
+	compact_payload_if_empty(net)
+end
+
+// Push delivery: deliver all due packets in exact deterministic order via deliver_fn.
+export function net_v2_deliver_due(net: *GengarNetV2, now_ns: u64): i32
+	allocations none
+	syscalls none
+	if (net as u64) == 0 or (net.pkts as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	net.last_now_ns = now_ns
+	while true do
+		local slot_i: i32 = find_next_due_slot(net, now_ns, vt.NODE_ALL)
+		if slot_i < 0 then
+			break
+		end
+		local slot: u32 = slot_i as u32
+		local p: GengarNetV2Pkt = net.pkts[slot]
+
+		// Drop if destination node is crashed
+		if is_node_crashed(net, p.dst_node) then
+			release_pkt_slot(net, slot)
+			net.dropped_count = net.dropped_count + 1
+			continue
+		end
+
+		// Evaluate OP_NET_RECV hook
+		local req: vhk.GengarOpReq
+		smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+		req.op_id = vhk.hooks_next_op_id(net.hooks)
+		req.parent_op_id = p.op_id
+		req.now_ns = now_ns
+		req.op_kind = vhk.OP_NET_RECV
+		req.cap_id = net.cap_id
+		req.node_id = p.dst_node
+		req.peer_node = p.src_node
+		req.size_or_len = p.payload_len as u64
+		if p.payload_len > 0 and (net.payload_buf as u64) ~= 0 then
+			req.payload_ptr = (&net.payload_buf[p.payload_off as usize]) as u64
+			req.payload_len = p.payload_len
+			req.payload_cap = p.payload_len
+		end
+
+		local dec: vhk.GengarHookDecision
+		local hrc: i32 = vhk.hooks_eval(net.hooks, &req, &dec)
+		if hrc ~= vt.VAPOR_OK then
+			return hrc
+		end
+		if dec.action == vhk.DECISION_DELAY or (dec.flags & vhk.DEC_MOD_DELAY) ~= 0 then
+			local d: u64 = dec.delay_ns
+			if d == 0 then
+				d = 1
+			end
+			net.pkts[slot].deliver_at_ns = vt.sat_add_u64(now_ns, d)
+			net.faults_injected = net.faults_injected + 1
+			continue
+		end
+		if dec.action == vhk.DECISION_DROP or dec.action == vhk.DECISION_FAIL or dec.action == vhk.DECISION_STALL then
+			release_pkt_slot(net, slot)
+			net.dropped_count = net.dropped_count + 1
+			net.faults_injected = net.faults_injected + 1
+			continue
+		end
+
+		local data_ptr: *const u8 = &net.payload_buf[p.payload_off as usize]
+		if (dec.action == vhk.DECISION_CORRUPT or (dec.flags & vhk.DEC_MOD_CORRUPT) ~= 0) and p.payload_len > 0 then
+			local bidx: u32 = dec.corrupt_byte_idx % p.payload_len
+			local xmask: u8 = (dec.corrupt_xor_mask & 0xFF) as u8
+			if xmask == 0 then
+				xmask = 0xFF
+			end
+			net.payload_buf[(p.payload_off + bidx) as usize] = net.payload_buf[(p.payload_off + bidx) as usize] ^ xmask
+			net.corrupted_count = net.corrupted_count + 1
+			net.faults_injected = net.faults_injected + 1
+		end
+
+		release_pkt_slot(net, slot)
+		net.delivered_count = net.delivered_count + 1
+
+		if net.deliver_fn ~= 0 then
+			local packed: u64 = ((p.src_node as u64) << 32) | (p.dst_node as u64)
+			local drc: i32 = disp.call_net_deliver(net.deliver_fn, net.deliver_ctx, packed, data_ptr, p.payload_len)
+			if drc ~= vt.VAPOR_OK then
+				return drc
+			end
+		end
+	end
+	return vt.VAPOR_OK
+end
+
+// Pull delivery: pop the next due packet for dst in the exact same deterministic order.
+export function net_v2_recv(net: *GengarNetV2, dst: u32, now_ns: u64, out_src: *u32, out_buf: *u8, buf_cap: u32, out_len: *u32): i32
+	allocations none
+	syscalls none
+	if (net as u64) == 0 or (net.pkts as u64) == 0 or (out_len as u64) == 0 then
+		return vt.VAPOR_ERR_INVAL
+	end
+	if is_node_crashed(net, dst) then
+		return vt.VAPOR_ERR_CRASHED
+	end
+	net.last_now_ns = now_ns
+
+	while true do
+		local slot_i: i32 = find_next_due_slot(net, now_ns, dst)
+		if slot_i < 0 then
+			return vt.VAPOR_ERR_NOT_FOUND
+		end
+		local slot: u32 = slot_i as u32
+		local p: GengarNetV2Pkt = net.pkts[slot]
+
+		local req: vhk.GengarOpReq
+		smem.zero(&req as *u8, sizeof(vhk.GengarOpReq))
+		req.op_id = vhk.hooks_next_op_id(net.hooks)
+		req.parent_op_id = p.op_id
+		req.now_ns = now_ns
+		req.op_kind = vhk.OP_NET_RECV
+		req.cap_id = net.cap_id
+		req.node_id = p.dst_node
+		req.peer_node = p.src_node
+		req.size_or_len = p.payload_len as u64
+		if p.payload_len > 0 and (net.payload_buf as u64) ~= 0 then
+			req.payload_ptr = (&net.payload_buf[p.payload_off as usize]) as u64
+			req.payload_len = p.payload_len
+			req.payload_cap = p.payload_len
+		end
+
+		local dec: vhk.GengarHookDecision
+		local hrc: i32 = vhk.hooks_eval(net.hooks, &req, &dec)
+		if hrc ~= vt.VAPOR_OK then
+			return hrc
+		end
+		if dec.action == vhk.DECISION_DELAY or (dec.flags & vhk.DEC_MOD_DELAY) ~= 0 then
+			local d: u64 = dec.delay_ns
+			if d == 0 then
+				d = 1
+			end
+			net.pkts[slot].deliver_at_ns = vt.sat_add_u64(now_ns, d)
+			net.faults_injected = net.faults_injected + 1
+			continue
+		end
+		if dec.action == vhk.DECISION_DROP then
+			release_pkt_slot(net, slot)
+			net.dropped_count = net.dropped_count + 1
+			net.faults_injected = net.faults_injected + 1
+			continue
+		end
+		if dec.action == vhk.DECISION_FAIL then
+			release_pkt_slot(net, slot)
+			net.dropped_count = net.dropped_count + 1
+			net.faults_injected = net.faults_injected + 1
+			if dec.err_code ~= 0 then
+				return dec.err_code
+			end
+			return vt.VAPOR_ERR_DISABLED
+		end
+		if dec.action == vhk.DECISION_STALL then
+			net.faults_injected = net.faults_injected + 1
+			return vt.VAPOR_ERR_STALLED
+		end
+
+		if p.payload_len > buf_cap then
+			return vt.VAPOR_ERR_FULL
+		end
+		if p.payload_len > 0 and (out_buf as u64) ~= 0 then
+			smem.copy(out_buf, &net.payload_buf[p.payload_off as usize], p.payload_len as usize)
+			if dec.action == vhk.DECISION_CORRUPT or (dec.flags & vhk.DEC_MOD_CORRUPT) ~= 0 then
+				local bidx: u32 = dec.corrupt_byte_idx % p.payload_len
+				local xmask: u8 = (dec.corrupt_xor_mask & 0xFF) as u8
+				if xmask == 0 then
+					xmask = 0xFF
+				end
+				out_buf[bidx as usize] = out_buf[bidx as usize] ^ xmask
+				net.corrupted_count = net.corrupted_count + 1
+				net.faults_injected = net.faults_injected + 1
+			end
+		end
+		if (out_src as u64) ~= 0 then
+			out_src[0] = p.src_node
+		end
+		out_len[0] = p.payload_len
+		release_pkt_slot(net, slot)
+		net.delivered_count = net.delivered_count + 1
+		return vt.VAPOR_OK
+	end
+end
+
+// ============================================================================
+// Process Lifecycle Integration (Crash / Restart), Wakeup & Snapshot Hash
+// ============================================================================
+
+// On node crash:
+// - Marks node crashed in crashed_mask.
+// - Resets all connections touching node_id to CONN_CLOSED.
+// - Drops queued inbound packets destined FOR node_id (volatile receive queues lost).
+// - Preserves already-in-flight outbound packets FROM node_id (already on the wire!).
+export function net_v2_on_node_crash(net: *GengarNetV2, node_id: u32, now_ns: u64): u32
+	allocations none
+	syscalls none
+	if (net as u64) == 0 then
+		return 0
+	end
+	net.last_now_ns = now_ns
+	net.crashed_mask = net.crashed_mask | node_bit(node_id)
+	for i in 0 ..< net.link_count do
+		if net.links[i].src_node == node_id or net.links[i].dst_node == node_id then
+			net.links[i].conn_state = CONN_CLOSED
+		end
+	end
+	local dropped: u32 = 0
+	for i in 0 ..< net.pkt_cap do
+		if (net.pkts[i].flags & NET2_PKT_OCCUPIED) ~= 0 and net.pkts[i].dst_node == node_id then
+			release_pkt_slot(net, i)
+			net.dropped_count = net.dropped_count + 1
+			dropped = dropped + 1
+		end
+	end
+	return dropped
+end
+
+export function net_v2_on_node_restart(net: *GengarNetV2, node_id: u32, now_ns: u64): u32
+	allocations none
+	syscalls none
+	if (net as u64) == 0 then
+		return 0
+	end
+	net.last_now_ns = now_ns
+	net.crashed_mask = net.crashed_mask & (~node_bit(node_id))
+	return 1
+end
+
+export function net_v2_next_wakeup_ns(net: *const GengarNetV2, now_ns: u64): u64
+	allocations none
+	syscalls none
+	calls none
+	local best: u64 = 0xFFFFFFFFFFFFFFFF
+	if (net as u64) == 0 or (net.pkts as u64) == 0 then
+		return best
+	end
+	for i in 0 ..< net.pkt_cap do
+		if (net.pkts[i].flags & NET2_PKT_OCCUPIED) ~= 0 then
+			local t: u64 = net.pkts[i].deliver_at_ns
+			if t < now_ns then
+				t = now_ns
+			end
+			if t < best then
+				best = t
+			end
+		end
+	end
+	return best
+end
+
+export function net_v2_snap_hash(net: *const GengarNetV2): u64
+	allocations none
+	syscalls none
+	if (net as u64) == 0 then
+		return 0
+	end
+	local h: u64 = 0x4E455432534E4150 // "NET2SNAP"
+	h = vt.hash_mix_u64(h, net.crashed_mask)
+	h = vt.hash_mix_u64(h, net.pkt_in_flight as u64)
+	h = vt.hash_mix_u64(h, net.sent_count)
+	h = vt.hash_mix_u64(h, net.delivered_count)
+	h = vt.hash_mix_u64(h, net.dropped_count)
+	h = vt.hash_mix_u64(h, net.queue_drop_count)
+	h = vt.hash_mix_u64(h, net.corrupted_count)
+	for i in 0 ..< net.link_count do
+		local l: *const GengarNetLink = &net.links[i]
+		h = vt.hash_mix_u64(h, ((l.src_node as u64) << 32) | (l.dst_node as u64))
+		h = vt.hash_mix_u64(h, ((l.partitioned as u64) << 32) | (l.conn_state as u64))
+		h = vt.hash_mix_u64(h, ((l.queued_pkts as u64) << 32) | (l.queued_bytes as u64))
+		h = vt.hash_mix_u64(h, l.next_free_tx_ns)
+	end
+	for i in 0 ..< net.pkt_cap do
+		local p: *const GengarNetV2Pkt = &net.pkts[i]
+		if (p.flags & NET2_PKT_OCCUPIED) ~= 0 then
+			h = vt.hash_mix_u64(h, p.deliver_at_ns)
+			h = vt.hash_mix_u64(h, p.pkt_seq)
+			h = vt.hash_mix_u64(h, ((p.src_node as u64) << 32) | (p.dst_node as u64))
+			h = vt.hash_mix_u64(h, ((p.payload_len as u64) << 32) | (p.flags as u64))
+		end
+	end
+	return h
+end
+
+end
