@@ -1,0 +1,279 @@
+// Reference protocol for the VaporEngine custom capability interface.
+
+module_version 1, 0, 0
+
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/net.hydro" as vnet
+import "src/storage.hydro" as vsto
+import "src/clock.hydro" as vclk
+
+export const NET_NODES:    u32   = 8
+export const TARGET_HEALTHY:     u32 = 0
+export const TARGET_SPLIT_BRAIN: u32 = 1
+
+export const INV_CAUSAL_REWIND: i32 = 501
+export const INV_DURABLE_LOSS:  i32 = 502
+export const INV_SPLIT_BRAIN:   i32 = 777
+
+// Multi-capability reference protocol state machine stepped by VaporEngine
+export struct RefProtoState
+	net:                 *vnet.VaporNet
+	sto:                 *vsto.VaporStorage
+	clk:                 *vclk.VaporClock
+	msg_sent:            u64
+	msg_delivered:       u64
+	msg_corrupt_dropped: u64
+	msg_dup_ignored:     u64
+	durable_synced:      u64
+	recovered_verified:  u64
+	last_causal_ns:      u64
+	accum:               u64
+	durable_val:         [8]u64
+	durable_committed:   [8]u32
+	needs_recover_check: [8]u32
+	last_acked_seq:      [8]u32
+	node_count:          u32
+	target_mode:         u32
+	step_count:          u32
+	next_seq:            u32
+	saw_partition:       u32
+	saw_heal_after_part: u32
+	inv_broken_code:     i32
+	_pad:                u32
+end
+
+region text
+
+// ============================================================================
+// Little-Endian Encoding Helpers for Reference Protocol Payloads
+// ============================================================================
+
+function put_u32_le(dst: *u8, v: u32)
+	dst[0] = (v & 0xFF) as u8
+	dst[1] = ((v >> 8) & 0xFF) as u8
+	dst[2] = ((v >> 16) & 0xFF) as u8
+	dst[3] = ((v >> 24) & 0xFF) as u8
+end
+
+function get_u32_le(src: *const u8): u32
+	return (src[0] as u32)
+		| ((src[1] as u32) << 8)
+		| ((src[2] as u32) << 16)
+		| ((src[3] as u32) << 24)
+end
+
+function put_u64_le(dst: *u8, v: u64)
+	put_u32_le(dst, (v & 0xFFFFFFFF) as u32)
+	put_u32_le(&dst[4], (v >> 32) as u32)
+end
+
+function get_u64_le(src: *const u8): u64
+	local lo: u64 = get_u32_le(src) as u64
+	local hi: u64 = get_u32_le(&src[4]) as u64
+	return lo | (hi << 32)
+end
+
+// ============================================================================
+// Reference Multi-Capability Protocol Callbacks (CAP_KIND_CUSTOM)
+// Drives CAP_NET + CAP_STORAGE + CAP_CLOCK together and checks invariants.
+// ============================================================================
+
+export function ref_proto_reset(eng_raw: *u8, cap_raw: *u8): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *RefProtoState = cap.user_ctx as *RefProtoState
+
+	local saved_net: *vnet.VaporNet = st.net
+	local saved_sto: *vsto.VaporStorage = st.sto
+	local saved_clk: *vclk.VaporClock = st.clk
+	local saved_nc: u32 = st.node_count
+	local saved_tm: u32 = st.target_mode
+
+	smem.zero(st as *u8, sizeof(RefProtoState))
+	st.net = saved_net
+	st.sto = saved_sto
+	st.clk = saved_clk
+	st.node_count = saved_nc
+	if st.node_count == 0 or st.node_count > NET_NODES then
+		st.node_count = NET_NODES
+	end
+	st.target_mode = saved_tm
+	return vt.VAPOR_OK
+end
+
+export function ref_proto_apply_move(eng_raw: *u8, cap_raw: *u8, mv_raw: *const u8): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *RefProtoState = cap.user_ctx as *RefProtoState
+	local mv: *const vt.VaporMove = mv_raw as *const vt.VaporMove
+
+	st.accum = vt.hash_mix_u64(st.accum, ((mv.kind as u64) << 32) | (mv.target_node as u64))
+
+	if mv.kind == vt.MOVE_RECOVER then
+		if mv.target_node == vt.NODE_ALL then
+			local i: u32 = 0
+			while i < st.node_count do
+				st.needs_recover_check[i] = 1
+				i += 1
+			end
+		elseif mv.target_node < st.node_count then
+			st.needs_recover_check[mv.target_node] = 1
+		end
+	end
+
+	// Optional planted split-brain target for `vapor shrink --target split-brain` and self-test ddmin proof
+	if st.target_mode == TARGET_SPLIT_BRAIN then
+		if mv.kind == vt.MOVE_WHIRLPOOL then
+			st.saw_partition = 1
+		elseif mv.kind == vt.MOVE_HEAL_BELL and st.saw_partition ~= 0 then
+			st.saw_heal_after_part = 1
+		end
+	end
+
+	return vt.VAPOR_OK
+end
+
+export function ref_proto_step(eng_raw: *u8, cap_raw: *u8, now_ns: u64): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *RefProtoState = cap.user_ctx as *RefProtoState
+
+	// 1. Verify causal clock monotonicity
+	if now_ns < st.last_causal_ns then
+		st.inv_broken_code = INV_CAUSAL_REWIND
+		return vt.VAPOR_OK
+	end
+	st.last_causal_ns = now_ns
+	st.step_count += 1
+
+	local nc: u32 = st.node_count
+	local src: u32 = (st.step_count - 1) % nc
+	local dst: u32 = (src + 1) % nc
+
+	// 2. Sample per-node skewed clock (CAP_CLOCK)
+	if (st.clk as u64) ~= 0 then
+		local node_t: u64 = vclk.clock_now_ns(st.clk, now_ns, src)
+		st.accum = vt.hash_mix_u64(st.accum, node_t ^ (src as u64))
+	end
+
+	// 3. Verify durable survival after Recover (CAP_STORAGE)
+	if (st.sto as u64) ~= 0 then
+		local n: u32 = 0
+		while n < nc do
+			if st.needs_recover_check[n] ~= 0 and not vsto.storage_is_crashed(st.sto, n) then
+				if st.durable_committed[n] ~= 0 then
+					local kbuf: [8]u8
+					local rlen: i32 = vsto.storage_get(st.sto, n, 1000 + (n as u64), &kbuf[0], 8)
+					if rlen ~= 8 then
+						st.inv_broken_code = INV_DURABLE_LOSS
+						return vt.VAPOR_OK
+					end
+					local got_val: u64 = get_u64_le(&kbuf[0] as *const u8)
+					if got_val ~= st.durable_val[n] then
+						st.inv_broken_code = INV_DURABLE_LOSS
+						return vt.VAPOR_OK
+					end
+					st.recovered_verified += 1
+				end
+				st.needs_recover_check[n] = 0
+			end
+			n += 1
+		end
+
+		// Write sequenced durable key-value entry on active non-crashed node
+		if not vsto.storage_is_crashed(st.sto, src) then
+			local wval: u64 = ((st.step_count as u64) << 32) | ((src as u64) << 16) | 0x5641
+			local wbuf: [8]u8
+			put_u64_le(&wbuf[0], wval)
+			local prc: i32 = vsto.storage_put(st.sto, src, 1000 + (src as u64), &wbuf[0] as *const u8, 8)
+			if prc == vt.VAPOR_OK and (st.step_count & 1) == 0 then
+				local src2: i32 = vsto.storage_sync(st.sto, src)
+				if src2 == vt.VAPOR_OK then
+					st.durable_val[src] = wval
+					st.durable_committed[src] = 1
+					st.durable_synced += 1
+				end
+			end
+		end
+	end
+
+	// 4. Send & receive checksummed sequenced packets (CAP_NET)
+	if (st.net as u64) ~= 0 then
+		if not vnet.net_node_is_crashed(st.net, src) and not vnet.net_node_is_stalled(st.net, src) then
+			st.next_seq += 1
+			local seq: u32 = st.next_seq
+			local magic: u32 = 0x56415052 // "VAPR"
+			local csum: u32 = (magic ^ seq ^ (src * 0x9E3779B1)) + 0xA5A55A5A
+			local pkt: [16]u8
+			put_u32_le(&pkt[0], magic)
+			put_u32_le(&pkt[4], seq)
+			put_u32_le(&pkt[8], src)
+			put_u32_le(&pkt[12], csum)
+			local s_rc: i32 = vnet.net_send(st.net, now_ns, src, dst, &pkt[0] as *const u8, 16)
+			if s_rc == vt.VAPOR_OK then
+				st.msg_sent += 1
+			end
+		end
+
+		// Drain ready packets via pull API
+		local meta: vnet.VaporNetPacket
+		local rx: [16]u8
+		while true do
+			local rlen: i32 = vnet.net_recv(st.net, now_ns, &meta, &rx[0], 16)
+			if rlen < 0 then
+				break
+			end
+			if rlen == 16 then
+				local r_magic: u32 = get_u32_le(&rx[0] as *const u8)
+				local r_seq: u32 = get_u32_le(&rx[4] as *const u8)
+				local r_src: u32 = get_u32_le(&rx[8] as *const u8)
+				local r_csum: u32 = get_u32_le(&rx[12] as *const u8)
+				local exp_csum: u32 = (r_magic ^ r_seq ^ (r_src * 0x9E3779B1)) + 0xA5A55A5A
+				if r_magic ~= 0x56415052 or r_csum ~= exp_csum then
+					st.msg_corrupt_dropped += 1
+				elseif (meta.flags & vnet.PKT_FLAG_DUP) ~= 0 then
+					st.msg_dup_ignored += 1
+				else
+					st.msg_delivered += 1
+					if meta.dst_node < NET_NODES then
+						st.last_acked_seq[meta.dst_node] = r_seq
+					end
+					st.accum = vt.hash_mix_u64(st.accum, ((meta.dst_node as u64) << 32) | (r_seq as u64))
+				end
+			end
+		end
+	end
+
+	return vt.VAPOR_OK
+end
+
+export function ref_proto_check_inv(eng_raw: *u8, cap_raw: *u8): i32
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *RefProtoState = cap.user_ctx as *RefProtoState
+	if st.inv_broken_code ~= 0 then
+		return st.inv_broken_code
+	end
+	if st.target_mode == TARGET_SPLIT_BRAIN and st.saw_partition ~= 0 and st.saw_heal_after_part ~= 0 then
+		return INV_SPLIT_BRAIN
+	end
+	return vt.VAPOR_OK
+end
+
+export function ref_proto_snap_hash(eng_raw: *u8, cap_raw: *u8): u64
+	local _e: *u8 = eng_raw
+	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+	local st: *RefProtoState = cap.user_ctx as *RefProtoState
+	local h: u64 = 0x50524F54534E4150 // "PROTSNAP"
+	h = vt.hash_mix_u64(h, st.accum)
+	h = vt.hash_mix_u64(h, st.msg_sent)
+	h = vt.hash_mix_u64(h, st.msg_delivered)
+	h = vt.hash_mix_u64(h, st.msg_corrupt_dropped)
+	h = vt.hash_mix_u64(h, st.msg_dup_ignored)
+	h = vt.hash_mix_u64(h, st.durable_synced)
+	h = vt.hash_mix_u64(h, st.recovered_verified)
+	return h
+end
+
+end

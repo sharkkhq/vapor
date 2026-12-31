@@ -13,6 +13,7 @@ else
 end
 import "vapor/lib.asm" as vapor
 import "cli/host_io.asm" as hio
+import "examples/ref_protocol.hydro" as refp
 import "cli/vapor_cli.hydro" as vcli
 
 ehdr:
@@ -79,15 +80,15 @@ host_entry:
 		let t0 @ abi.t0, t1 @ abi.t1
 		frame save abi.lr, align 16
 			addr @t0, cli_cb_table
-			addr @t1, vcli.ref_proto_apply_move
+			addr @t1, refp.ref_proto_apply_move
 			mem64[t0 + vcli.CliCbTable.apply_move_fn] = t1
-			addr @t1, vcli.ref_proto_step
+			addr @t1, refp.ref_proto_step
 			mem64[t0 + vcli.CliCbTable.step_fn] = t1
-			addr @t1, vcli.ref_proto_check_inv
+			addr @t1, refp.ref_proto_check_inv
 			mem64[t0 + vcli.CliCbTable.check_inv_fn] = t1
-			addr @t1, vcli.ref_proto_snap_hash
+			addr @t1, refp.ref_proto_snap_hash
 			mem64[t0 + vcli.CliCbTable.snap_hash_fn] = t1
-			addr @t1, vcli.ref_proto_reset
+			addr @t1, refp.ref_proto_reset
 			mem64[t0 + vcli.CliCbTable.reset_fn] = t1
 
 			addr @a3, cli_workspace
@@ -100,6 +101,7 @@ host_entry:
 // ---- Emitted Code & Rodata ----
 emit hio.text
 emit vapor.text
+emit refp.text
 emit vcli.text
 
 align 8

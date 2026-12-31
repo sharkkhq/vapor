@@ -12,13 +12,13 @@ import "src/clock.hydro" as vclk
 import "src/coverage.hydro" as vcov
 import "src/engine.hydro" as veng
 import "src/scenario.hydro" as vscn
+import "examples/ref_protocol.hydro" as refp
 import "cli/host_io.asm" as hio
 
 export const TOML_BUF_CAP: usize = 65536
 export const MAX_MOVES:    u32   = 512
 export const MAX_CAPS:     u32   = 16
 export const MAX_EVENTS:   u32   = 512
-export const NET_NODES:    u32   = 8
 export const NET_PKTS:     u32   = 256
 export const NET_PBUF_CAP: u32   = 16384
 export const STO_ENTRIES:  u32   = 128
@@ -35,13 +35,6 @@ export const CAP_ID_STO:   u32 = 2
 export const CAP_ID_CLK:   u32 = 3
 export const CAP_ID_PROTO: u32 = 4
 
-export const TARGET_HEALTHY:     u32 = 0
-export const TARGET_SPLIT_BRAIN: u32 = 1
-
-export const INV_CAUSAL_REWIND: i32 = 501
-export const INV_DURABLE_LOSS:  i32 = 502
-export const INV_SPLIT_BRAIN:   i32 = 777
-
 // PC-relative callback pointer table populated by vapor_host.asm (zero relocations!)
 export struct CliCbTable
 	apply_move_fn: u64
@@ -52,33 +45,6 @@ export struct CliCbTable
 end
 
 const assert(sizeof(CliCbTable) == 40)
-
-// Multi-capability reference protocol state machine stepped by VaporEngine
-export struct RefProtoState
-	net:                 *vnet.VaporNet
-	sto:                 *vsto.VaporStorage
-	clk:                 *vclk.VaporClock
-	msg_sent:            u64
-	msg_delivered:       u64
-	msg_corrupt_dropped: u64
-	msg_dup_ignored:     u64
-	durable_synced:      u64
-	recovered_verified:  u64
-	last_causal_ns:      u64
-	accum:               u64
-	durable_val:         [8]u64
-	durable_committed:   [8]u32
-	needs_recover_check: [8]u32
-	last_acked_seq:      [8]u32
-	node_count:          u32
-	target_mode:         u32
-	step_count:          u32
-	next_seq:            u32
-	saw_partition:       u32
-	saw_heal_after_part: u32
-	inv_broken_code:     i32
-	_pad:                u32
-end
 
 // Caller-owned BSS workspace (zero heap!)
 export struct CliWorkspace
@@ -107,7 +73,7 @@ export struct CliWorkspace
 	sto:         vsto.VaporStorage
 	clk:         vclk.VaporClock
 	cov:         vcov.VaporCoverage
-	proto:       RefProtoState
+	proto:       refp.RefProtoState
 end
 
 struct OutBuf
@@ -296,240 +262,9 @@ function write_err_cstr(s: *const u8)
 	hio.write_stderr(s, cstr_len(s))
 end
 
-// ============================================================================
-// Little-Endian Encoding Helpers for Reference Protocol Payloads
-// ============================================================================
-
-function put_u32_le(dst: *u8, v: u32)
-	dst[0] = (v & 0xFF) as u8
-	dst[1] = ((v >> 8) & 0xFF) as u8
-	dst[2] = ((v >> 16) & 0xFF) as u8
-	dst[3] = ((v >> 24) & 0xFF) as u8
-end
-
-function get_u32_le(src: *const u8): u32
-	return (src[0] as u32)
-		| ((src[1] as u32) << 8)
-		| ((src[2] as u32) << 16)
-		| ((src[3] as u32) << 24)
-end
-
-function put_u64_le(dst: *u8, v: u64)
-	put_u32_le(dst, (v & 0xFFFFFFFF) as u32)
-	put_u32_le(&dst[4], (v >> 32) as u32)
-end
-
-function get_u64_le(src: *const u8): u64
-	local lo: u64 = get_u32_le(src) as u64
-	local hi: u64 = get_u32_le(&src[4]) as u64
-	return lo | (hi << 32)
-end
-
-// ============================================================================
-// Reference Multi-Capability Protocol Callbacks (CAP_KIND_CUSTOM)
-// Drives CAP_NET + CAP_STORAGE + CAP_CLOCK together and checks invariants.
-// ============================================================================
-
-export function ref_proto_reset(eng_raw: *u8, cap_raw: *u8): i32
-	local _e: *u8 = eng_raw
-	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
-	local st: *RefProtoState = cap.user_ctx as *RefProtoState
-
-	local saved_net: *vnet.VaporNet = st.net
-	local saved_sto: *vsto.VaporStorage = st.sto
-	local saved_clk: *vclk.VaporClock = st.clk
-	local saved_nc: u32 = st.node_count
-	local saved_tm: u32 = st.target_mode
-
-	smem.zero(st as *u8, sizeof(RefProtoState))
-	st.net = saved_net
-	st.sto = saved_sto
-	st.clk = saved_clk
-	st.node_count = saved_nc
-	if st.node_count == 0 or st.node_count > NET_NODES then
-		st.node_count = NET_NODES
-	end
-	st.target_mode = saved_tm
-	return vt.VAPOR_OK
-end
-
-export function ref_proto_apply_move(eng_raw: *u8, cap_raw: *u8, mv_raw: *const u8): i32
-	local _e: *u8 = eng_raw
-	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
-	local st: *RefProtoState = cap.user_ctx as *RefProtoState
-	local mv: *const vt.VaporMove = mv_raw as *const vt.VaporMove
-
-	st.accum = vt.hash_mix_u64(st.accum, ((mv.kind as u64) << 32) | (mv.target_node as u64))
-
-	if mv.kind == vt.MOVE_RECOVER then
-		if mv.target_node == vt.NODE_ALL then
-			local i: u32 = 0
-			while i < st.node_count do
-				st.needs_recover_check[i] = 1
-				i += 1
-			end
-		elseif mv.target_node < st.node_count then
-			st.needs_recover_check[mv.target_node] = 1
-		end
-	end
-
-	// Optional planted split-brain target for `vapor shrink --target split-brain` and self-test ddmin proof
-	if st.target_mode == TARGET_SPLIT_BRAIN then
-		if mv.kind == vt.MOVE_WHIRLPOOL then
-			st.saw_partition = 1
-		elseif mv.kind == vt.MOVE_HEAL_BELL and st.saw_partition ~= 0 then
-			st.saw_heal_after_part = 1
-		end
-	end
-
-	return vt.VAPOR_OK
-end
-
-export function ref_proto_step(eng_raw: *u8, cap_raw: *u8, now_ns: u64): i32
-	local _e: *u8 = eng_raw
-	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
-	local st: *RefProtoState = cap.user_ctx as *RefProtoState
-
-	// 1. Verify causal clock monotonicity
-	if now_ns < st.last_causal_ns then
-		st.inv_broken_code = INV_CAUSAL_REWIND
-		return vt.VAPOR_OK
-	end
-	st.last_causal_ns = now_ns
-	st.step_count += 1
-
-	local nc: u32 = st.node_count
-	local src: u32 = (st.step_count - 1) % nc
-	local dst: u32 = (src + 1) % nc
-
-	// 2. Sample per-node skewed clock (CAP_CLOCK)
-	if (st.clk as u64) ~= 0 then
-		local node_t: u64 = vclk.clock_now_ns(st.clk, now_ns, src)
-		st.accum = vt.hash_mix_u64(st.accum, node_t ^ (src as u64))
-	end
-
-	// 3. Verify durable survival after Recover (CAP_STORAGE)
-	if (st.sto as u64) ~= 0 then
-		local n: u32 = 0
-		while n < nc do
-			if st.needs_recover_check[n] ~= 0 and not vsto.storage_is_crashed(st.sto, n) then
-				if st.durable_committed[n] ~= 0 then
-					local kbuf: [8]u8
-					local rlen: i32 = vsto.storage_get(st.sto, n, 1000 + (n as u64), &kbuf[0], 8)
-					if rlen ~= 8 then
-						st.inv_broken_code = INV_DURABLE_LOSS
-						return vt.VAPOR_OK
-					end
-					local got_val: u64 = get_u64_le(&kbuf[0] as *const u8)
-					if got_val ~= st.durable_val[n] then
-						st.inv_broken_code = INV_DURABLE_LOSS
-						return vt.VAPOR_OK
-					end
-					st.recovered_verified += 1
-				end
-				st.needs_recover_check[n] = 0
-			end
-			n += 1
-		end
-
-		// Write sequenced durable key-value entry on active non-crashed node
-		if not vsto.storage_is_crashed(st.sto, src) then
-			local wval: u64 = ((st.step_count as u64) << 32) | ((src as u64) << 16) | 0x5641
-			local wbuf: [8]u8
-			put_u64_le(&wbuf[0], wval)
-			local prc: i32 = vsto.storage_put(st.sto, src, 1000 + (src as u64), &wbuf[0] as *const u8, 8)
-			if prc == vt.VAPOR_OK and (st.step_count & 1) == 0 then
-				local src2: i32 = vsto.storage_sync(st.sto, src)
-				if src2 == vt.VAPOR_OK then
-					st.durable_val[src] = wval
-					st.durable_committed[src] = 1
-					st.durable_synced += 1
-				end
-			end
-		end
-	end
-
-	// 4. Send & receive checksummed sequenced packets (CAP_NET)
-	if (st.net as u64) ~= 0 then
-		if not vnet.net_node_is_crashed(st.net, src) and not vnet.net_node_is_stalled(st.net, src) then
-			st.next_seq += 1
-			local seq: u32 = st.next_seq
-			local magic: u32 = 0x56415052 // "VAPR"
-			local csum: u32 = (magic ^ seq ^ (src * 0x9E3779B1)) + 0xA5A55A5A
-			local pkt: [16]u8
-			put_u32_le(&pkt[0], magic)
-			put_u32_le(&pkt[4], seq)
-			put_u32_le(&pkt[8], src)
-			put_u32_le(&pkt[12], csum)
-			local s_rc: i32 = vnet.net_send(st.net, now_ns, src, dst, &pkt[0] as *const u8, 16)
-			if s_rc == vt.VAPOR_OK then
-				st.msg_sent += 1
-			end
-		end
-
-		// Drain ready packets via pull API
-		local meta: vnet.VaporNetPacket
-		local rx: [16]u8
-		while true do
-			local rlen: i32 = vnet.net_recv(st.net, now_ns, &meta, &rx[0], 16)
-			if rlen < 0 then
-				break
-			end
-			if rlen == 16 then
-				local r_magic: u32 = get_u32_le(&rx[0] as *const u8)
-				local r_seq: u32 = get_u32_le(&rx[4] as *const u8)
-				local r_src: u32 = get_u32_le(&rx[8] as *const u8)
-				local r_csum: u32 = get_u32_le(&rx[12] as *const u8)
-				local exp_csum: u32 = (r_magic ^ r_seq ^ (r_src * 0x9E3779B1)) + 0xA5A55A5A
-				if r_magic ~= 0x56415052 or r_csum ~= exp_csum then
-					st.msg_corrupt_dropped += 1
-				elseif (meta.flags & vnet.PKT_FLAG_DUP) ~= 0 then
-					st.msg_dup_ignored += 1
-				else
-					st.msg_delivered += 1
-					if meta.dst_node < NET_NODES then
-						st.last_acked_seq[meta.dst_node] = r_seq
-					end
-					st.accum = vt.hash_mix_u64(st.accum, ((meta.dst_node as u64) << 32) | (r_seq as u64))
-				end
-			end
-		end
-	end
-
-	return vt.VAPOR_OK
-end
-
-export function ref_proto_check_inv(eng_raw: *u8, cap_raw: *u8): i32
-	local _e: *u8 = eng_raw
-	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
-	local st: *RefProtoState = cap.user_ctx as *RefProtoState
-	if st.inv_broken_code ~= 0 then
-		return st.inv_broken_code
-	end
-	if st.target_mode == TARGET_SPLIT_BRAIN and st.saw_partition ~= 0 and st.saw_heal_after_part ~= 0 then
-		return INV_SPLIT_BRAIN
-	end
-	return vt.VAPOR_OK
-end
-
-export function ref_proto_snap_hash(eng_raw: *u8, cap_raw: *u8): u64
-	local _e: *u8 = eng_raw
-	local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
-	local st: *RefProtoState = cap.user_ctx as *RefProtoState
-	local h: u64 = 0x50524F54534E4150 // "PROTSNAP"
-	h = vt.hash_mix_u64(h, st.accum)
-	h = vt.hash_mix_u64(h, st.msg_sent)
-	h = vt.hash_mix_u64(h, st.msg_delivered)
-	h = vt.hash_mix_u64(h, st.msg_corrupt_dropped)
-	h = vt.hash_mix_u64(h, st.msg_dup_ignored)
-	h = vt.hash_mix_u64(h, st.durable_synced)
-	h = vt.hash_mix_u64(h, st.recovered_verified)
-	return h
-end
-
 // Wire up full multi-capability VAPOR engine in CliWorkspace
 function setup_ref_engine(ws: *CliWorkspace, cbs: *const CliCbTable, target_mode: u32, step_ms: u32)
-	vnet.net_init(&ws.net, &ws.net_nodes[0], NET_NODES, &ws.net_pkts[0], NET_PKTS)
+	vnet.net_init(&ws.net, &ws.net_nodes[0], refp.NET_NODES, &ws.net_pkts[0], NET_PKTS)
 	vnet.net_set_payload_buf(&ws.net, &ws.net_pbuf[0], NET_PBUF_CAP as u32)
 	vnet.net_set_base_latency(&ws.net, 1000000)
 
@@ -537,11 +272,11 @@ function setup_ref_engine(ws: *CliWorkspace, cbs: *const CliCbTable, target_mode
 	vclk.clock_init(&ws.clk, &ws.clk_nodes[0], CLK_NODES)
 	vcov.coverage_init(&ws.cov, &ws.cov_sbits[0], COV_WORDS, &ws.cov_tbits[0], COV_WORDS)
 
-	smem.zero(&ws.proto as *u8, sizeof(RefProtoState))
+	smem.zero(&ws.proto as *u8, sizeof(refp.RefProtoState))
 	ws.proto.net = &ws.net
 	ws.proto.sto = &ws.sto
 	ws.proto.clk = &ws.clk
-	ws.proto.node_count = NET_NODES
+	ws.proto.node_count = refp.NET_NODES
 	ws.proto.target_mode = target_mode
 
 	veng.engine_init(&ws.eng, &ws.caps[0], MAX_CAPS, &ws.events[0], MAX_EVENTS)
@@ -876,7 +611,7 @@ function cmd_self_test(ws: *CliWorkspace, cbs: *const CliCbTable): i32
 	end
 
 	// Phase 2: CAP_CUSTOM + Zeller ddmin shrinker proof (32 moves -> exact 2 trigger moves + TOML round-trip)
-	setup_ref_engine(ws, cbs, TARGET_SPLIT_BRAIN, 1)
+	setup_ref_engine(ws, cbs, refp.TARGET_SPLIT_BRAIN, 1)
 	local i: u32 = 0
 	while i < 32 do
 		local mv: *vt.VaporMove = &ws.moves_in[i]
@@ -925,7 +660,7 @@ function cmd_self_test(ws: *CliWorkspace, cbs: *const CliCbTable): i32
 
 	local sres: vt.VaporResult
 	local src: i32 = vscn.scenario_shrink(&ws.eng, 424242, 40, &plan, &sres)
-	if src ~= vt.VAPOR_OK or sres.passed ~= 0 or sres.fail_inv_code ~= INV_SPLIT_BRAIN or plan.out_count ~= 2 then
+	if src ~= vt.VAPOR_OK or sres.passed ~= 0 or sres.fail_inv_code ~= refp.INV_SPLIT_BRAIN or plan.out_count ~= 2 then
 		ob_cstr(&ob, "[VAPOR SELF-TEST FAIL] check=ddmin_shrink out_count=")
 		ob_u64(&ob, plan.out_count as u64)
 		ob_cstr(&ob, " fail_code=")
@@ -959,7 +694,7 @@ function cmd_self_test(ws: *CliWorkspace, cbs: *const CliCbTable): i32
 	end
 
 	// Phase 3: Healthy multi-capability swarm run + bit-identical double-replay determinism check
-	setup_ref_engine(ws, cbs, TARGET_HEALTHY, 1)
+	setup_ref_engine(ws, cbs, refp.TARGET_HEALTHY, 1)
 	local mcnt: u32 = vscn.scenario_generate_swarm(0x2026040156415052, 80, 4, &ws.moves_in[0], 32)
 	local r1: vt.VaporResult
 	local r2: vt.VaporResult
@@ -996,7 +731,7 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 	local ov_seeds: u32 = 1
 	local has_steps: bool = false
 	local ov_steps: u32 = 100
-	local target_mode: u32 = TARGET_HEALTHY
+	local target_mode: u32 = refp.TARGET_HEALTHY
 	local verbose: bool = false
 
 	local i: u64 = 2
@@ -1055,9 +790,9 @@ function cmd_run(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: **c
 			end
 			i += 1
 			if cstr_eq(argv[i], "split-brain") then
-				target_mode = TARGET_SPLIT_BRAIN
+				target_mode = refp.TARGET_SPLIT_BRAIN
 			elseif cstr_eq(argv[i], "healthy") then
-				target_mode = TARGET_HEALTHY
+				target_mode = refp.TARGET_HEALTHY
 			else
 				write_err_cstr("vapor run: unknown --target (expected healthy or split-brain)\n")
 				return 1
@@ -1447,7 +1182,7 @@ function cmd_shrink(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 	local ov_seed: u64 = 0
 	local has_steps: bool = false
 	local ov_steps: u32 = 100
-	local target_mode: u32 = TARGET_HEALTHY
+	local target_mode: u32 = refp.TARGET_HEALTHY
 	local verbose: bool = false
 
 	local i: u64 = 2
@@ -1500,9 +1235,9 @@ function cmd_shrink(ws: *CliWorkspace, cbs: *const CliCbTable, argc: u64, argv: 
 			end
 			i += 1
 			if cstr_eq(argv[i], "split-brain") then
-				target_mode = TARGET_SPLIT_BRAIN
+				target_mode = refp.TARGET_SPLIT_BRAIN
 			elseif cstr_eq(argv[i], "healthy") then
-				target_mode = TARGET_HEALTHY
+				target_mode = refp.TARGET_HEALTHY
 			else
 				write_err_cstr("vapor shrink: unknown --target (expected healthy or split-brain)\n")
 				return 1
