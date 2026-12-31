@@ -3,10 +3,10 @@
 
 module_version 1, 0, 0
 
-import "std/mem.asm" as smem
-import "std/toml.asm" as toml
-import "vapor/types.asm" as vt
-import "vapor/engine.asm" as veng
+import "std/mem.hydro" as smem
+import "std/toml.hydro" as toml
+import "src/types.hydro" as vt
+import "src/engine.hydro" as veng
 
 export const SCENARIO_NAME_CAP: usize = 32
 
@@ -926,7 +926,7 @@ export function scenario_format_toml(
 		fw_bytes(&w, "repro", 5)
 	end
 	fw_bytes(&w, "\"\nseed = ", 9)
-	fw_u64(&w, cfg.seed)
+	fw_i64(&w, cfg.seed as i64)
 	fw_bytes(&w, "\nseeds = ", 9)
 	local sds: u64 = cfg.seeds as u64
 	if sds == 0 then sds = 1 end
@@ -1007,8 +1007,9 @@ export function scenario_format_toml(
 			fw_bytes(&w, "\n", 1)
 		end
 		// Always emit explicit move_seed (including 0) for exact reproducibility
+		// Emit as signed i64 so values with bit 63 set round-trip through strict TOML v1.0 parsers.
 		fw_bytes(&w, "move_seed = ", 12)
-		fw_u64(&w, mv.move_seed)
+		fw_i64(&w, mv.move_seed as i64)
 		fw_bytes(&w, "\n", 1)
 		i += 1
 	end

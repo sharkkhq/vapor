@@ -1,34 +1,26 @@
-// vapor/lib.asm — VAPOR Umbrella Package Module
+// vapor/lib.asm — VAPOR Batteries-Included Umbrella Package Module
 // Verification through Adversarial Perturbation and Operational Replay (0 bytes emitted on import).
 // Callers emit `vapor.rodata` and `vapor.text`.
+// For multi-package composition where the host already emits std/mem or std/toml,
+// import `vapor/kernel.asm`, `vapor/coverage_layer.asm`, and `vapor/scenario_layer.asm` directly.
 
 module_version 1, 0, 0
 
-import "std/mem.asm" as smem
-import "std/toml.asm" as toml
+import "std/mem.hydro" as smem
+import "std/toml.hydro" as toml
 
-import "vapor/dispatch.asm" as dispatch
-import "vapor/types.asm" as types
-import "vapor/net.asm" as net
-import "vapor/storage.asm" as storage
-import "vapor/clock.asm" as clock
-import "vapor/coverage.asm" as coverage
-import "vapor/engine.asm" as engine
-import "vapor/scenario.asm" as scenario
+import "vapor/kernel.asm" as kernel
+import "vapor/coverage_layer.asm" as coverage_layer
+import "vapor/scenario_layer.asm" as scenario_layer
 
 region rodata, align=8
-	emit scenario.rodata
+	emit scenario_layer.rodata
 end
 
 region text, align=16
 	emit smem.text
 	emit toml.text
-	emit dispatch.text
-	emit types.text
-	emit net.text
-	emit storage.text
-	emit clock.text
-	emit coverage.text
-	emit engine.text
-	emit scenario.text
+	emit kernel.text
+	emit coverage_layer.text
+	emit scenario_layer.text
 end

@@ -188,19 +188,19 @@ write_file:
 // get_pid() -> ret0 = current process ID (u64)
 align 4
 get_pid:
-if_abi darwin_a64
-	mov x16, osabi.SYS_GETPID
-	svc 0x80
-	ret
-else
-	do
-		sys_trap osabi.SYS_GETPID
+	if_abi darwin_a64
+		mov x16, osabi.SYS_GETPID
+		svc 0x80
 		ret
+	else
+		do
+			sys_trap osabi.SYS_GETPID
+			ret
+		end
 	end
-end
 
-// write_temp_file_excl(arg0=path_cstr, arg1=buf, arg2=len) -> ret0 = bytes written (>=0) or -errno (-17 on EEXIST)
-align 4
+	// write_temp_file_excl(arg0=path_cstr, arg1=buf, arg2=len) -> ret0 = bytes written (>=0) or -errno (-17 on EEXIST)
+	align 4
 write_temp_file_excl:
 	do
 		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
@@ -245,7 +245,7 @@ write_temp_file_excl:
 			else
 				r0 := s_wrc
 			end
-		.done:
+			.done:
 		end
 		ret
 	end
@@ -355,7 +355,7 @@ exec_oracle:
 				r0 := t1
 				r0 += 128
 			end
-		.done:
+			.done:
 		end
 		ret
 	end

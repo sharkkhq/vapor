@@ -7,7 +7,7 @@
 //   - Strictly STB_GLOBAL `vapor_*` public C symbols (all internal symbols STB_LOCAL)
 
 import "vapor/lib.asm" as vapor
-import "./c_api.asm" as capi
+import "./c_api.hydro" as capi
 
 // ============================================================================
 // Public C ABI Symbol Exports (Zero-Byte Aliases -> Section-Relative STT_FUNC)

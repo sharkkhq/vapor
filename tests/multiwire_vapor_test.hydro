@@ -5,16 +5,16 @@
 
 module_version 1, 0, 0
 
-import "std/mem.asm" as smem
+import "std/mem.hydro" as smem
 import "std/crypto/x25519.asm" as x25519
 import "std/crypto/noise.asm" as noise
 
-import "vapor/types.asm" as vt
-import "vapor/net.asm" as vnet
-import "vapor/clock.asm" as vclk
-import "vapor/coverage.asm" as vcov
-import "vapor/engine.asm" as veng
-import "vapor/scenario.asm" as vscn
+import "src/types.hydro" as vt
+import "src/net.hydro" as vnet
+import "src/clock.hydro" as vclk
+import "src/coverage.hydro" as vcov
+import "src/engine.hydro" as veng
+import "src/scenario.hydro" as vscn
 
 import "multiwire/transport.asm" as trp
 import "multiwire/channels.asm" as chn

@@ -2,34 +2,34 @@
 // Verifies W^X cleanliness & zero relocations across sysv_x64, aapcs64, darwin_a64.
 
 import "vapor/lib.asm" as vapor
-import "vapor/types.asm" as vt
-import "vapor/net.asm" as vnet
-import "vapor/storage.asm" as vsto
-import "vapor/clock.asm" as vclk
-import "vapor/coverage.asm" as vcov
-import "vapor/engine.asm" as veng
-import "vapor/scenario.asm" as vscn
+import "src/types.hydro" as vt
+import "src/net.hydro" as vnet
+import "src/storage.hydro" as vsto
+import "src/clock.hydro" as vclk
+import "src/coverage.hydro" as vcov
+import "src/engine.hydro" as veng
+import "src/scenario.hydro" as vscn
 
 export _start
 
 region bss, write, nobits, align=16
-	smoke_eng:    reserve u8[veng.VaporEngine.SIZE]
-	smoke_caps:   reserve u8[vt.VaporCapability.SIZE * 4]
-	smoke_evs:    reserve u8[vt.VaporEvent.SIZE * 16]
-	smoke_net:    reserve u8[vnet.VaporNet.SIZE]
-	smoke_nnodes: reserve u8[vnet.VaporNetNode.SIZE * 4]
-	smoke_npkts:  reserve u8[vnet.VaporNetPacket.SIZE * 8]
-	smoke_npbuf:  reserve u8[512]
-	smoke_sto:    reserve u8[vsto.VaporStorage.SIZE]
-	smoke_sent:   reserve u8[vsto.VaporStorageEntry.SIZE * 8]
-	smoke_sbuf:   reserve u8[512]
-	smoke_clk:    reserve u8[vclk.VaporClock.SIZE]
-	smoke_cnodes: reserve u8[vclk.VaporClockNode.SIZE * 4]
-	smoke_cov:    reserve u8[vcov.VaporCoverage.SIZE]
-	smoke_sbits:  reserve u64[8]
-	smoke_tbits:  reserve u64[8]
-	smoke_moves:  reserve u8[vt.VaporMove.SIZE * 8]
-	smoke_res:    reserve u8[vt.VaporResult.SIZE]
+smoke_eng:    reserve u8[veng.VaporEngine.SIZE]
+smoke_caps:   reserve u8[vt.VaporCapability.SIZE * 4]
+smoke_evs:    reserve u8[vt.VaporEvent.SIZE * 16]
+smoke_net:    reserve u8[vnet.VaporNet.SIZE]
+smoke_nnodes: reserve u8[vnet.VaporNetNode.SIZE * 4]
+smoke_npkts:  reserve u8[vnet.VaporNetPacket.SIZE * 8]
+smoke_npbuf:  reserve u8[512]
+smoke_sto:    reserve u8[vsto.VaporStorage.SIZE]
+smoke_sent:   reserve u8[vsto.VaporStorageEntry.SIZE * 8]
+smoke_sbuf:   reserve u8[512]
+smoke_clk:    reserve u8[vclk.VaporClock.SIZE]
+smoke_cnodes: reserve u8[vclk.VaporClockNode.SIZE * 4]
+smoke_cov:    reserve u8[vcov.VaporCoverage.SIZE]
+smoke_sbits:  reserve u64[8]
+smoke_tbits:  reserve u64[8]
+smoke_moves:  reserve u8[vt.VaporMove.SIZE * 8]
+smoke_res:    reserve u8[vt.VaporResult.SIZE]
 end
 
 region rodata, alloc, align=8

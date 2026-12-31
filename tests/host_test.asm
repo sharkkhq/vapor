@@ -11,14 +11,14 @@ else
 end
 import "std/os/io.asm" as osio
 import "vapor/lib.asm" as vapor
-import "tests/test_core.asm" as tc
+import "tests/test_core.hydro" as tc
 
 ehdr:
-if_abi darwin_a64
-	emit mo_exe.hdr_minimal_bss(entry=_start, base=ehdr, text_end=text_end, file_end=file_end, bss_size=bss_end - bss_start)
-else
-	emit elf_exe.wx(entry=_start, text_end=text_end, mem_end=bss_end)
-end
+	if_abi darwin_a64
+		emit mo_exe.hdr_minimal_bss(entry=_start, base=ehdr, text_end=text_end, file_end=file_end, bss_size=bss_end - bss_start)
+	else
+		emit elf_exe.wx(entry=_start, text_end=text_end, mem_end=bss_end)
+	end
 
 // ---- Contracts ----
 
@@ -54,24 +54,24 @@ end
 
 align 16
 _start:
-if_abi darwin_a64
-	bl host_main
-	mov x16, dsys.SYS_EXIT
-	svc 0x80
-	brk 0
-elseif_arch aarch64
-	bl host_main
-	mov x8, lsys.SYS_EXIT_GROUP
-	svc 0
-	brk 0
-else
-	and rsp, -16
-	call host_main
-	mov rdi, rax
-	mov eax, lsys.SYS_EXIT_GROUP
-	syscall
-	ud2
-end
+	if_abi darwin_a64
+		bl host_main
+		mov x16, dsys.SYS_EXIT
+		svc 0x80
+		brk 0
+	elseif_arch aarch64
+		bl host_main
+		mov x8, lsys.SYS_EXIT_GROUP
+		svc 0
+		brk 0
+	else
+		and rsp, -16
+		call host_main
+		mov rdi, rax
+		mov eax, lsys.SYS_EXIT_GROUP
+		syscall
+		ud2
+	end
 
 // ---- Helpers ----
 
@@ -366,21 +366,21 @@ tn_9: byte "9. Coverage telemetry (unique states & transitions) + bit-identical 
 tn_9_e:
 
 text_end:
-if_abi darwin_a64
-	align 0x4000
-else
-	align 0x1000
-end
+	if_abi darwin_a64
+		align 0x4000
+	else
+		align 0x1000
+	end
 file_end:
 
 region bss, address=file_end
 bss_start:
-	n_pass:         reserve u64, align=8
-	n_fail:         reserve u64, align=8
-	trace_hash_out: reserve u64, align=8
-	rc_buf:         reserve u8[8], align=8
-	hex_buf:        reserve u8[24], align=8
-	cb_table:       reserve u8[tc.TestCbTable.SIZE], align=8
-	test_arena:     reserve u8[tc.TEST_ARENA_BYTES], align=16
+n_pass:         reserve u64, align=8
+n_fail:         reserve u64, align=8
+trace_hash_out: reserve u64, align=8
+rc_buf:         reserve u8[8], align=8
+hex_buf:        reserve u8[24], align=8
+cb_table:       reserve u8[tc.TestCbTable.SIZE], align=8
+test_arena:     reserve u8[tc.TEST_ARENA_BYTES], align=16
 bss_end:
 end

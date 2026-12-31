@@ -1,0 +1,16 @@
+// tests/mock_sibling.hydro — Minimal sibling package using std/mem.hydro
+// Proves a consumer can compose vapor/kernel.asm alongside another package
+// (like Multiwire) without duplicate std/mem.text region emission.
+
+module_version 1, 0, 0
+
+import "std/mem.hydro" as smem
+
+region text
+
+export function sibling_copy_u64(dst: *u8, src: *const u8, len: usize): u64
+	smem.copy(dst, src, len)
+	return len as u64
+end
+
+end

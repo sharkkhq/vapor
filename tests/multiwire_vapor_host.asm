@@ -24,7 +24,7 @@ import "multiwire/bitpack.asm" as mwr_bitpack
 import "multiwire/pacer.asm" as mwr_pacer
 import "multiwire/channels.asm" as mwr_channels
 import "multiwire/transport.asm" as mwr_transport
-import "tests/multiwire_vapor_test.asm" as mt
+import "tests/multiwire_vapor_test.hydro" as mt
 
 ehdr:
 if_abi darwin_a64

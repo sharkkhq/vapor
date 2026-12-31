@@ -1,3 +1,47 @@
 # VAPOR — Verification through Adversarial Perturbation and Operational Replay
-[packages]
-vapor = "vapor"
+
+[project]
+name = "vapor"
+default = "vapor_cli"
+targets = ["sysv_x64", "aapcs64"]
+opt = "safe"
+prune = true
+
+[package]
+sapphire = "vapor/lib.asm"
+hydro = "src/lib.hydro"
+
+[bin.vapor_cli]
+entry = "cli/vapor_host.asm"
+out = "build/vapor"
+targets = ["sysv_x64", "aapcs64"]
+opt = "safe"
+prune = true
+emit = "bin"
+
+[bin.vapor_c]
+entry = "c_api/c_abi.asm"
+out = "build/vapor_c.o"
+targets = ["sysv_x64", "aapcs64"]
+opt = "safe"
+prune = true
+emit = "obj"
+
+[bin.vapor_test]
+entry = "tests/host_test.asm"
+out = "build/vapor_test"
+targets = ["sysv_x64", "aapcs64"]
+opt = "safe"
+prune = false
+emit = "bin"
+
+[bin.vapor_smoke]
+entry = "tests/exe_smoke.asm"
+out = "build/vapor_smoke.exe"
+targets = ["sysv_x64", "aapcs64"]
+opt = "safe"
+prune = true
+emit = "exe"
+
+[check]
+profile = "strict"

@@ -13,14 +13,14 @@ else
 end
 import "vapor/lib.asm" as vapor
 import "cli/host_io.asm" as hio
-import "cli/vapor_cli.asm" as vcli
+import "cli/vapor_cli.hydro" as vcli
 
 ehdr:
-if_abi darwin_a64
-	emit mo_exe.hdr_minimal_bss(entry=_start, base=ehdr, text_end=text_end, file_end=file_end, bss_size=bss_end - bss_start)
-else
-	emit elf_exe.wx(entry=_start, text_end=text_end, mem_end=bss_end)
-end
+	if_abi darwin_a64
+		emit mo_exe.hdr_minimal_bss(entry=_start, base=ehdr, text_end=text_end, file_end=file_end, bss_size=bss_end - bss_start)
+	else
+		emit elf_exe.wx(entry=_start, text_end=text_end, mem_end=bss_end)
+	end
 
 // ---- Contracts ----
 
@@ -35,40 +35,40 @@ end
 
 align 16
 _start:
-if_abi darwin_a64
-	// dyld LC_MAIN enters with x0=argc, x1=argv, x2=envp
-	mov x9, sp
-	and x9, x9, -16
-	mov sp, x9
-	bl host_entry
-	mov x16, dsys.SYS_EXIT
-	svc 0x80
-	brk 0
-elseif_arch aarch64
-	// Linux AArch64 initial stack: [sp]=argc, sp+8=argv, argv+(argc+1)*8=envp
-	ldr x0, [sp]
-	add x1, sp, 8
-	add x2, x0, 1
-	add x2, x1, x2, lsl 3
-	mov x9, sp
-	and x9, x9, -16
-	mov sp, x9
-	bl host_entry
-	mov x8, lsys.SYS_EXIT_GROUP
-	svc 0
-	brk 0
-else
-	// Linux x86-64 initial stack: [rsp]=argc, rsp+8=argv, argv+(argc+1)*8=envp
-	mov rdi, qword [rsp]
-	lea rsi, [rsp + 8]
-	lea rdx, [rsi + rdi * 8 + 8]
-	and rsp, -16
-	call host_entry
-	mov rdi, rax
-	mov eax, lsys.SYS_EXIT_GROUP
-	syscall
-	ud2
-end
+	if_abi darwin_a64
+		// dyld LC_MAIN enters with x0=argc, x1=argv, x2=envp
+		mov x9, sp
+		and x9, x9, -16
+		mov sp, x9
+		bl host_entry
+		mov x16, dsys.SYS_EXIT
+		svc 0x80
+		brk 0
+	elseif_arch aarch64
+		// Linux AArch64 initial stack: [sp]=argc, sp+8=argv, argv+(argc+1)*8=envp
+		ldr x0, [sp]
+		add x1, sp, 8
+		add x2, x0, 1
+		add x2, x1, x2, lsl 3
+		mov x9, sp
+		and x9, x9, -16
+		mov sp, x9
+		bl host_entry
+		mov x8, lsys.SYS_EXIT_GROUP
+		svc 0
+		brk 0
+	else
+		// Linux x86-64 initial stack: [rsp]=argc, rsp+8=argv, argv+(argc+1)*8=envp
+		mov rdi, qword [rsp]
+		lea rsi, [rsp + 8]
+		lea rdx, [rsi + rdi * 8 + 8]
+		and rsp, -16
+		call host_entry
+		mov rdi, rax
+		mov eax, lsys.SYS_EXIT_GROUP
+		syscall
+		ud2
+	end
 
 // ---- Host Entry Bridge (populates PC-relative callback table & invokes cli_main) ----
 
@@ -110,17 +110,17 @@ align 8
 emit vcli.rodata
 
 text_end:
-if_abi darwin_a64
-	align 0x4000
-else
-	align 0x1000
-end
+	if_abi darwin_a64
+		align 0x4000
+	else
+		align 0x1000
+	end
 file_end:
 
 region bss, address=file_end
 bss_start:
 	emit hio.bss
-	cli_cb_table:  reserve u8[vcli.CliCbTable.SIZE], align=8
-	cli_workspace: reserve u8[vcli.CliWorkspace.SIZE], align=16
+cli_cb_table:  reserve u8[vcli.CliCbTable.SIZE], align=8
+cli_workspace: reserve u8[vcli.CliWorkspace.SIZE], align=16
 bss_end:
 end

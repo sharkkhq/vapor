@@ -4,14 +4,14 @@
 
 module_version 1, 0, 0
 
-import "std/mem.asm" as smem
-import "vapor/types.asm" as vt
-import "vapor/net.asm" as vnet
-import "vapor/storage.asm" as vsto
-import "vapor/clock.asm" as vclk
-import "vapor/coverage.asm" as vcov
-import "vapor/engine.asm" as veng
-import "vapor/scenario.asm" as vscn
+import "std/mem.hydro" as smem
+import "src/types.hydro" as vt
+import "src/net.hydro" as vnet
+import "src/storage.hydro" as vsto
+import "src/clock.hydro" as vclk
+import "src/coverage.hydro" as vcov
+import "src/engine.hydro" as veng
+import "src/scenario.hydro" as vscn
 import "cli/host_io.asm" as hio
 
 export const TOML_BUF_CAP: usize = 65536
