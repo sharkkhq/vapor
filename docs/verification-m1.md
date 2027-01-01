@@ -27,22 +27,53 @@
 ## 3. Verification & Proof Classification
 
 ### Proven (`sapphire check --contracts` & `sapphire prove`)
-- **Contract checks (`sysv_x64`, `aapcs64`, `darwin_a64`, `--profile strict`):**
+- **`make check` (`sysv_x64`, `aapcs64`, `darwin_a64`):** 8,312 proven across 13 roots and three targets; 0 violated, unproven or findings. Selected per-target counts:
   - `tests/exe_smoke.asm`: **89 proven**, 0 violated, 0 unproven, 0 findings.
   - `tests/compose_sibling_test.asm`: **6 proven**, 0 violated, 0 unproven, 0 findings (proves `vapor/kernel.asm` + `vapor/coverage_layer.asm` compose with a sibling package using `std/mem.hydro` without duplicate region emission).
-  - `tests/host_test.asm`: **253 proven** (`sysv_x64`/`aapcs64`), **252 proven** (`darwin_a64`), 0 violated, 0 unproven, 0 findings.
-  - `c_api/c_abi.asm`: **192 proven**, 0 violated, 0 unproven, 0 findings.
-  - `cli/vapor_host.asm`: **202 proven**, 0 violated, 0 unproven, 0 findings.
+  - `tests/host_test.asm`: **388 proven** (`sysv_x64`/`aapcs64`), **387 proven** (`darwin_a64`), 0 violated, 0 unproven, 0 findings.
+  - `c_api/c_abi.asm`: **200 proven**, 0 violated, 0 unproven, 0 findings.
+  - `c_api/gengar_abi.asm`: **939 proven**, 0 violated, 0 unproven, 0 findings.
+  - `cli/vapor_host.asm`: **332 proven**, 0 violated, 0 unproven, 0 findings.
 - **Resource & Effect Contracts (`allocations none`, `syscalls none`, `calls none`):**
   - Verified across `src/types.hydro`, `src/clock.hydro`, `src/coverage.hydro`, `src/storage.hydro`, non-callback paths of `src/net.hydro` & `src/engine.hydro`, and pure helpers in `src/scenario.hydro`.
-- **SMT Functional Proofs (`sapphire prove`, embedded Unown `de40a0d3`):**
-  - `[PROVEN]` `sat_add_u32`: `ensures result >= a and result >= b` (`sysv_x64`, `aapcs64`).
-  - `[PROVEN]` `sat_add_u64`: `ensures result >= a and result >= b` (`sysv_x64`, `aapcs64`).
 - **Compile-Time Span Bounds Proofs:**
   - `hash_bytes_span(data: []const u8)` in `src/types.hydro`, and `span_eq_bytes` / `norm_eq_lower_span` in `src/scenario.hydro` use `[]const u8` spans with compile-time bounds-proof elimination.
 
-### Unproven / Tooling Boundary (Reported Separately)
-- **`--trans-val` on `.asm`-emitted `.hydro` leaves:** Running `sapphire prove --no-cache --trans-val` on `.asm` roots (`tests/host_test.asm`) reports `[UNPROVEN] ... IrPlannedCost has no pre-optimization IrFunc` in Sapphire 2.1.0 for transitive `.hydro` modules imported through `.asm` facades. Functional SMT contracts (`sapphire prove`) and ABI/stack/effect contracts (`sapphire check --contracts`) are `[PROVEN]`.
+### Functional proofs and translation validation
+
+Run `bash scripts/verify_proofs.sh` with Sapphire 2.1.0 (embedded Unown `de40a0d3`; set `SAPPHIRE` to override the binary). The script checks the named inventory on `sysv_x64` and `aapcs64` without cached proofs. It rejects missing results, violations and unexpected diagnostics.
+
+| Source | Proven Hydro leaves | Property |
+| --- | --- | --- |
+| `src/types.hydro` | `sat_add_u32`, `sat_add_u64`, `sat_add_i64`, `sat_add_u64_i64` | Exact sum or endpoint clamp; direction follows the addend, including `INT64_MIN`. |
+| `src/clock_v2.hydro` | `clock_v2_clamp_mono` | Maximum of raw and previous readings. |
+| `src/kernel.hydro` | `event_heap_parent`, `event_heap_left`, `event_heap_right`, `event_heap_pos_valid` | Parent decreases for nonzero positions; widened children increase for u32 positions; valid candidates fit below count before narrowing. |
+| `src/kernel.hydro` | `make_event_handle`, `event_handle_slot`, `event_handle_gen` | Exact low slot and high generation halves. |
+| `src/types.hydro` | `buf_range_valid`, `buf_ranges_disjoint` | Representable exclusive ends; valid half-open intervals may touch, and empty intervals overlap nothing. Wrapping ranges are rejected. |
+| `src/storage_v2.hydro` | `storage_v2_flush_flags`, `storage_v2_crash_entry_flags` | Flush sets durable and clears dirty. Crash clears dirty/volatile and retains durability. Strict adds no durability; reordered persists even dirty ordinals; partial persists nonempty dirty prefixes with the partial bit. |
+
+These are leaf contracts, not proofs of heap loops, caller allocations, clock drift arithmetic or durable payloads. `tests/prove_transval.asm` independently validates `tv_sat_add`, `tv_heap_left`, `tv_copy_disjoint` (one 8-byte copy with declared reads, writes and disjoint slices, preserving the source), and `tv_flush_flags`. They do not validate the Hydro machine code.
+
+| Check | PROVEN | UNPROVEN |
+| --- | ---: | ---: |
+| Functional, `tests/host_test.asm` (13 leaves per target) | 26 | 0 |
+| Functional, `c_api/gengar_abi.asm --emit obj` | 0 | 32 |
+| Functional, `examples/custom_kv_host.asm` (all 16 leaves) | 32 | 0 |
+| Hydro `--opt-equiv safe` (none vs safe) | 32 | 0 |
+| Hydro `--equiv` (one ABI pair per leaf) | 16 | 0 |
+| Hydro `--trans-val` | 0 | 32 |
+| Portable `--check-mem` | 8 | 0 |
+| Portable `--check-mem --trans-val` | 8 | 0 |
+| **Total checks, not unique routines** | **122** | **64** |
+
+**BOUNDED: 0. Violated: 0. TRUSTED: 0 solver results; 2 external boundaries below.** The 20 distinct proven routines are counted again for each root, mode and target as applicable. The separate `make check` counts are not included.
+
+### Unproven / Tooling Boundaries
+
+- The C object root reports `routine label not found` for all 16 leaves on both targets. The executable `examples/custom_kv_host.asm` emits the same `gengar/lib.asm` and is required to pass functional and equivalence checks. This does not prove the object root.
+- The executable root reports `IrPlannedCost has no pre-optimization IrFunc` for each Hydro `--trans-val` selection. Neither optimizer nor cross-architecture equivalence substitutes for source-to-machine validation.
+
+`make test`, `make test-c`, `make test-gengar`, `make test-m3` and `make test-baseline` passed, including byte-identical M0 JSON and 47/47 exported M0 C symbols.
 
 ### Explicit Trust Boundaries (`[TRUSTED]` / External)
 - **External user callbacks (`vapor/dispatch.asm`, `net_step` -> `call_net_deliver`, `engine.cap_dispatch_*`):** Indirect calls into caller-supplied C/Hydro/Go/Rust callbacks are outside `allocations none` / `syscalls none` and are bounded by explicit `cb_*` ABI contracts.
