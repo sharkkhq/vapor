@@ -82,6 +82,10 @@ jobs:
         working-directory: vapor
         run: make SAPPHIRE="$PWD/../sapphire/sapphire" check
 
+      - name: Formal SMT proofs, equivalence & translation validation
+        working-directory: vapor
+        run: make SAPPHIRE="$PWD/../sapphire/sapphire" prove
+
       - name: Core, C ABI (M0-M5), CLI, Examples, Integrations & EXE1
         working-directory: vapor
         run: |
@@ -89,6 +93,7 @@ jobs:
           make SAPPHIRE="$PWD/../sapphire/sapphire" \
             test lib test-c test-gengar test-m3 test-m4 test-m5 \
             cli test-cli test-examples test-ruby-exe1 test-baseline exe
+          make SAPPHIRE="$PWD/../sapphire/sapphire" REQUIRE_UNOWN=1 test-unown
           bash scripts/check_version.sh --cli ./build/gengar
 
       - name: Gengar-on-Gengar dogfooding & regression corpus

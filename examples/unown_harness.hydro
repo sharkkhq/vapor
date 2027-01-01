@@ -1,0 +1,2126 @@
+// examples/unown_harness.hydro — Freestanding Dual-Direction Gengar <-> Unown Prototype Harness
+//
+// Proves both directions of Gengar + Unown integration in a single zero-libc,
+// zero-global-state, caller-owned-arena binary across sysv_x64, aapcs64, and darwin_a64:
+//   Scenario 1: Unown QF_BV interleaving synthesis -> independent model_check ->
+//               concrete GengarKernel replay -> fresh double-replay confirmation
+//               (checking real bank snap_hash and trace_hash separately).
+//   Scenario 2: Fixed model -> base encoding non-vacuity check -> Unown DRAT-certified
+//               UNSAT proof -> independent drat.verify -> exhaustive 6-schedule concrete
+//               cross-check in both buggy and fixed modes.
+//   Scenario 3: Unown CDCL solve_with_assumptions + unsat_core pruning of irrelevant
+//               distractors + exact signed literal check + full all-member minimality proof.
+//   Scenario 4: Gengar deterministically testing Unown via VaporRng + GengarResources +
+//               SegHooks OOM fault injection (with res_free + res_is_clean leak checks),
+//               constrained-arena LocalBvBlaster OOM fail-closed check, conflict_budget
+//               exhaustion, and single + nested incremental scope_push/scope_pop rollback fuzzing.
+
+module_version 2, 0, 0
+
+import "std/mem.hydro" as smem
+import "std/alloc/seg.hydro" as seg
+
+import "src/types.hydro" as vt
+import "src/kernel.hydro" as vk
+import "src/explore.hydro" as vexp
+import "src/resources.hydro" as vres
+
+import "third_party/unown/unown/abi/types.asm" as uabi
+import "third_party/unown/unown/core/ast.hydro" as uast
+import "third_party/unown/unown/sat/cdcl.hydro" as usat
+import "third_party/unown/unown/proof/model_check.hydro" as umc
+
+type DratProofInitFn = function(*u8, *u8, bool)
+type DratProofFreeFn = function(*u8)
+type DratLogInitFn   = function(*u8, *u8)
+type DratLogFreeFn   = function(*u8)
+type DratLogAddFn    = function(*u8, *const u32, u32): bool
+type DratVerifyFn    = function(*const u8, *const u8, *u8): bool
+
+// ============================================================================
+// Constants & Wire Structs (Shared Between Concrete & Symbolic Models)
+// ============================================================================
+
+export const BANK_CAP_ID:           u32 = 77
+export const INV_BANK_CONSERVATION: u32 = 3001
+export const INV_BANK_NON_NEGATIVE: u32 = 3002
+
+const BANK_MODE_BUGGY: u32 = 0
+const BANK_MODE_FIXED: u32 = 1
+
+const BANK_INIT_A: u64 = 100
+const BANK_INIT_B: u64 = 100
+const BANK_INIT_C: u64 = 0
+const BANK_TOTAL:  u64 = 200
+const BANK_AMT:    u64 = 60
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325
+const FNV_PRIME:  u64 = 0x100000001b3
+
+const LIT_TRUE:  u32 = 0
+const LIT_FALSE: u32 = 1
+
+const OOM_SEG_CAP: u32 = 16
+
+export struct Callbacks
+	cap_reset:       u64
+	cap_apply_move:  u64
+	cap_step:        u64
+	cap_check_inv:   u64
+	cap_snap_hash:   u64
+	seg_alloc_pages: u64
+	seg_free_pages:  u64
+	drat_proof_init: u64
+	drat_proof_free: u64
+	drat_log_init:   u64
+	drat_log_free:   u64
+	drat_log_add:    u64
+	drat_verify:     u64
+end
+
+const assert(sizeof(Callbacks) == 104)
+
+export struct HarnessArgs
+	cbs:           *const Callbacks
+	arena_base:    *u8
+	arena_size:    usize
+	oom_pool:      *u8
+	oom_pool_size: usize
+	out_buf:       *u8
+	out_cap:       usize
+	out_len:       *usize
+end
+
+const assert(sizeof(HarnessArgs) == 64)
+
+struct OutWriter
+	buf: *u8
+	cap: usize
+	len: usize
+end
+
+// Concrete 2-task bank state executed inside GengarKernel
+struct BankCapState
+	mode:      u32
+	step_idx:  u32
+	bal_a:     u64
+	bal_b:     u64
+	bal_c:     u64
+	t1_phase:  u32 // 0=read_check, 1=debit_credit, 2=done
+	t2_phase:  u32
+	t1_ok:     u32
+	t2_ok:     u32
+	t1_cached: u64
+	t2_cached: u64
+	fail_inv:  u32
+	_pad:      u32
+end
+
+struct ConcreteRunSummary
+	res:         vt.VaporResult
+	total:       u64
+	snap_hash:   u64
+	steps_done:  u32
+	phases_done: u32
+end
+
+// Deterministic OOM fault-injection context for SegHooks + GengarResources
+struct OomHookCtx
+	pool_base:     *u8
+	pool_size:     usize
+	pool_off:      usize
+	res:           *vres.GengarResources
+	seg_ptrs:      [16]u64
+	seg_alloc_ids: [16]u64
+	seg_active:    [16]u8
+	node_id:       u32
+	grants_used:   u32
+	res_denials:   u32
+	pool_denials:  u32
+	frees:         u32
+	free_errors:   u32
+	_pad:          u32
+end
+
+// Kernel workspace (caller-owned on stack/caller frame, zero globals)
+struct BankKernelEnv
+	kernel: vk.GengarKernel
+	caps:   [1]vk.GengarCapSlot
+	events: [16]vk.GengarEventSlot
+	heap:   [16]u32
+	faults: [4]vk.GengarFaultScope
+	bank:   BankCapState
+end
+
+// Compact 16-bit QF_BV Bit-Blaster state (populates Unown's exact BvModelView layout)
+struct LocalBvBlaster
+	alloc:         *seg.SegAlloc
+	sat:           *uabi.SatSolver
+	drat_log:      *uabi.ClauseLog
+	drat_log_add:  u64
+	term_bits_off: *u32
+	term_bits_cap: u32
+	bits_pool:     *u32
+	bits_pool_len: u32
+	bits_pool_cap: u32
+	oom:           u32
+	_pad:          u32
+end
+
+region text
+
+// ============================================================================
+// Deterministic Formatting & FNV-1a Hash Helpers
+// ============================================================================
+
+function fnv_mix_u64(h: u64, v: u64): u64
+	allocations none
+	syscalls none
+	calls none
+	local x = h
+	local i: u32 = 0
+	while i < 8 do
+		local b = (v >> ((i * 8) as u64)) & 0xFF
+		x = (x ^ b) * FNV_PRIME
+		i += 1
+	end
+	return x
+end
+
+function out_byte(w: *OutWriter, b: u8)
+	allocations none
+	syscalls none
+	calls none
+	if w.len < w.cap then
+		w.buf[w.len] = b
+		w.len += 1
+	end
+end
+
+function out_str(w: *OutWriter, s: *const u8, n: usize)
+	allocations none
+	syscalls none
+	local i: usize = 0
+	while i < n do
+		out_byte(w, s[i])
+		i += 1
+	end
+end
+
+function out_u64(w: *OutWriter, val_in: u64)
+	allocations none
+	syscalls none
+	local tmp: [24]u8
+	local n: usize = 0
+	local v = val_in
+	if v == 0 then
+		out_byte(w, 48)
+		return
+	end
+	while v > 0 do
+		tmp[n] = (48 + (v % 10)) as u8
+		v = v / 10
+		n += 1
+	end
+	while n > 0 do
+		n -= 1
+		out_byte(w, tmp[n])
+	end
+end
+
+function out_i32(w: *OutWriter, val_in: i32)
+	allocations none
+	syscalls none
+	if val_in < 0 then
+		out_byte(w, 45) // '-'
+		local mag: u64 = (0 - (val_in as i64)) as u64
+		out_u64(w, mag)
+	else
+		out_u64(w, val_in as u64)
+	end
+end
+
+function out_hex64(w: *OutWriter, v: u64)
+	allocations none
+	syscalls none
+	local i: u32 = 0
+	while i < 16 do
+		local shift: u32 = 60 - (i * 4)
+		local nib: u8 = ((v >> (shift as u64)) & 0xF) as u8
+		if nib < 10 then
+			out_byte(w, (48 as u8) + nib)
+		else
+			out_byte(w, (87 as u8) + nib)
+		end
+		i += 1
+	end
+end
+
+// ============================================================================
+// Compact 16-bit QF_BV Bit-Blaster (Fail-Closed on OOM/Bounds)
+// ============================================================================
+
+function bv_init_with_caps(
+	b: *LocalBvBlaster,
+	alloc: *seg.SegAlloc,
+	s: *uabi.SatSolver,
+	log: *uabi.ClauseLog,
+	drat_log_add: u64,
+	term_cap: u32,
+	pool_cap: u32
+): bool
+	smem.zero(b as *u8, sizeof(LocalBvBlaster))
+	b.alloc = alloc
+	b.sat = s
+	b.drat_log = log
+	b.drat_log_add = drat_log_add
+	b.term_bits_cap = term_cap
+	b.bits_pool_cap = pool_cap
+	local off_p = seg.seg_alloc(alloc, (b.term_bits_cap as usize) * 4)
+	local pool_p = seg.seg_alloc(alloc, (b.bits_pool_cap as usize) * 4)
+	if ((off_p as u64) == 0) or ((pool_p as u64) == 0) then
+		if (off_p as u64) ~= 0 then seg.seg_free(alloc, off_p) end
+		if (pool_p as u64) ~= 0 then seg.seg_free(alloc, pool_p) end
+		b.oom = 1
+		return false
+	end
+	b.term_bits_off = off_p as *u32
+	b.bits_pool = pool_p as *u32
+	local i: u32 = 0
+	while i < b.term_bits_cap do
+		b.term_bits_off[i] = uabi.ID_NONE
+		i += 1
+	end
+	return true
+end
+
+function bv_init(b: *LocalBvBlaster, alloc: *seg.SegAlloc, s: *uabi.SatSolver, log: *uabi.ClauseLog, drat_log_add: u64): bool
+	return bv_init_with_caps(b, alloc, s, log, drat_log_add, 1024, 16384)
+end
+
+function bv_destroy(b: *LocalBvBlaster)
+	if (b.term_bits_off as u64) ~= 0 then
+		seg.seg_free(b.alloc, b.term_bits_off as *u8)
+		b.term_bits_off = 0 as *u32
+	end
+	if (b.bits_pool as u64) ~= 0 then
+		seg.seg_free(b.alloc, b.bits_pool as *u8)
+		b.bits_pool = 0 as *u32
+	end
+end
+
+function bv_add_clause(b: *LocalBvBlaster, lits: *const u32, len: u32): bool
+	if b.oom ~= 0 then
+		return false
+	end
+	local i: u32 = 0
+	while i < len do
+		if lits[i] == uabi.LIT_NONE then
+			b.oom = 1
+			return false
+		end
+		i += 1
+	end
+	if ((b.drat_log as u64) ~= 0) and (b.drat_log_add ~= 0) then
+		local log_add_fn = b.drat_log_add as DratLogAddFn
+		if not log_add_fn(b.drat_log as *u8, lits, len) then
+			b.oom = 1
+			return false
+		end
+	end
+	local _ = usat.add_clause(b.sat, lits, len)
+	if b.sat.oom ~= 0 then
+		b.oom = 1
+		return false
+	end
+	return true
+end
+
+function bv_c2(b: *LocalBvBlaster, a: u32, c: u32): bool
+	if (b.oom ~= 0) or (a == uabi.LIT_NONE) or (c == uabi.LIT_NONE) then
+		b.oom = 1
+		return false
+	end
+	local cl: [2]u32
+	cl[0] = a; cl[1] = c
+	return bv_add_clause(b, &cl[0], 2)
+end
+
+function bv_c3(b: *LocalBvBlaster, a: u32, c: u32, d: u32): bool
+	if (b.oom ~= 0) or (a == uabi.LIT_NONE) or (c == uabi.LIT_NONE) or (d == uabi.LIT_NONE) then
+		b.oom = 1
+		return false
+	end
+	local cl: [3]u32
+	cl[0] = a; cl[1] = c; cl[2] = d
+	return bv_add_clause(b, &cl[0], 3)
+end
+
+function bv_new_lit(b: *LocalBvBlaster): u32
+	if b.oom ~= 0 then
+		return uabi.LIT_NONE
+	end
+	local v = usat.new_var(b.sat)
+	if (v == uabi.LIT_NONE) or (b.sat.oom ~= 0) then
+		b.oom = 1
+		return uabi.LIT_NONE
+	end
+	return v << 1
+end
+
+function bv_mk_and(b: *LocalBvBlaster, x: u32, y: u32): u32
+	if (b.oom ~= 0) or (x == uabi.LIT_NONE) or (y == uabi.LIT_NONE) then
+		b.oom = 1
+		return uabi.LIT_NONE
+	end
+	if (x == LIT_FALSE) or (y == LIT_FALSE) then return LIT_FALSE end
+	if x == LIT_TRUE then return y end
+	if y == LIT_TRUE then return x end
+	if x == y then return x end
+	if x == (y ^ 1) then return LIT_FALSE end
+	local z = bv_new_lit(b)
+	if z == uabi.LIT_NONE then
+		return uabi.LIT_NONE
+	end
+	if (not bv_c2(b, z ^ 1, x)) or (not bv_c2(b, z ^ 1, y)) or (not bv_c3(b, z, x ^ 1, y ^ 1)) then
+		return uabi.LIT_NONE
+	end
+	return z
+end
+
+function bv_mk_or(b: *LocalBvBlaster, x: u32, y: u32): u32
+	if (b.oom ~= 0) or (x == uabi.LIT_NONE) or (y == uabi.LIT_NONE) then
+		b.oom = 1
+		return uabi.LIT_NONE
+	end
+	local r = bv_mk_and(b, x ^ 1, y ^ 1)
+	if r == uabi.LIT_NONE then
+		return uabi.LIT_NONE
+	end
+	return r ^ 1
+end
+
+function bv_mk_xor(b: *LocalBvBlaster, x: u32, y: u32): u32
+	if (b.oom ~= 0) or (x == uabi.LIT_NONE) or (y == uabi.LIT_NONE) then
+		b.oom = 1
+		return uabi.LIT_NONE
+	end
+	if x == LIT_FALSE then return y end
+	if y == LIT_FALSE then return x end
+	if x == LIT_TRUE then return y ^ 1 end
+	if y == LIT_TRUE then return x ^ 1 end
+	if x == y then return LIT_FALSE end
+	if x == (y ^ 1) then return LIT_TRUE end
+	local z = bv_new_lit(b)
+	if z == uabi.LIT_NONE then
+		return uabi.LIT_NONE
+	end
+	if (not bv_c3(b, z ^ 1, x, y)) or (not bv_c3(b, z ^ 1, x ^ 1, y ^ 1)) or
+		(not bv_c3(b, z, x ^ 1, y)) or (not bv_c3(b, z, x, y ^ 1)) then
+		return uabi.LIT_NONE
+	end
+	return z
+end
+
+function bv_mk_ite(b: *LocalBvBlaster, c: u32, t: u32, e: u32): u32
+	if (b.oom ~= 0) or (c == uabi.LIT_NONE) or (t == uabi.LIT_NONE) or (e == uabi.LIT_NONE) then
+		b.oom = 1
+		return uabi.LIT_NONE
+	end
+	if c == LIT_TRUE then return t end
+	if c == LIT_FALSE then return e end
+	if t == e then return t end
+	local z = bv_new_lit(b)
+	if z == uabi.LIT_NONE then
+		return uabi.LIT_NONE
+	end
+	if (not bv_c3(b, c ^ 1, t ^ 1, z)) or (not bv_c3(b, c ^ 1, t, z ^ 1)) or
+		(not bv_c3(b, c, e ^ 1, z)) or (not bv_c3(b, c, e, z ^ 1)) then
+		return uabi.LIT_NONE
+	end
+	return z
+end
+
+function bv_has_bits(b: *LocalBvBlaster, tid: u32): bool
+	if (b.oom ~= 0) or (tid == uabi.ID_NONE) or (tid >= b.term_bits_cap) then
+		b.oom = 1
+		return false
+	end
+	local off = b.term_bits_off[tid]
+	if (off == uabi.ID_NONE) or ((off + 16) > b.bits_pool_len) then
+		b.oom = 1
+		return false
+	end
+	return true
+end
+
+function bv_commit16(b: *LocalBvBlaster, tid: u32, bits: *const u32): bool
+	if (b.oom ~= 0) or (tid == uabi.ID_NONE) or (tid >= b.term_bits_cap) or
+		((b.bits_pool_len + 16) > b.bits_pool_cap) then
+		b.oom = 1
+		return false
+	end
+	local i: u32 = 0
+	while i < 16 do
+		if bits[i] == uabi.LIT_NONE then
+			b.oom = 1
+			return false
+		end
+		i += 1
+	end
+	local off = b.bits_pool_len
+	i = 0
+	while i < 16 do
+		b.bits_pool[off + i] = bits[i]
+		i += 1
+	end
+	b.bits_pool_len = off + 16
+	b.term_bits_off[tid] = off
+	return true
+end
+
+function bv_bits(b: *const LocalBvBlaster, tid: u32): *const u32
+	return &b.bits_pool[b.term_bits_off[tid]]
+end
+
+function bv_blast_eq16(b: *LocalBvBlaster, a_tid: u32, b_tid: u32): u32
+	if (not bv_has_bits(b, a_tid)) or (not bv_has_bits(b, b_tid)) then
+		return uabi.LIT_NONE
+	end
+	local ap = bv_bits(b, a_tid)
+	local bp = bv_bits(b, b_tid)
+	local acc: u32 = LIT_TRUE
+	local i: u32 = 0
+	while i < 16 do
+		local x = bv_mk_xor(b, ap[i], bp[i])
+		if x == uabi.LIT_NONE then
+			return uabi.LIT_NONE
+		end
+		acc = bv_mk_and(b, acc, x ^ 1)
+		if acc == uabi.LIT_NONE then
+			return uabi.LIT_NONE
+		end
+		i += 1
+	end
+	return acc
+end
+
+function bv_blast_add16(b: *LocalBvBlaster, tid: u32, a_tid: u32, b_tid: u32): bool
+	if (not bv_has_bits(b, a_tid)) or (not bv_has_bits(b, b_tid)) then
+		return false
+	end
+	local ap = bv_bits(b, a_tid)
+	local bp = bv_bits(b, b_tid)
+	local out: [16]u32
+	local carry: u32 = LIT_FALSE
+	local i: u32 = 0
+	while i < 16 do
+		local ax = bv_mk_xor(b, ap[i], bp[i])
+		out[i] = bv_mk_xor(b, ax, carry)
+		local g = bv_mk_and(b, ap[i], bp[i])
+		local p = bv_mk_and(b, ax, carry)
+		carry = bv_mk_or(b, g, p)
+		if (out[i] == uabi.LIT_NONE) or (carry == uabi.LIT_NONE) then
+			return false
+		end
+		i += 1
+	end
+	return bv_commit16(b, tid, &out[0])
+end
+
+function bv_blast_sub16(b: *LocalBvBlaster, tid: u32, a_tid: u32, b_tid: u32): bool
+	if (not bv_has_bits(b, a_tid)) or (not bv_has_bits(b, b_tid)) then
+		return false
+	end
+	local ap = bv_bits(b, a_tid)
+	local bp = bv_bits(b, b_tid)
+	local out: [16]u32
+	// a - b = a + (~b) + 1
+	local carry: u32 = LIT_TRUE
+	local i: u32 = 0
+	while i < 16 do
+		local nb = bp[i] ^ 1
+		local ax = bv_mk_xor(b, ap[i], nb)
+		out[i] = bv_mk_xor(b, ax, carry)
+		local g = bv_mk_and(b, ap[i], nb)
+		local p = bv_mk_and(b, ax, carry)
+		carry = bv_mk_or(b, g, p)
+		if (out[i] == uabi.LIT_NONE) or (carry == uabi.LIT_NONE) then
+			return false
+		end
+		i += 1
+	end
+	return bv_commit16(b, tid, &out[0])
+end
+
+function bv_blast_uge16(b: *LocalBvBlaster, a_tid: u32, b_tid: u32): u32
+	if (not bv_has_bits(b, a_tid)) or (not bv_has_bits(b, b_tid)) then
+		return uabi.LIT_NONE
+	end
+	// a >=u b iff carry-out of (a + ~b + 1) is 1
+	local ap = bv_bits(b, a_tid)
+	local bp = bv_bits(b, b_tid)
+	local carry: u32 = LIT_TRUE
+	local i: u32 = 0
+	while i < 16 do
+		local nb = bp[i] ^ 1
+		local ax = bv_mk_xor(b, ap[i], nb)
+		local g = bv_mk_and(b, ap[i], nb)
+		local p = bv_mk_and(b, ax, carry)
+		carry = bv_mk_or(b, g, p)
+		if carry == uabi.LIT_NONE then
+			return uabi.LIT_NONE
+		end
+		i += 1
+	end
+	return carry
+end
+
+function bv_blast_ite16(b: *LocalBvBlaster, tid: u32, cond: u32, t_tid: u32, e_tid: u32): bool
+	if (cond == uabi.LIT_NONE) or (not bv_has_bits(b, t_tid)) or (not bv_has_bits(b, e_tid)) then
+		b.oom = 1
+		return false
+	end
+	local tp = bv_bits(b, t_tid)
+	local ep = bv_bits(b, e_tid)
+	local out: [16]u32
+	local i: u32 = 0
+	while i < 16 do
+		out[i] = bv_mk_ite(b, cond, tp[i], ep[i])
+		if out[i] == uabi.LIT_NONE then
+			return false
+		end
+		i += 1
+	end
+	return bv_commit16(b, tid, &out[0])
+end
+
+// ============================================================================
+// Gengar Capability Callbacks for the Concrete Bank Model
+// ============================================================================
+
+export function bank_cap_reset(k: *vk.GengarKernel, desc: *vk.GengarCapDesc): i32
+	allocations none
+	syscalls none
+	local _ = k
+	local st = desc.user_ctx as *BankCapState
+	local saved_mode = st.mode
+	smem.zero(st as *u8, sizeof(BankCapState))
+	st.mode = saved_mode
+	st.bal_a = BANK_INIT_A
+	st.bal_b = BANK_INIT_B
+	st.bal_c = BANK_INIT_C
+	return vt.VAPOR_OK
+end
+
+function bank_exec_task(st: *BankCapState, task_id: u32)
+	allocations none
+	syscalls none
+	calls none
+	if task_id == 0 then
+		if st.t1_phase == 0 then
+			st.t1_cached = st.bal_a
+			if st.bal_a >= BANK_AMT then
+				st.t1_ok = 1
+			else
+				st.t1_ok = 0
+			end
+			st.t1_phase = 1
+		elseif st.t1_phase == 1 then
+			if st.mode == BANK_MODE_BUGGY then
+				if st.t1_ok ~= 0 then
+					st.bal_a = st.t1_cached - BANK_AMT
+					st.bal_b = st.bal_b + BANK_AMT
+				end
+			else
+				if st.bal_a >= BANK_AMT then
+					st.bal_a = st.bal_a - BANK_AMT
+					st.bal_b = st.bal_b + BANK_AMT
+				end
+			end
+			st.t1_phase = 2
+		end
+	else
+		if st.t2_phase == 0 then
+			st.t2_cached = st.bal_a
+			if st.bal_a >= BANK_AMT then
+				st.t2_ok = 1
+			else
+				st.t2_ok = 0
+			end
+			st.t2_phase = 1
+		elseif st.t2_phase == 1 then
+			if st.mode == BANK_MODE_BUGGY then
+				if st.t2_ok ~= 0 then
+					st.bal_a = st.t2_cached - BANK_AMT
+					st.bal_c = st.bal_c + BANK_AMT
+				end
+			else
+				if st.bal_a >= BANK_AMT then
+					st.bal_a = st.bal_a - BANK_AMT
+					st.bal_c = st.bal_c + BANK_AMT
+				end
+			end
+			st.t2_phase = 2
+		end
+	end
+	st.step_idx += 1
+end
+
+export function bank_cap_apply_move(k: *vk.GengarKernel, desc: *vk.GengarCapDesc, mv: *const vt.VaporMove): i32
+	allocations none
+	syscalls none
+	local _ = k
+	local st = desc.user_ctx as *BankCapState
+	if mv.kind == vt.MOVE_CONFUSE_RAY then
+		bank_exec_task(st, mv.param_u32 & 1)
+	end
+	return vt.VAPOR_OK
+end
+
+export function bank_cap_step(k: *vk.GengarKernel, desc: *vk.GengarCapDesc, now_ns: u64): i32
+	allocations none
+	syscalls none
+	calls none
+	local _k = k
+	local _d = desc
+	local _n = now_ns
+	return vt.VAPOR_OK
+end
+
+export function bank_cap_check_inv(k: *vk.GengarKernel, desc: *vk.GengarCapDesc): i32
+	allocations none
+	syscalls none
+	calls none
+	local _ = k
+	local st = desc.user_ctx as *BankCapState
+	local total = st.bal_a + st.bal_b + st.bal_c
+	if total ~= BANK_TOTAL then
+		st.fail_inv = INV_BANK_CONSERVATION
+		return INV_BANK_CONSERVATION as i32
+	end
+	return vt.VAPOR_OK
+end
+
+function bank_state_hash(st: *const BankCapState): u64
+	allocations none
+	syscalls none
+	local h = FNV_OFFSET
+	h = fnv_mix_u64(h, st.mode as u64)
+	h = fnv_mix_u64(h, st.step_idx as u64)
+	h = fnv_mix_u64(h, st.bal_a)
+	h = fnv_mix_u64(h, st.bal_b)
+	h = fnv_mix_u64(h, st.bal_c)
+	h = fnv_mix_u64(h, (st.t1_phase as u64) | ((st.t2_phase as u64) << 8) | ((st.t1_ok as u64) << 16) | ((st.t2_ok as u64) << 24))
+	h = fnv_mix_u64(h, st.t1_cached)
+	h = fnv_mix_u64(h, st.t2_cached)
+	h = fnv_mix_u64(h, st.fail_inv as u64)
+	return h
+end
+
+export function bank_cap_snap_hash(k: *vk.GengarKernel, desc: *vk.GengarCapDesc): u64
+	allocations none
+	syscalls none
+	local _ = k
+	local st = desc.user_ctx as *const BankCapState
+	return bank_state_hash(st)
+end
+
+function run_concrete_bank(
+	cbs: *const Callbacks,
+	mode: u32,
+	seed: u64,
+	choices: *const u32,
+	out_sum: *ConcreteRunSummary
+): i32
+	allocations none
+	syscalls none
+	smem.zero(out_sum as *u8, sizeof(ConcreteRunSummary))
+
+	local env: BankKernelEnv
+	smem.zero(&env as *u8, sizeof(BankKernelEnv))
+	env.bank.mode = mode
+
+	vk.kernel_init(
+		&env.kernel,
+		&env.caps[0], 1,
+		&env.events[0], &env.heap[0], 16,
+		&env.faults[0], 4
+	)
+
+	local desc: vk.GengarCapDesc
+	vk.kernel_cap_desc_init(&desc)
+	desc.id = BANK_CAP_ID
+	desc.kind = vt.CAP_KIND_CUSTOM
+	desc.ops_mask = vt.GENGAR_CAP_OP_RESET | vt.GENGAR_CAP_OP_APPLY_MOVE |
+		vt.GENGAR_CAP_OP_STEP | vt.GENGAR_CAP_OP_CHECK_INV | vt.GENGAR_CAP_OP_SNAP_HASH
+	desc.name_hash = 0x42414E4B43415031
+	desc.user_ctx = &env.bank as u64
+	desc.reset_fn = cbs.cap_reset
+	desc.apply_move_fn = cbs.cap_apply_move
+	desc.step_fn = cbs.cap_step
+	desc.check_inv_fn = cbs.cap_check_inv
+	desc.snap_hash_fn = cbs.cap_snap_hash
+
+	local rc = vk.kernel_register_cap(&env.kernel, &desc)
+	if rc ~= vt.VAPOR_OK then
+		return rc
+	end
+	rc = vk.kernel_reset(&env.kernel, seed)
+	if rc ~= vt.VAPOR_OK then
+		return rc
+	end
+
+	local step: u32 = 0
+	while step < 4 do
+		local mv: vt.VaporMove
+		smem.zero(&mv as *u8, sizeof(vt.VaporMove))
+		mv.kind = vt.MOVE_CONFUSE_RAY
+		mv.cap_id = BANK_CAP_ID
+		mv.at_step = step
+		mv.param_u32 = choices[step] & 1
+		mv.order_idx = step
+		rc = vk.kernel_apply_move(&env.kernel, &mv)
+		if rc ~= vt.VAPOR_OK then
+			return rc
+		end
+		rc = vk.kernel_step(&env.kernel)
+		if rc ~= vt.VAPOR_OK then
+			// Only an invariant violation recorded by the kernel is expected to stop stepping
+			if (env.kernel.fail_kind ~= vt.FAIL_INVARIANT) or (env.kernel.fail_inv_code == 0) then
+				return rc
+			end
+			break
+		end
+		step += 1
+	end
+
+	local fin_rc = vk.kernel_finalize(&env.kernel, &out_sum.res)
+	if fin_rc ~= vt.VAPOR_OK then
+		return fin_rc
+	end
+
+	out_sum.total = env.bank.bal_a + env.bank.bal_b + env.bank.bal_c
+	out_sum.snap_hash = bank_state_hash(&env.bank)
+	out_sum.steps_done = env.bank.step_idx
+	if (env.bank.t1_phase == 2) and (env.bank.t2_phase == 2) then
+		out_sum.phases_done = 1
+	else
+		out_sum.phases_done = 0
+	end
+	return vt.VAPOR_OK
+end
+
+// ============================================================================
+// Unown QF_BV Model Builder for the 4-Step Bank Interleaving Problem
+// ============================================================================
+
+function mk_bv16_lit(actx: *uabi.AstContext, bv16: u32, bv: *LocalBvBlaster, val: u16): u32
+	if (bv.oom ~= 0) or (bv16 == uabi.ID_NONE) then
+		bv.oom = 1
+		return uabi.ID_NONE
+	end
+	local buf: [6]u8
+	buf[0] = 35  // '#'
+	buf[1] = 120 // 'x'
+	local i: u32 = 0
+	while i < 4 do
+		local shift: u32 = 12 - (i * 4)
+		local nib: u8 = (((val as u32) >> shift) & 0xF) as u8
+		if nib < 10 then
+			buf[(2 + i) as usize] = (48 as u8) + nib
+		else
+			buf[(2 + i) as usize] = (87 as u8) + nib
+		end
+		i += 1
+	end
+	local sym = uast.intern_sym(actx, &buf[0], 6)
+	if sym == uabi.ID_NONE then
+		bv.oom = 1
+		return uabi.ID_NONE
+	end
+	local tid = uast.mk_term(actx, uabi.EXPR_BV_LIT, bv16, sym, 0 as *const u32, 0)
+	if (tid == uabi.ID_NONE) or (tid >= bv.term_bits_cap) then
+		bv.oom = 1
+		return uabi.ID_NONE
+	end
+	if bv.term_bits_off[tid] == uabi.ID_NONE then
+		local bits: [16]u32
+		local b: u32 = 0
+		while b < 16 do
+			if (((val as u32) >> b) & 1) ~= 0 then
+				bits[b] = LIT_TRUE
+			else
+				bits[b] = LIT_FALSE
+			end
+			b += 1
+		end
+		if not bv_commit16(bv, tid, &bits[0]) then
+			return uabi.ID_NONE
+		end
+	end
+	return tid
+end
+
+function mk_bv16_const(actx: *uabi.AstContext, bv16: u32, bv: *LocalBvBlaster, name: *const u8, len: usize): u32
+	if (bv.oom ~= 0) or (bv16 == uabi.ID_NONE) then
+		bv.oom = 1
+		return uabi.ID_NONE
+	end
+	local sym = uast.intern_sym(actx, name, len)
+	if sym == uabi.ID_NONE then
+		bv.oom = 1
+		return uabi.ID_NONE
+	end
+	local tid = uast.mk_const(actx, sym, bv16)
+	if (tid == uabi.ID_NONE) or (tid >= bv.term_bits_cap) then
+		bv.oom = 1
+		return uabi.ID_NONE
+	end
+	if bv.term_bits_off[tid] == uabi.ID_NONE then
+		local bits: [16]u32
+		local b: u32 = 0
+		while b < 16 do
+			bits[b] = bv_new_lit(bv)
+			if bits[b] == uabi.LIT_NONE then
+				return uabi.ID_NONE
+			end
+			b += 1
+		end
+		if not bv_commit16(bv, tid, &bits[0]) then
+			return uabi.ID_NONE
+		end
+	end
+	return tid
+end
+
+function mk_bv16_add(actx: *uabi.AstContext, bv16: u32, bv: *LocalBvBlaster, a: u32, b: u32): u32
+	if (bv.oom ~= 0) or (a == uabi.ID_NONE) or (b == uabi.ID_NONE) then
+		bv.oom = 1
+		return uabi.ID_NONE
+	end
+	local args: [2]u32
+	args[0] = a; args[1] = b
+	local tid = uast.mk_bv_apply(actx, uabi.BV_OP_ADD, bv16, &args[0], 2, 0)
+	if (tid == uabi.ID_NONE) or (tid >= bv.term_bits_cap) then
+		bv.oom = 1
+		return uabi.ID_NONE
+	end
+	if bv.term_bits_off[tid] == uabi.ID_NONE then
+		if not bv_blast_add16(bv, tid, a, b) then
+			return uabi.ID_NONE
+		end
+	end
+	return tid
+end
+
+function mk_bv16_sub(actx: *uabi.AstContext, bv16: u32, bv: *LocalBvBlaster, a: u32, b: u32): u32
+	if (bv.oom ~= 0) or (a == uabi.ID_NONE) or (b == uabi.ID_NONE) then
+		bv.oom = 1
+		return uabi.ID_NONE
+	end
+	local args: [2]u32
+	args[0] = a; args[1] = b
+	local tid = uast.mk_bv_apply(actx, uabi.BV_OP_SUB, bv16, &args[0], 2, 0)
+	if (tid == uabi.ID_NONE) or (tid >= bv.term_bits_cap) then
+		bv.oom = 1
+		return uabi.ID_NONE
+	end
+	if bv.term_bits_off[tid] == uabi.ID_NONE then
+		if not bv_blast_sub16(bv, tid, a, b) then
+			return uabi.ID_NONE
+		end
+	end
+	return tid
+end
+
+function mk_bv16_ite(actx: *uabi.AstContext, bv: *LocalBvBlaster, cond_tid: u32, cond_lit: u32, t_tid: u32, e_tid: u32): u32
+	if (bv.oom ~= 0) or (cond_tid == uabi.ID_NONE) or (cond_lit == uabi.LIT_NONE) or
+		(t_tid == uabi.ID_NONE) or (e_tid == uabi.ID_NONE) then
+		bv.oom = 1
+		return uabi.ID_NONE
+	end
+	local tid = uast.mk_ite(actx, cond_tid, t_tid, e_tid)
+	if (tid == uabi.ID_NONE) or (tid >= bv.term_bits_cap) then
+		bv.oom = 1
+		return uabi.ID_NONE
+	end
+	if bv.term_bits_off[tid] == uabi.ID_NONE then
+		if not bv_blast_ite16(bv, tid, cond_lit, t_tid, e_tid) then
+			return uabi.ID_NONE
+		end
+	end
+	return tid
+end
+
+function encode_bank_qfbv(
+	actx: *uabi.AstContext,
+	bv: *LocalBvBlaster,
+	mode: u32,
+	assert_neg_inv: bool,
+	c_tids: *u32,
+	asserts: *u32,
+	out_num_asserts: *u32
+): bool
+	out_num_asserts[0] = 0
+	local bv16 = uast.mk_sort_prim(actx, uabi.SORT_BITVEC, 16, 0)
+	if bv16 == uabi.ID_NONE then
+		bv.oom = 1
+		return false
+	end
+	local bool_s = actx.bool_sort
+
+	// Pin constant LIT_TRUE (var 0, lit 0) in SAT (+ DRAT log if attached)
+	local v0 = usat.new_var(bv.sat)
+	if (v0 ~= 0) or (bv.sat.oom ~= 0) then
+		bv.oom = 1
+		return false
+	end
+	local lit_true: u32 = LIT_TRUE
+	if not bv_add_clause(bv, &lit_true, 1) then
+		return false
+	end
+
+	local k0      = mk_bv16_lit(actx, bv16, bv, 0)
+	local k1      = mk_bv16_lit(actx, bv16, bv, 1)
+	local k2      = mk_bv16_lit(actx, bv16, bv, 2)
+	local k_amt   = mk_bv16_lit(actx, bv16, bv, BANK_AMT as u16)
+	local k_initA = mk_bv16_lit(actx, bv16, bv, BANK_INIT_A as u16)
+	local k_initB = mk_bv16_lit(actx, bv16, bv, BANK_INIT_B as u16)
+	local k_initC = mk_bv16_lit(actx, bv16, bv, BANK_INIT_C as u16)
+	local k_total = mk_bv16_lit(actx, bv16, bv, BANK_TOTAL as u16)
+	if bv.oom ~= 0 then
+		return false
+	end
+
+	local names: [8]u8
+	names[0] = 99; names[1] = 48
+	names[2] = 99; names[3] = 49
+	names[4] = 99; names[5] = 50
+	names[6] = 99; names[7] = 51
+
+	local na: u32 = 0
+	local k: u32 = 0
+	while k < 4 do
+		c_tids[k] = mk_bv16_const(actx, bv16, bv, &names[k * 2], 2)
+		if c_tids[k] == uabi.ID_NONE then
+			return false
+		end
+		local eq0_tid = uast.mk_eq(actx, c_tids[k], k0)
+		local eq1_tid = uast.mk_eq(actx, c_tids[k], k1)
+		local or_args: [2]u32
+		or_args[0] = eq0_tid; or_args[1] = eq1_tid
+		local dom_tid = uast.mk_or(actx, &or_args[0], 2)
+		if (eq0_tid == uabi.ID_NONE) or (eq1_tid == uabi.ID_NONE) or (dom_tid == uabi.ID_NONE) then
+			bv.oom = 1
+			return false
+		end
+		asserts[na] = dom_tid
+		na += 1
+
+		local eq0_lit = bv_blast_eq16(bv, c_tids[k], k0)
+		local eq1_lit = bv_blast_eq16(bv, c_tids[k], k1)
+		local dom_lit = bv_mk_or(bv, eq0_lit, eq1_lit)
+		if not bv_add_clause(bv, &dom_lit, 1) then
+			return false
+		end
+		k += 1
+	end
+
+	local s01 = mk_bv16_add(actx, bv16, bv, c_tids[0], c_tids[1])
+	local s23 = mk_bv16_add(actx, bv16, bv, c_tids[2], c_tids[3])
+	local csum = mk_bv16_add(actx, bv16, bv, s01, s23)
+	if csum == uabi.ID_NONE then
+		return false
+	end
+	local sum_tid = uast.mk_eq(actx, csum, k2)
+	if sum_tid == uabi.ID_NONE then
+		bv.oom = 1
+		return false
+	end
+	asserts[na] = sum_tid
+	na += 1
+	local sum_eq2_lit = bv_blast_eq16(bv, csum, k2)
+	if not bv_add_clause(bv, &sum_eq2_lit, 1) then
+		return false
+	end
+
+	local bal_a = k_initA
+	local bal_b = k_initB
+	local bal_c = k_initC
+	local t1_ph = k0
+	local t2_ph = k0
+	local t1_ok = k0
+	local t2_ok = k0
+	local t1_ca = k0
+	local t2_ca = k0
+
+	local step: u32 = 0
+	while step < 4 do
+		local ck = c_tids[step]
+		local is_t1_tid = uast.mk_eq(actx, ck, k0)
+		local is_t1_lit = bv_blast_eq16(bv, ck, k0)
+		local is_t2_tid = uast.mk_eq(actx, ck, k1)
+		local is_t2_lit = bv_blast_eq16(bv, ck, k1)
+
+		local t1_p0_tid = uast.mk_eq(actx, t1_ph, k0)
+		local t1_p0_lit = bv_blast_eq16(bv, t1_ph, k0)
+		local t1_p1_tid = uast.mk_eq(actx, t1_ph, k1)
+		local t1_p1_lit = bv_blast_eq16(bv, t1_ph, k1)
+
+		local t2_p0_tid = uast.mk_eq(actx, t2_ph, k0)
+		local t2_p0_lit = bv_blast_eq16(bv, t2_ph, k0)
+		local t2_p1_tid = uast.mk_eq(actx, t2_ph, k1)
+		local t2_p1_lit = bv_blast_eq16(bv, t2_ph, k1)
+
+		local a2: [2]u32
+		a2[0] = is_t1_tid; a2[1] = t1_p0_tid
+		local do_t1_r_tid = uast.mk_and(actx, &a2[0], 2)
+		local do_t1_r_lit = bv_mk_and(bv, is_t1_lit, t1_p0_lit)
+
+		a2[0] = is_t1_tid; a2[1] = t1_p1_tid
+		local do_t1_w_tid = uast.mk_and(actx, &a2[0], 2)
+		local do_t1_w_lit = bv_mk_and(bv, is_t1_lit, t1_p1_lit)
+
+		a2[0] = is_t2_tid; a2[1] = t2_p0_tid
+		local do_t2_r_tid = uast.mk_and(actx, &a2[0], 2)
+		local do_t2_r_lit = bv_mk_and(bv, is_t2_lit, t2_p0_lit)
+
+		a2[0] = is_t2_tid; a2[1] = t2_p1_tid
+		local do_t2_w_tid = uast.mk_and(actx, &a2[0], 2)
+		local do_t2_w_lit = bv_mk_and(bv, is_t2_lit, t2_p1_lit)
+
+		a2[0] = bal_a; a2[1] = k_amt
+		local ge60_tid = uast.mk_bv_apply(actx, uabi.BV_OP_UGE, bool_s, &a2[0], 2, 0)
+		local ge60_lit = bv_blast_uge16(bv, bal_a, k_amt)
+
+		local new_t1_ca = mk_bv16_ite(actx, bv, do_t1_r_tid, do_t1_r_lit, bal_a, t1_ca)
+		local t1_ok_val = mk_bv16_ite(actx, bv, ge60_tid, ge60_lit, k1, k0)
+		local new_t1_ok = mk_bv16_ite(actx, bv, do_t1_r_tid, do_t1_r_lit, t1_ok_val, t1_ok)
+
+		local new_t2_ca = mk_bv16_ite(actx, bv, do_t2_r_tid, do_t2_r_lit, bal_a, t2_ca)
+		local t2_ok_val = mk_bv16_ite(actx, bv, ge60_tid, ge60_lit, k1, k0)
+		local new_t2_ok = mk_bv16_ite(actx, bv, do_t2_r_tid, do_t2_r_lit, t2_ok_val, t2_ok)
+
+		local t1_commit_tid: u32 = uabi.ID_NONE
+		local t1_commit_lit: u32 = uabi.LIT_NONE
+		local t2_commit_tid: u32 = uabi.ID_NONE
+		local t2_commit_lit: u32 = uabi.LIT_NONE
+		local t1_new_a: u32 = uabi.ID_NONE
+		local t2_new_a: u32 = uabi.ID_NONE
+
+		if mode == BANK_MODE_BUGGY then
+			local t1_ok1_tid = uast.mk_eq(actx, t1_ok, k1)
+			local t1_ok1_lit = bv_blast_eq16(bv, t1_ok, k1)
+			a2[0] = do_t1_w_tid; a2[1] = t1_ok1_tid
+			t1_commit_tid = uast.mk_and(actx, &a2[0], 2)
+			t1_commit_lit = bv_mk_and(bv, do_t1_w_lit, t1_ok1_lit)
+
+			local t2_ok1_tid = uast.mk_eq(actx, t2_ok, k1)
+			local t2_ok1_lit = bv_blast_eq16(bv, t2_ok, k1)
+			a2[0] = do_t2_w_tid; a2[1] = t2_ok1_tid
+			t2_commit_tid = uast.mk_and(actx, &a2[0], 2)
+			t2_commit_lit = bv_mk_and(bv, do_t2_w_lit, t2_ok1_lit)
+
+			t1_new_a = mk_bv16_sub(actx, bv16, bv, t1_ca, k_amt)
+			t2_new_a = mk_bv16_sub(actx, bv16, bv, t2_ca, k_amt)
+		else
+			a2[0] = do_t1_w_tid; a2[1] = ge60_tid
+			t1_commit_tid = uast.mk_and(actx, &a2[0], 2)
+			t1_commit_lit = bv_mk_and(bv, do_t1_w_lit, ge60_lit)
+
+			a2[0] = do_t2_w_tid; a2[1] = ge60_tid
+			t2_commit_tid = uast.mk_and(actx, &a2[0], 2)
+			t2_commit_lit = bv_mk_and(bv, do_t2_w_lit, ge60_lit)
+
+			t1_new_a = mk_bv16_sub(actx, bv16, bv, bal_a, k_amt)
+			t2_new_a = t1_new_a
+		end
+
+		local b_plus = mk_bv16_add(actx, bv16, bv, bal_b, k_amt)
+		local c_plus = mk_bv16_add(actx, bv16, bv, bal_c, k_amt)
+
+		local bal_a1 = mk_bv16_ite(actx, bv, t1_commit_tid, t1_commit_lit, t1_new_a, bal_a)
+		local new_bal_a = mk_bv16_ite(actx, bv, t2_commit_tid, t2_commit_lit, t2_new_a, bal_a1)
+		local new_bal_b = mk_bv16_ite(actx, bv, t1_commit_tid, t1_commit_lit, b_plus, bal_b)
+		local new_bal_c = mk_bv16_ite(actx, bv, t2_commit_tid, t2_commit_lit, c_plus, bal_c)
+
+		local t1_ph_inc = mk_bv16_add(actx, bv16, bv, t1_ph, k1)
+		local t2_ph_inc = mk_bv16_add(actx, bv16, bv, t2_ph, k1)
+		local new_t1_ph = mk_bv16_ite(actx, bv, is_t1_tid, is_t1_lit, t1_ph_inc, t1_ph)
+		local new_t2_ph = mk_bv16_ite(actx, bv, is_t2_tid, is_t2_lit, t2_ph_inc, t2_ph)
+
+		if bv.oom ~= 0 then
+			return false
+		end
+
+		bal_a = new_bal_a; bal_b = new_bal_b; bal_c = new_bal_c
+		t1_ph = new_t1_ph; t2_ph = new_t2_ph
+		t1_ok = new_t1_ok; t2_ok = new_t2_ok
+		t1_ca = new_t1_ca; t2_ca = new_t2_ca
+		step += 1
+	end
+
+	local sum_ab = mk_bv16_add(actx, bv16, bv, bal_a, bal_b)
+	local total = mk_bv16_add(actx, bv16, bv, sum_ab, bal_c)
+	if total == uabi.ID_NONE then
+		return false
+	end
+
+	if assert_neg_inv then
+		local eq_tot_tid = uast.mk_eq(actx, total, k_total)
+		local neq_tot_tid = uast.mk_not(actx, eq_tot_tid)
+		if (eq_tot_tid == uabi.ID_NONE) or (neq_tot_tid == uabi.ID_NONE) then
+			bv.oom = 1
+			return false
+		end
+		asserts[na] = neq_tot_tid
+		na += 1
+
+		local eq_tot_lit = bv_blast_eq16(bv, total, k_total)
+		if eq_tot_lit == uabi.LIT_NONE then
+			return false
+		end
+		local neq_tot_lit = eq_tot_lit ^ 1
+		if not bv_add_clause(bv, &neq_tot_lit, 1) then
+			return false
+		end
+	end
+
+	out_num_asserts[0] = na
+	return bv.oom == 0
+end
+
+// ============================================================================
+// SegHooks Callbacks for Scenario 4 (GengarResources-Driven OOM + res_free)
+// ============================================================================
+
+export function oom_alloc_pages(ctx_raw: *u8, min_bytes: usize): (*u8, usize)
+	allocations none
+	syscalls none
+	local ctx = ctx_raw as *OomHookCtx
+
+	local slot: u32 = OOM_SEG_CAP
+	local i: u32 = 0
+	while i < OOM_SEG_CAP do
+		if ctx.seg_active[i] == 0 then
+			slot = i
+			break
+		end
+		i += 1
+	end
+	if slot >= OOM_SEG_CAP then
+		ctx.pool_denials += 1
+		return 0 as *u8, 0
+	end
+
+	local chunk: usize = min_bytes
+	if chunk < 256 then
+		chunk = 256
+	end
+	chunk = (chunk + 15) & (~(15 as usize))
+	if (ctx.pool_off + chunk) > ctx.pool_size then
+		ctx.pool_denials += 1
+		return 0 as *u8, 0
+	end
+
+	local alloc_id: u64 = 0
+	local rc = vres.res_alloc(ctx.res, ctx.node_id, chunk as u64, (ctx.grants_used as u64) * 1000, &alloc_id)
+	if rc ~= vt.VAPOR_OK then
+		ctx.res_denials += 1
+		return 0 as *u8, 0
+	end
+
+	local ptr = &ctx.pool_base[ctx.pool_off]
+	ctx.pool_off += chunk
+	ctx.seg_ptrs[slot] = ptr as u64
+	ctx.seg_alloc_ids[slot] = alloc_id
+	ctx.seg_active[slot] = 1
+	ctx.grants_used += 1
+	return ptr, chunk
+end
+
+export function oom_free_pages(ctx_raw: *u8, ptr: *u8, size: usize)
+	allocations none
+	syscalls none
+	local _s = size
+	local ctx = ctx_raw as *OomHookCtx
+	local target = ptr as u64
+	local i: u32 = 0
+	while i < OOM_SEG_CAP do
+		if (ctx.seg_active[i] ~= 0) and (ctx.seg_ptrs[i] == target) then
+			local rc = vres.res_free(ctx.res, ctx.node_id, ctx.seg_alloc_ids[i], (ctx.frees as u64) * 1000)
+			if rc ~= vt.VAPOR_OK then
+				ctx.free_errors += 1
+			end
+			ctx.seg_active[i] = 0
+			ctx.seg_ptrs[i] = 0
+			ctx.seg_alloc_ids[i] = 0
+			ctx.frees += 1
+			return
+		end
+		i += 1
+	end
+	ctx.free_errors += 1
+end
+
+// ============================================================================
+// Scenario 1: Unown QF_BV Synthesis -> model_check -> Gengar Concrete Replay
+// ============================================================================
+
+function run_scenario_1(
+	cbs: *const Callbacks,
+	alloc: *seg.SegAlloc,
+	w: *OutWriter,
+	out_choices: *u32,
+	hash_acc: *u64
+): i32
+	local actx: uabi.AstContext
+	local sctx: uabi.SatSolver
+	local bv: LocalBvBlaster
+	if not uast.init(&actx, alloc) then
+		return -101
+	end
+	usat.init(&sctx, alloc)
+	if not bv_init(&bv, alloc, &sctx, 0 as *uabi.ClauseLog, 0) then
+		usat.destroy(&sctx)
+		uast.destroy(&actx)
+		return -102
+	end
+
+	local c_tids: [4]u32
+	local asserts: [8]u32
+	local num_asserts: u32 = 0
+	if not encode_bank_qfbv(&actx, &bv, BANK_MODE_BUGGY, true, &c_tids[0], &asserts[0], &num_asserts) then
+		bv_destroy(&bv); usat.destroy(&sctx); uast.destroy(&actx)
+		return -103
+	end
+
+	local status = usat.solve(&sctx)
+	if status ~= uabi.STATUS_SAT then
+		bv_destroy(&bv); usat.destroy(&sctx); uast.destroy(&actx)
+		return -104
+	end
+
+	// Independently certify the QF_BV model via Unown's model_check
+	local mv: uabi.BvModelView
+	smem.zero(&mv as *u8, sizeof(uabi.BvModelView))
+	mv.term_to_lit = 0
+	mv.term_bits_off = bv.term_bits_off as u64
+	mv.bits_pool = bv.bits_pool as u64
+	mv.sat_vals = usat.model_ptr(&sctx) as u64
+	mv.lit_map_len = 0
+	mv.bv_map_len = bv.term_bits_cap
+	mv.bits_pool_len = bv.bits_pool_len
+	mv.num_sat_vars = sctx.num_vars
+
+	local mc_ok = umc.verify_bv_assertions(&actx, &mv, &asserts[0], num_asserts, alloc)
+	if not mc_ok then
+		bv_destroy(&bv); usat.destroy(&sctx); uast.destroy(&actx)
+		return -105
+	end
+
+	local k: u32 = 0
+	while k < 4 do
+		local limb: u64 = 0
+		local _, ev_ok = umc.eval_bv_term(&actx, &mv, c_tids[k], &limb, 1, alloc)
+		if not ev_ok then
+			bv_destroy(&bv); usat.destroy(&sctx); uast.destroy(&actx)
+			return -106
+		end
+		out_choices[k] = (limb & 1) as u32
+		k += 1
+	end
+
+	bv_destroy(&bv)
+	usat.destroy(&sctx)
+	uast.destroy(&actx)
+	if alloc.bytes_used ~= 0 then
+		return -107
+	end
+
+	// Concrete GengarKernel replay of the synthesized witness
+	local sum1: ConcreteRunSummary
+	local rc = run_concrete_bank(cbs, BANK_MODE_BUGGY, 0x1111222233334444, out_choices, &sum1)
+	if rc ~= vt.VAPOR_OK then
+		return -108
+	end
+	if (sum1.res.passed ~= 0) or (sum1.res.fail_kind ~= vt.FAIL_INVARIANT) or
+		(sum1.res.fail_cap_id ~= BANK_CAP_ID) or
+		(sum1.res.fail_inv_code ~= (INV_BANK_CONSERVATION as i32)) or
+		(sum1.total ~= 260) or (sum1.steps_done ~= 4) or (sum1.phases_done ~= 1) then
+		return -109
+	end
+
+	// Fresh double-replay confirmation via Gengar explore_confirm_failure (real snap_hash + trace_hash)
+	local sum2: ConcreteRunSummary
+	rc = run_concrete_bank(cbs, BANK_MODE_BUGGY, 0x1111222233334444, out_choices, &sum2)
+	if rc ~= vt.VAPOR_OK then
+		return -110
+	end
+	if (sum2.snap_hash ~= sum1.snap_hash) or (sum2.res.trace_hash ~= sum1.res.trace_hash) or
+		(sum2.total ~= sum1.total) then
+		return -112
+	end
+
+	local exp: vexp.GengarExplorer
+	smem.zero(&exp as *u8, sizeof(vexp.GengarExplorer))
+	local entry: vexp.GengarCorpusEntry
+	smem.zero(&entry as *u8, sizeof(vexp.GengarCorpusEntry))
+	entry.fail_kind = sum1.res.fail_kind
+	entry.fail_cap_id = sum1.res.fail_cap_id
+	entry.fail_inv_code = sum1.res.fail_inv_code as u32
+	entry.evidence.snap_hash = sum1.snap_hash
+
+	local conf_rc = vexp.explore_confirm_failure(
+		&exp, &entry,
+		sum2.res.passed, sum2.res.fail_kind, sum2.res.fail_cap_id,
+		sum2.res.fail_inv_code as u32, sum2.snap_hash
+	)
+	if (conf_rc ~= vt.VAPOR_OK) or (entry.confirm_status ~= vexp.EXPLORE_FAIL_CONFIRMED) then
+		return -111
+	end
+
+	local h = hash_acc[0]
+	h = fnv_mix_u64(h, 1)
+	h = fnv_mix_u64(h, (out_choices[0] as u64) | ((out_choices[1] as u64) << 8) | ((out_choices[2] as u64) << 16) | ((out_choices[3] as u64) << 24))
+	h = fnv_mix_u64(h, sum1.res.fail_inv_code as u64)
+	h = fnv_mix_u64(h, sum1.snap_hash)
+	h = fnv_mix_u64(h, sum1.res.trace_hash)
+	h = fnv_mix_u64(h, entry.confirm_status as u64)
+	hash_acc[0] = h
+
+	out_str(w, "SCENARIO_1_SYNTH_CONFIRM: status=SAT model_check=OK witness=", 60)
+	out_u64(w, out_choices[0] as u64); out_byte(w, 44)
+	out_u64(w, out_choices[1] as u64); out_byte(w, 44)
+	out_u64(w, out_choices[2] as u64); out_byte(w, 44)
+	out_u64(w, out_choices[3] as u64)
+	out_str(w, " inv=", 5); out_u64(w, sum1.res.fail_inv_code as u64)
+	out_str(w, " total=", 7); out_u64(w, sum1.total)
+	out_str(w, " confirm=CONFIRMED\n", 19)
+	return 0
+end
+
+// ============================================================================
+// Scenario 2: Fixed Model -> Base Non-Vacuity + DRAT UNSAT + 6/6 Cross-Check
+// ============================================================================
+
+function run_scenario_2(
+	cbs: *const Callbacks,
+	alloc: *seg.SegAlloc,
+	w: *OutWriter,
+	adv_choices: *const u32,
+	hash_acc: *u64
+): i32
+	// ---- 2a: Prove base legal-schedule transition encoding is SAT (non-vacuous) ----
+	local base_actx: uabi.AstContext
+	local base_sat: uabi.SatSolver
+	local base_bv: LocalBvBlaster
+	if not uast.init(&base_actx, alloc) then
+		return -200
+	end
+	usat.init(&base_sat, alloc)
+	if not bv_init(&base_bv, alloc, &base_sat, 0 as *uabi.ClauseLog, 0) then
+		usat.destroy(&base_sat); uast.destroy(&base_actx)
+		return -200
+	end
+	local base_c: [4]u32
+	local base_a: [8]u32
+	local base_na: u32 = 0
+	if not encode_bank_qfbv(&base_actx, &base_bv, BANK_MODE_FIXED, false, &base_c[0], &base_a[0], &base_na) then
+		bv_destroy(&base_bv); usat.destroy(&base_sat); uast.destroy(&base_actx)
+		return -200
+	end
+	local base_st = usat.solve(&base_sat)
+	bv_destroy(&base_bv)
+	usat.destroy(&base_sat)
+	uast.destroy(&base_actx)
+	if (base_st ~= uabi.STATUS_SAT) or (alloc.bytes_used ~= 0) then
+		return -210
+	end
+
+	// ---- 2b: Prove fixed model + (total != BANK_TOTAL) is DRAT-certified UNSAT ----
+	local actx: uabi.AstContext
+	local sctx: uabi.SatSolver
+	local bv: LocalBvBlaster
+	local proof: uabi.DratProof
+	local clog: uabi.ClauseLog
+
+	local p_init = cbs.drat_proof_init as DratProofInitFn
+	local p_free = cbs.drat_proof_free as DratProofFreeFn
+	local l_init = cbs.drat_log_init as DratLogInitFn
+	local l_free = cbs.drat_log_free as DratLogFreeFn
+	local d_verify = cbs.drat_verify as DratVerifyFn
+
+	if not uast.init(&actx, alloc) then
+		return -201
+	end
+	usat.init(&sctx, alloc)
+	p_init(&proof as *u8, alloc as *u8, true)
+	l_init(&clog as *u8, alloc as *u8)
+	usat.set_proof(&sctx, &proof)
+
+	if not bv_init(&bv, alloc, &sctx, &clog, cbs.drat_log_add) then
+		l_free(&clog as *u8); p_free(&proof as *u8)
+		usat.destroy(&sctx); uast.destroy(&actx)
+		return -202
+	end
+
+	local c_tids: [4]u32
+	local asserts: [8]u32
+	local num_asserts: u32 = 0
+	if not encode_bank_qfbv(&actx, &bv, BANK_MODE_FIXED, true, &c_tids[0], &asserts[0], &num_asserts) then
+		bv_destroy(&bv); l_free(&clog as *u8); p_free(&proof as *u8)
+		usat.destroy(&sctx); uast.destroy(&actx)
+		return -203
+	end
+
+	local status = usat.solve(&sctx)
+	if (status ~= uabi.STATUS_UNSAT) or (proof.oom ~= 0) then
+		bv_destroy(&bv); l_free(&clog as *u8); p_free(&proof as *u8)
+		usat.destroy(&sctx); uast.destroy(&actx)
+		return -204
+	end
+
+	local drat_ok = d_verify(&clog as *const u8, &proof as *const u8, alloc as *u8)
+	local proof_words = proof.steps_len
+	local orig_clauses = clog.num_clauses
+
+	bv_destroy(&bv)
+	l_free(&clog as *u8)
+	p_free(&proof as *u8)
+	usat.destroy(&sctx)
+	uast.destroy(&actx)
+
+	if not drat_ok then
+		return -205
+	end
+	if alloc.bytes_used ~= 0 then
+		return -206
+	end
+
+	// ---- 2c: Exhaustive concrete cross-check across all C(4,2) = 6 legal schedules ----
+	local all_scheds: [24]u32
+	// 0: 0,0,1,1 (serial)
+	all_scheds[0] = 0; all_scheds[1] = 0; all_scheds[2] = 1; all_scheds[3] = 1
+	// 1: 0,1,0,1 (interleaved)
+	all_scheds[4] = 0; all_scheds[5] = 1; all_scheds[6] = 0; all_scheds[7] = 1
+	// 2: 0,1,1,0 (interleaved)
+	all_scheds[8] = 0; all_scheds[9] = 1; all_scheds[10] = 1; all_scheds[11] = 0
+	// 3: 1,0,0,1 (interleaved)
+	all_scheds[12] = 1; all_scheds[13] = 0; all_scheds[14] = 0; all_scheds[15] = 1
+	// 4: 1,0,1,0 (interleaved)
+	all_scheds[16] = 1; all_scheds[17] = 0; all_scheds[18] = 1; all_scheds[19] = 0
+	// 5: 1,1,0,0 (serial)
+	all_scheds[20] = 1; all_scheds[21] = 1; all_scheds[22] = 0; all_scheds[23] = 0
+
+	local fixed_pass: u32 = 0
+	local buggy_fail: u32 = 0
+	local adv_seen: u32 = 0
+	local idx: u32 = 0
+	local cross_hash: u64 = FNV_OFFSET
+	while idx < 6 do
+		local sc = &all_scheds[idx * 4]
+		if (sc[0] == adv_choices[0]) and (sc[1] == adv_choices[1]) and
+			(sc[2] == adv_choices[2]) and (sc[3] == adv_choices[3]) then
+			adv_seen = 1
+		end
+
+		local sum_f: ConcreteRunSummary
+		local rc_f = run_concrete_bank(cbs, BANK_MODE_FIXED, 0x1111222233334444, sc, &sum_f)
+		if rc_f ~= vt.VAPOR_OK then
+			return -207
+		end
+		if (sum_f.res.passed ~= 1) or (sum_f.res.fail_inv_code ~= 0) or
+			(sum_f.total ~= BANK_TOTAL) or (sum_f.steps_done ~= 4) or (sum_f.phases_done ~= 1) then
+			return -208
+		end
+		fixed_pass += 1
+		cross_hash = fnv_mix_u64(cross_hash, sum_f.snap_hash)
+
+		local sum_b: ConcreteRunSummary
+		local rc_b = run_concrete_bank(cbs, BANK_MODE_BUGGY, 0x1111222233334444, sc, &sum_b)
+		if rc_b ~= vt.VAPOR_OK then
+			return -209
+		end
+		if (idx == 0) or (idx == 5) then
+			if (sum_b.res.passed ~= 1) or (sum_b.total ~= BANK_TOTAL) or
+				(sum_b.steps_done ~= 4) or (sum_b.phases_done ~= 1) then
+				return -211
+			end
+		else
+			if (sum_b.res.passed ~= 0) or (sum_b.res.fail_inv_code ~= (INV_BANK_CONSERVATION as i32)) or
+				(sum_b.total ~= 260) or (sum_b.steps_done ~= 4) or (sum_b.phases_done ~= 1) then
+				return -212
+			end
+			buggy_fail += 1
+		end
+		cross_hash = fnv_mix_u64(cross_hash, sum_b.snap_hash)
+		idx += 1
+	end
+	if (fixed_pass ~= 6) or (buggy_fail ~= 4) or (adv_seen == 0) then
+		return -213
+	end
+
+	local h = hash_acc[0]
+	h = fnv_mix_u64(h, 2)
+	h = fnv_mix_u64(h, status)
+	h = fnv_mix_u64(h, proof_words)
+	h = fnv_mix_u64(h, orig_clauses)
+	h = fnv_mix_u64(h, (fixed_pass as u64) | ((buggy_fail as u64) << 8))
+	h = fnv_mix_u64(h, cross_hash)
+	hash_acc[0] = h
+
+	out_str(w, "SCENARIO_2_DRAT_FIXED: base=SAT status=UNSAT drat_verify=OK proof_words=", 72)
+	out_u64(w, proof_words)
+	out_str(w, " clauses=", 9); out_u64(w, orig_clauses)
+	out_str(w, " fixed_pass=6/6 buggy_fail=4/6\n", 31)
+	return 0
+end
+
+// ============================================================================
+// Scenario 3: UNSAT-Core Guided Assumption Pruning (Full All-Member Minimality)
+// ============================================================================
+
+function run_scenario_3(
+	alloc: *seg.SegAlloc,
+	w: *OutWriter,
+	hash_acc: *u64
+): i32
+	local sctx: uabi.SatSolver
+	usat.init(&sctx, alloc)
+	if not usat.ensure_vars(&sctx, 10) then
+		usat.destroy(&sctx)
+		return -301
+	end
+
+	// Core conflict: (a1 & a3) => !healthy  and  a5 => healthy
+	local c3: [3]u32
+	c3[0] = (1 << 1) | 1
+	c3[1] = (3 << 1) | 1
+	c3[2] = (6 << 1) | 1
+	if not usat.add_clause(&sctx, &c3[0], 3) then
+		usat.destroy(&sctx)
+		return -301
+	end
+
+	local c2: [2]u32
+	c2[0] = (5 << 1) | 1
+	c2[1] = (6 << 1)
+	if not usat.add_clause(&sctx, &c2[0], 2) then
+		usat.destroy(&sctx)
+		return -301
+	end
+
+	// Satisfiable distractor clauses: a0 => d0, a2 => d2, a4 => d4
+	c2[0] = (0 << 1) | 1; c2[1] = (7 << 1)
+	if not usat.add_clause(&sctx, &c2[0], 2) then
+		usat.destroy(&sctx)
+		return -301
+	end
+	c2[0] = (2 << 1) | 1; c2[1] = (8 << 1)
+	if not usat.add_clause(&sctx, &c2[0], 2) then
+		usat.destroy(&sctx)
+		return -301
+	end
+	c2[0] = (4 << 1) | 1; c2[1] = (9 << 1)
+	if not usat.add_clause(&sctx, &c2[0], 2) then
+		usat.destroy(&sctx)
+		return -301
+	end
+
+	local assumps: [6]u32
+	local i: u32 = 0
+	while i < 6 do
+		assumps[i] = i << 1
+		i += 1
+	end
+
+	local status = usat.solve_with_assumptions(&sctx, &assumps[0], 6)
+	if status ~= uabi.STATUS_UNSAT then
+		usat.destroy(&sctx)
+		return -302
+	end
+
+	local core_ptr, core_len = usat.unsat_core_ptr(&sctx)
+	if core_len ~= 3 then
+		usat.destroy(&sctx)
+		return -303
+	end
+
+	// Verify exact signed literals {1<<1, 3<<1, 5<<1} with positive polarity and no duplicates
+	local core_mask: u32 = 0
+	local core_copy: [3]u32
+	local j: u32 = 0
+	while j < core_len do
+		local lit = core_ptr[j]
+		if (lit & 1) ~= 0 then
+			usat.destroy(&sctx)
+			return -304
+		end
+		local v = lit >> 1
+		if v >= 6 then
+			usat.destroy(&sctx)
+			return -304
+		end
+		local bit: u32 = (1 as u32) << v
+		if (core_mask & bit) ~= 0 then
+			usat.destroy(&sctx)
+			return -304
+		end
+		core_mask = core_mask | bit
+		core_copy[j] = lit
+		j += 1
+	end
+	if core_mask ~= 0x2A then
+		usat.destroy(&sctx)
+		return -304
+	end
+
+	// Core itself must be UNSAT
+	local st_core = usat.solve_with_assumptions(&sctx, &core_copy[0], 3)
+	if st_core ~= uabi.STATUS_UNSAT then
+		usat.destroy(&sctx)
+		return -305
+	end
+
+	// True minimality: dropping ANY single core member makes BOTH the 2-member core subset
+	// and the 5-member full assumption set (including distractors) SAT.
+	local rm: u32 = 0
+	while rm < 3 do
+		local sub2: [2]u32
+		local s2n: u32 = 0
+		local k: u32 = 0
+		while k < 3 do
+			if k ~= rm then
+				sub2[s2n] = core_copy[k]
+				s2n += 1
+			end
+			k += 1
+		end
+		if usat.solve_with_assumptions(&sctx, &sub2[0], 2) ~= uabi.STATUS_SAT then
+			usat.destroy(&sctx)
+			return -306
+		end
+
+		local sub5: [5]u32
+		local s5n: u32 = 0
+		k = 0
+		while k < 6 do
+			if assumps[k] ~= core_copy[rm] then
+				sub5[s5n] = assumps[k]
+				s5n += 1
+			end
+			k += 1
+		end
+		if (s5n ~= 5) or (usat.solve_with_assumptions(&sctx, &sub5[0], 5) ~= uabi.STATUS_SAT) then
+			usat.destroy(&sctx)
+			return -306
+		end
+		rm += 1
+	end
+
+	usat.destroy(&sctx)
+	if alloc.bytes_used ~= 0 then
+		return -307
+	end
+
+	local h = hash_acc[0]
+	h = fnv_mix_u64(h, 3)
+	h = fnv_mix_u64(h, core_len as u64)
+	h = fnv_mix_u64(h, core_mask as u64)
+	h = fnv_mix_u64(h, st_core)
+	hash_acc[0] = h
+
+	out_str(w, "SCENARIO_3_UNSAT_CORE: input_assumps=6 core_len=", 48)
+	out_u64(w, core_len as u64)
+	out_str(w, " core_mask=0x", 13)
+	out_hex64(w, core_mask as u64)
+	out_str(w, " minimal=3/3_OK\n", 16)
+	return 0
+end
+
+// ============================================================================
+// Scenario 4: Gengar Deterministically Testing Unown (OOM, Budget, Scopes)
+// ============================================================================
+
+function add_php43(s: *uabi.SatSolver): bool
+	if not usat.ensure_vars(s, 12) then
+		return false
+	end
+	local p: u32 = 0
+	while p < 4 do
+		local cl: [3]u32
+		cl[0] = (p * 3 + 0) << 1
+		cl[1] = (p * 3 + 1) << 1
+		cl[2] = (p * 3 + 2) << 1
+		if not usat.add_clause(s, &cl[0], 3) then
+			return false
+		end
+		p += 1
+	end
+	local h: u32 = 0
+	while h < 3 do
+		local p1: u32 = 0
+		while p1 < 4 do
+			local p2 = p1 + 1
+			while p2 < 4 do
+				local cl2: [2]u32
+				cl2[0] = ((p1 * 3 + h) << 1) | 1
+				cl2[1] = ((p2 * 3 + h) << 1) | 1
+				if not usat.add_clause(s, &cl2[0], 2) then
+					return false
+				end
+				p2 += 1
+			end
+			p1 += 1
+		end
+		h += 1
+	end
+	return true
+end
+
+function run_scenario_4(
+	cbs: *const Callbacks,
+	alloc: *seg.SegAlloc,
+	oom_pool: *u8,
+	oom_pool_size: usize,
+	w: *OutWriter,
+	hash_acc: *u64
+): i32
+	// ---- 4a: GengarResources-Driven OOM + res_free + res_is_clean Leak Verification ----
+	local res: vres.GengarResources
+	local rnodes: [2]vres.GengarResNode
+	local rallocs: [32]vres.GengarResAlloc
+	smem.zero(&rnodes[0] as *u8, sizeof(vres.GengarResNode) * 2)
+	smem.zero(&rallocs[0] as *u8, sizeof(vres.GengarResAlloc) * 32)
+	vres.res_init(&res, &rnodes[0], 2, &rallocs[0], 32, 99)
+	if vres.res_reset(&res) ~= vt.VAPOR_OK then
+		return -400
+	end
+	// 2048-byte memory quota on node 0 enforces OOM strictly via GengarResources (GENGAR_ERR_NO_MEM)
+	if vres.res_set_limits(&res, 0, 2048, 8, 8) ~= vt.VAPOR_OK then
+		return -400
+	end
+
+	local hook_ctx: OomHookCtx
+	smem.zero(&hook_ctx as *u8, sizeof(OomHookCtx))
+	hook_ctx.pool_base = oom_pool
+	hook_ctx.pool_size = oom_pool_size
+	hook_ctx.res = &res
+	hook_ctx.node_id = 0
+
+	local hooks: seg.SegHooks
+	hooks.ctx = &hook_ctx as u64
+	hooks.alloc_pages = cbs.seg_alloc_pages
+	hooks.free_pages = cbs.seg_free_pages
+
+	local tiny_init: [128]u8
+	local oom_alloc: seg.SegAlloc
+	if not seg.seg_init(&oom_alloc, &tiny_init[0], 128, &hooks) then
+		return -401
+	end
+
+	local s_oom: uabi.SatSolver
+	usat.init(&s_oom, &oom_alloc)
+	local vi: u32 = 0
+	while vi < 512 do
+		if usat.new_var(&s_oom) == uabi.LIT_NONE then
+			break
+		end
+		vi += 1
+	end
+	local oom_triggered: u32 = s_oom.oom
+	local oom_status = usat.solve(&s_oom)
+	if (oom_triggered == 0) or (oom_status ~= uabi.STATUS_UNKNOWN) then
+		usat.destroy(&s_oom)
+		seg.seg_destroy(&oom_alloc)
+		return -402
+	end
+	usat.destroy(&s_oom)
+	local oom_leaked = oom_alloc.bytes_used
+	seg.seg_destroy(&oom_alloc)
+	if (oom_leaked ~= 0) or (hook_ctx.grants_used == 0) or
+		(hook_ctx.res_denials == 0) or (hook_ctx.pool_denials ~= 0) or
+		(res.nodes[0].alloc_fail_count ~= (hook_ctx.res_denials as u64)) or
+		(hook_ctx.frees ~= hook_ctx.grants_used) or (hook_ctx.free_errors ~= 0) or
+		(vres.res_is_clean(&res, 0) ~= 1) or (res.nodes[0].mem_used ~= 0) then
+		return -403
+	end
+
+	// ---- 4b: Mid-encoding LocalBvBlaster OOM/bounds fail-closed check ----
+	// Reuse oom_pool (64 KiB, completely freed after 4a) with a tight bits_pool_cap (256 u32s)
+	// so uast.init and bv_init_with_caps MUST succeed and exhaustion occurs mid-encoding.
+	smem.zero(oom_pool, oom_pool_size)
+	local tiny_bv_alloc: seg.SegAlloc
+	if not seg.seg_init(&tiny_bv_alloc, oom_pool, oom_pool_size, 0 as *const seg.SegHooks) then
+		return -416
+	end
+	local t_actx: uabi.AstContext
+	local t_sat: uabi.SatSolver
+	local t_bv: LocalBvBlaster
+	if not uast.init(&t_actx, &tiny_bv_alloc) then
+		return -416
+	end
+	usat.init(&t_sat, &tiny_bv_alloc)
+	if not bv_init_with_caps(&t_bv, &tiny_bv_alloc, &t_sat, 0 as *uabi.ClauseLog, 0, 256, 256) then
+		usat.destroy(&t_sat)
+		uast.destroy(&t_actx)
+		return -416
+	end
+	local tc: [4]u32
+	local ta: [8]u32
+	local tna: u32 = 0
+	local enc_ok = encode_bank_qfbv(&t_actx, &t_bv, BANK_MODE_BUGGY, true, &tc[0], &ta[0], &tna)
+	local bv_did_oom: u32 = t_bv.oom
+	bv_destroy(&t_bv)
+	usat.destroy(&t_sat)
+	uast.destroy(&t_actx)
+	if enc_ok or (bv_did_oom == 0) or (tiny_bv_alloc.bytes_used ~= 0) then
+		return -417
+	end
+
+	// ---- 4c: Tiny conflict_budget exhaustion (fail-closed STATUS_UNKNOWN) ----
+	local s_bud: uabi.SatSolver
+	usat.init(&s_bud, alloc)
+	if not add_php43(&s_bud) then
+		usat.destroy(&s_bud)
+		return -404
+	end
+	usat.set_conflict_budget(&s_bud, 1)
+	local st_bud_low = usat.solve(&s_bud)
+	if st_bud_low ~= uabi.STATUS_UNKNOWN then
+		usat.destroy(&s_bud)
+		return -405
+	end
+	usat.set_conflict_budget(&s_bud, 0)
+	local st_bud_full = usat.solve(&s_bud)
+	if st_bud_full ~= uabi.STATUS_UNSAT then
+		usat.destroy(&s_bud)
+		return -406
+	end
+	usat.destroy(&s_bud)
+	if alloc.bytes_used ~= 0 then
+		return -407
+	end
+
+	// ---- 4d: Deterministic multi-episode + nested scope_push/scope_pop rollback fuzzing ----
+	local rng: vt.VaporRng
+	vt.rng_seed(&rng, 0x554E4F574E5F5334)
+
+	local s_inc: uabi.SatSolver
+	usat.init(&s_inc, alloc)
+	if not usat.ensure_vars(&s_inc, 4) then
+		usat.destroy(&s_inc)
+		return -408
+	end
+	local bc: [2]u32
+	bc[0] = 0 << 1; bc[1] = 1 << 1
+	if not usat.add_clause(&s_inc, &bc[0], 2) then
+		usat.destroy(&s_inc)
+		return -408
+	end
+	bc[0] = 2 << 1; bc[1] = 3 << 1
+	if not usat.add_clause(&s_inc, &bc[0], 2) then
+		usat.destroy(&s_inc)
+		return -408
+	end
+
+	local base_viol: [2]u32
+	base_viol[0] = (0 << 1) | 1
+	base_viol[1] = (1 << 1) | 1
+
+	local ep_sat_count: u32 = 0
+	local ep_unsat_count: u32 = 0
+	local ep_hash: u64 = FNV_OFFSET
+	local ep: u32 = 0
+	while ep < 16 do
+		if not usat.scope_push(&s_inc) then
+			usat.destroy(&s_inc)
+			return -409
+		end
+		local r = vt.rng_next_u64(&rng)
+		local make_unsat = (r & 1) ~= 0
+		local pick_v: u32 = ((r >> 1) & 3) as u32
+		if make_unsat then
+			local u1: u32 = pick_v << 1
+			local u2: u32 = (pick_v << 1) | 1
+			if (not usat.add_clause(&s_inc, &u1, 1)) or (not usat.add_clause(&s_inc, &u2, 1)) then
+				usat.destroy(&s_inc)
+				return -410
+			end
+			local st_ep = usat.solve(&s_inc)
+			if st_ep ~= uabi.STATUS_UNSAT then
+				usat.destroy(&s_inc)
+				return -410
+			end
+			ep_unsat_count += 1
+			ep_hash = fnv_mix_u64(ep_hash, st_ep)
+		else
+			local u1: u32 = pick_v << 1
+			if not usat.add_clause(&s_inc, &u1, 1) then
+				usat.destroy(&s_inc)
+				return -411
+			end
+			local st_ep = usat.solve(&s_inc)
+			if st_ep ~= uabi.STATUS_SAT then
+				usat.destroy(&s_inc)
+				return -411
+			end
+			local v0 = usat.value(&s_inc, 0)
+			local v1 = usat.value(&s_inc, 1)
+			local v2 = usat.value(&s_inc, 2)
+			local v3 = usat.value(&s_inc, 3)
+			local vp = usat.value(&s_inc, pick_v)
+			if ((v0 ~= uabi.VAL_TRUE) and (v1 ~= uabi.VAL_TRUE)) or
+				((v2 ~= uabi.VAL_TRUE) and (v3 ~= uabi.VAL_TRUE)) or
+				(vp ~= uabi.VAL_TRUE) then
+				usat.destroy(&s_inc)
+				return -412
+			end
+			ep_sat_count += 1
+			ep_hash = fnv_mix_u64(ep_hash, st_ep)
+		end
+
+		if not usat.scope_pop(&s_inc) then
+			usat.destroy(&s_inc)
+			return -413
+		end
+		// Prove temporary unit `pick_v` was truly rolled back (opposite polarity is now SAT)
+		local opp_lit: u32 = (pick_v << 1) | 1
+		if usat.solve_with_assumptions(&s_inc, &opp_lit, 1) ~= uabi.STATUS_SAT then
+			usat.destroy(&s_inc)
+			return -414
+		end
+		// Prove base clause (v0 | v1) survived rollback intact
+		if usat.solve_with_assumptions(&s_inc, &base_viol[0], 2) ~= uabi.STATUS_UNSAT then
+			usat.destroy(&s_inc)
+			return -418
+		end
+		ep += 1
+	end
+	if (ep_sat_count == 0) or (ep_unsat_count == 0) then
+		usat.destroy(&s_inc)
+		return -419
+	end
+
+	// Nested depth-2 scope rollback check: outer asserts v0, inner contradicts !v0
+	local pos0: u32 = 0 << 1
+	local neg0: u32 = (0 << 1) | 1
+	if not usat.scope_push(&s_inc) then
+		usat.destroy(&s_inc); return -420
+	end
+	if not usat.add_clause(&s_inc, &pos0, 1) then
+		usat.destroy(&s_inc); return -420
+	end
+	if not usat.scope_push(&s_inc) then
+		usat.destroy(&s_inc); return -420
+	end
+	if not usat.add_clause(&s_inc, &neg0, 1) then
+		usat.destroy(&s_inc); return -420
+	end
+	if usat.solve(&s_inc) ~= uabi.STATUS_UNSAT then
+		usat.destroy(&s_inc); return -421
+	end
+	if not usat.scope_pop(&s_inc) then
+		usat.destroy(&s_inc); return -422
+	end
+	// Outer v0 must still hold after inner pop
+	if (usat.solve(&s_inc) ~= uabi.STATUS_SAT) or
+		(usat.solve_with_assumptions(&s_inc, &neg0, 1) ~= uabi.STATUS_UNSAT) then
+		usat.destroy(&s_inc); return -423
+	end
+	if not usat.scope_pop(&s_inc) then
+		usat.destroy(&s_inc); return -424
+	end
+	// Outer v0 must be gone after outer pop, while base clause remains
+	if (usat.solve_with_assumptions(&s_inc, &neg0, 1) ~= uabi.STATUS_SAT) or
+		(usat.solve_with_assumptions(&s_inc, &base_viol[0], 2) ~= uabi.STATUS_UNSAT) then
+		usat.destroy(&s_inc); return -425
+	end
+
+	usat.destroy(&s_inc)
+	if alloc.bytes_used ~= 0 then
+		return -415
+	end
+
+	local h = hash_acc[0]
+	h = fnv_mix_u64(h, 4)
+	h = fnv_mix_u64(h, oom_status)
+	h = fnv_mix_u64(h, hook_ctx.res_denials as u64)
+	h = fnv_mix_u64(h, hook_ctx.grants_used as u64)
+	h = fnv_mix_u64(h, st_bud_low)
+	h = fnv_mix_u64(h, st_bud_full)
+	h = fnv_mix_u64(h, ep_hash)
+	h = fnv_mix_u64(h, (ep_sat_count as u64) | ((ep_unsat_count as u64) << 16))
+	hash_acc[0] = h
+
+	out_str(w, "SCENARIO_4_FAULT_FUZZ: oom_fail_closed=OK res_denials=", 54)
+	out_u64(w, hook_ctx.res_denials as u64)
+	out_str(w, " res_clean=1 bv_oom=OK budget_unknown=OK scopes_sat=", 52)
+	out_u64(w, ep_sat_count as u64)
+	out_str(w, " scopes_unsat=", 14)
+	out_u64(w, ep_unsat_count as u64)
+	out_str(w, " nested=OK leaks=0\n", 19)
+	return 0
+end
+
+// ============================================================================
+// Main Harness Entry Point (zero globals, zero syscalls)
+// ============================================================================
+
+function fail_with_diag(w: *OutWriter, args: *HarnessArgs, rc: i32): i32
+	out_str(w, "UNOWN_HARNESS_ERR=", 18)
+	out_i32(w, rc)
+	out_byte(w, 10)
+	args.out_len[0] = w.len
+	return rc
+end
+
+export function unown_harness_run(args: *HarnessArgs): i32
+	local w: OutWriter
+	w.buf = args.out_buf
+	w.cap = args.out_cap
+	w.len = 0
+
+	local alloc: seg.SegAlloc
+	if not seg.seg_init(&alloc, args.arena_base, args.arena_size, 0 as *const seg.SegHooks) then
+		return fail_with_diag(&w, args, -1)
+	end
+
+	local h: u64 = FNV_OFFSET
+	local choices: [4]u32
+	choices[0] = 0; choices[1] = 0; choices[2] = 0; choices[3] = 0
+
+	local rc = run_scenario_1(args.cbs, &alloc, &w, &choices[0], &h)
+	if rc ~= 0 then
+		return fail_with_diag(&w, args, rc)
+	end
+
+	rc = run_scenario_2(args.cbs, &alloc, &w, &choices[0], &h)
+	if rc ~= 0 then
+		return fail_with_diag(&w, args, rc)
+	end
+
+	rc = run_scenario_3(&alloc, &w, &h)
+	if rc ~= 0 then
+		return fail_with_diag(&w, args, rc)
+	end
+
+	rc = run_scenario_4(args.cbs, &alloc, args.oom_pool, args.oom_pool_size, &w, &h)
+	if rc ~= 0 then
+		return fail_with_diag(&w, args, rc)
+	end
+
+	if alloc.bytes_used ~= 0 then
+		return fail_with_diag(&w, args, -999)
+	end
+
+	out_str(&w, "UNOWN_HARNESS_HASH=0x", 21)
+	out_hex64(&w, h)
+	out_str(&w, "\nUNOWN_HARNESS_OK\n", 18)
+	args.out_len[0] = w.len
+	return 0
+end
+
+end

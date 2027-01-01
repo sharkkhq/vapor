@@ -2,6 +2,7 @@
 # Native Sapphire 2.0/2.1 integrated build (no external hydro binary, no generated .asm companions).
 
 SAPPHIRE      ?= $(or $(shell command -v sapphire 2>/dev/null),$(firstword $(wildcard ../sapphire/sapphire $(HOME)/projects/sapphire/sapphire $(HOME)/Projects/sapphire/sapphire)),sapphire)
+SAPPHIRE_DIR  ?= $(patsubst %/third_party/unown/unown/abi/types.asm,%,$(firstword $(wildcard $(patsubst %/,%,$(dir $(SAPPHIRE)))/third_party/unown/unown/abi/types.asm ../sapphire/third_party/unown/unown/abi/types.asm $(HOME)/projects/sapphire/third_party/unown/unown/abi/types.asm $(HOME)/Projects/sapphire/third_party/unown/unown/abi/types.asm)))
 MULTIWIRE_DIR ?= $(firstword $(wildcard ../multiwire $(HOME)/projects/multiwire $(HOME)/Projects/multiwire))
 BUILD_DIR     ?= build
 CC            ?= cc
@@ -39,11 +40,15 @@ DEPFILES := \
 	$(BUILD_DIR)/vapor_smoke_x64.d \
 	$(BUILD_DIR)/vapor_smoke_arm64.d \
 	$(BUILD_DIR)/dogfood_hydro_x64.d \
-	$(BUILD_DIR)/dogfood_hydro_arm64.d
+	$(BUILD_DIR)/dogfood_hydro_arm64.d \
+	$(BUILD_DIR)/multiwire_vapor_x64.d \
+	$(BUILD_DIR)/multiwire_vapor_arm64.d \
+	$(BUILD_DIR)/unown_harness_x64.d \
+	$(BUILD_DIR)/unown_harness_arm64.d
 
-.PHONY: all check test lib test-c test-gengar test-m3 test-m4 test-m5 cli test-cli test-examples test-ruby-exe1 test-integrations test-baseline test-multiwire test-dogfood test-dogfood-corpus exe bench bench-m2 bench-m3 bench-m5 verify-release clean
+.PHONY: all check prove test lib test-c test-gengar test-m3 test-m4 test-m5 cli test-cli test-examples test-ruby-exe1 test-integrations test-baseline test-multiwire test-unown test-dogfood test-dogfood-corpus exe bench bench-m2 bench-m3 bench-m5 verify-release clean
 
-all: check test lib test-c test-gengar test-m3 test-m4 test-m5 cli test-cli test-examples test-ruby-exe1 test-baseline test-multiwire test-dogfood test-dogfood-corpus exe
+all: check prove test lib test-c test-gengar test-m3 test-m4 test-m5 cli test-cli test-examples test-ruby-exe1 test-baseline test-multiwire test-unown test-dogfood test-dogfood-corpus exe
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -63,6 +68,14 @@ check:
 	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only examples/hydro_pkg_host.asm
 	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only tests/ruby_exe1_host.asm
 	$(SAPPHIRE) check --prune --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only tests/dogfood/dogfood_host.asm
+	$(SAPPHIRE) check --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only tests/prove_transval.asm
+	@if [ -n "$(SAPPHIRE_DIR)" ] && [ -f "$(SAPPHIRE_DIR)/third_party/unown/unown/abi/types.asm" ]; then \
+		$(SAPPHIRE) check --prune -I . -I $(SAPPHIRE_DIR) --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only examples/unown_harness_host.asm; \
+	fi
+
+# Formal SMT proofs, optimizer/cross-arch equivalence, and portable translation validation
+prove:
+	SAPPHIRE="$(SAPPHIRE)" bash ./scripts/verify_proofs.sh
 
 # Native + cross-arch host verification suites (depfile-tracked)
 $(BUILD_DIR)/vapor_test_x64: tests/host_test.asm | $(BUILD_DIR)
@@ -319,7 +332,7 @@ test-ruby-exe1: $(BUILD_DIR)/ruby_exe1_x64 $(BUILD_DIR)/ruby_exe1_arm64
 	test "$$A64" = "$$X64" && \
 	echo "[PASS] Ruby OS EXE1 service harness cross-arch parity"
 
-test-integrations: test-ruby-exe1 test-multiwire
+test-integrations: test-ruby-exe1 test-multiwire test-unown
 
 test-cli: cli
 	./$(BUILD_DIR)/vapor moves >/dev/null
@@ -357,6 +370,43 @@ test-multiwire: | $(BUILD_DIR)
 			exit 1; \
 		fi; \
 		echo "[SKIP] ../multiwire not present; standalone core/C/CLI suites verified"; \
+	fi
+
+# Freestanding Gengar <-> Unown SMT prototype harness (requires Sapphire third_party/unown)
+test-unown: | $(BUILD_DIR)
+	@if [ -n "$(SAPPHIRE_DIR)" ] && [ -f "$(SAPPHIRE_DIR)/third_party/unown/unown/abi/types.asm" ]; then \
+		$(SAPPHIRE) check --prune -I . -I $(SAPPHIRE_DIR) --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only examples/unown_harness_host.asm && \
+		$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target sysv_x64 --deps $(BUILD_DIR)/unown_harness_x64.d -I . -I $(SAPPHIRE_DIR) -o $(BUILD_DIR)/unown_harness_x64 examples/unown_harness_host.asm && \
+		$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target aapcs64  --deps $(BUILD_DIR)/unown_harness_arm64.d -I . -I $(SAPPHIRE_DIR) -o $(BUILD_DIR)/unown_harness_arm64 examples/unown_harness_host.asm && \
+		chmod +x $(BUILD_DIR)/unown_harness_x64 $(BUILD_DIR)/unown_harness_arm64 && \
+		if [ "$(HOST_OS)" = "Darwin" ] && [ "$(HOST_ABI)" = "aapcs64" ]; then \
+			$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target darwin_a64 -I . -I $(SAPPHIRE_DIR) -o $(BUILD_DIR)/unown_harness_darwin_a64 examples/unown_harness_host.asm && \
+			chmod +x $(BUILD_DIR)/unown_harness_darwin_a64 && \
+			A64_OUT="$$(./$(BUILD_DIR)/unown_harness_darwin_a64)" && \
+			printf '%s\n' "$$A64_OUT" && \
+			printf '%s\n' "$$A64_OUT" | grep -Fq "UNOWN_HARNESS_OK" && \
+			printf '%s\n' "$$A64_OUT" | grep -Eq "^UNOWN_HARNESS_HASH=0x[0-9a-fA-F]{16}$$" && \
+			echo "[PASS] Gengar <-> Unown prototype harness (native darwin_a64; Linux x86_64/aarch64 built and contract-checked)"; \
+		else \
+			if [ "$(HOST_ABI)" = "aapcs64" ]; then \
+				A64_OUT="$$(./$(BUILD_DIR)/unown_harness_arm64)" && \
+				X64_OUT="$$($${QEMU_X64:-qemu-x86_64} ./$(BUILD_DIR)/unown_harness_x64)"; \
+			else \
+				X64_OUT="$$(./$(BUILD_DIR)/unown_harness_x64)" && \
+				A64_OUT="$$($${QEMU_A64:-qemu-aarch64} ./$(BUILD_DIR)/unown_harness_arm64)"; \
+			fi && \
+			printf '%s\n' "$$A64_OUT" && \
+			printf '%s\n' "$$A64_OUT" | grep -Fq "UNOWN_HARNESS_OK" && \
+			printf '%s\n' "$$A64_OUT" | grep -Eq "^UNOWN_HARNESS_HASH=0x[0-9a-fA-F]{16}$$" && \
+			test "$$A64_OUT" = "$$X64_OUT" && \
+			echo "[PASS] Gengar <-> Unown prototype harness cross-arch parity"; \
+		fi; \
+	else \
+		if [ "$(REQUIRE_UNOWN)" = "1" ] || [ "$(REQUIRE_INTEGRATIONS)" = "1" ]; then \
+			echo "[FAIL] REQUIRE_UNOWN/REQUIRE_INTEGRATIONS=1 but $(SAPPHIRE_DIR)/third_party/unown is absent"; \
+			exit 1; \
+		fi; \
+		echo "[SKIP] Sapphire third_party/unown not present; standalone suites verified"; \
 	fi
 
 # Gengar-on-Gengar dogfooding regression suite (Hydro H1-H4 + C ABI H5-H6/Canary + Corpus)
