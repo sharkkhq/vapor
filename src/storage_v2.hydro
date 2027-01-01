@@ -203,12 +203,40 @@ function corrupt(val: u64, len: u32, dec: *const vhk.GengarHookDecision): u64
 	return val ^ (mask << ((dec.corrupt_byte_idx as u64) * 8))
 end
 
+function storage_v2_flush_flags(flags: u32): u32
+	allocations none
+	syscalls none
+	calls none
+	ensures result == ((flags | ST2_HAS_DUR) & ~ST2_DIRTY)
+	return (flags | ST2_HAS_DUR) & ~ST2_DIRTY
+end
+
+function storage_v2_crash_entry_flags(policy: u32, flags: u32, dirty_ord: u32, partial_len: u32): u32
+	allocations none
+	syscalls none
+	calls none
+	ensures (result & (ST2_DIRTY | ST2_HAS_VOL)) == 0
+	ensures (flags & ST2_HAS_DUR) == 0 or (result & ST2_HAS_DUR) ~= 0
+	ensures policy ~= DUR_STRICT_FSYNC or (result & ST2_HAS_DUR) == (flags & ST2_HAS_DUR)
+	ensures policy ~= DUR_REORDERED_WRITEBACK or (flags & ST2_DIRTY) == 0 or (dirty_ord & 1) ~= 0 or (result & ST2_HAS_DUR) ~= 0
+	ensures policy ~= DUR_PARTIAL_WRITE or (flags & ST2_DIRTY) == 0 or partial_len == 0 or (result & (ST2_HAS_DUR | ST2_PARTIAL)) == (ST2_HAS_DUR | ST2_PARTIAL)
+	local kept: u32 = flags & ~(ST2_DIRTY | ST2_HAS_VOL)
+	if (flags & ST2_DIRTY) ~= 0 then
+		if policy == DUR_REORDERED_WRITEBACK and (dirty_ord & 1) == 0 then
+			return kept | ST2_HAS_DUR
+		elseif policy == DUR_PARTIAL_WRITE and partial_len > 0 then
+			return kept | ST2_HAS_DUR | ST2_PARTIAL
+		end
+	end
+	return kept
+end
+
 function flush(e: *GengarStorageV2Entry)
 	allocations none
 	syscalls none
 	e.dur_len = e.vol_len
 	e.dur_val = e.vol_val
-	e.flags = (e.flags | ST2_HAS_DUR) & ~ST2_DIRTY
+	e.flags = storage_v2_flush_flags(e.flags)
 end
 
 export function storage_v2_on_node_crash(st: *GengarStorageV2, node_id: u32, now_ns: u64): u32
@@ -231,20 +259,19 @@ export function storage_v2_on_node_crash(st: *GengarStorageV2, node_id: u32, now
 			if (e.flags & ST2_DIRTY) ~= 0 then
 				dirty = dirty + 1
 				if st.durability_policy == DUR_REORDERED_WRITEBACK and (dirty & 1) == 0 then
-					flush(e)
+					e.dur_len = e.vol_len
+					e.dur_val = e.vol_val
 				elseif st.durability_policy == DUR_PARTIAL_WRITE and e.partial_len > 0 then
 					if (e.flags & ST2_PARTIAL) == 0 then
 						st.partial_write_count = st.partial_write_count + 1
 					end
-					e.vol_len = e.partial_len
-					e.vol_val = prefix(e.vol_val, e.partial_len)
-					e.flags = e.flags | ST2_PARTIAL
-					flush(e)
+					e.dur_len = e.partial_len
+					e.dur_val = prefix(e.vol_val, e.partial_len)
 				end
 			end
 			e.vol_val = 0
 			e.vol_len = 0
-			e.flags = e.flags & ~(ST2_DIRTY | ST2_HAS_VOL)
+			e.flags = storage_v2_crash_entry_flags(st.durability_policy, e.flags, dirty, e.partial_len)
 		end
 	end
 	local keep: u32 = 0

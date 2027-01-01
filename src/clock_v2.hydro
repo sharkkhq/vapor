@@ -165,6 +165,16 @@ function adjusted(now: u64, ppm: i64, offset: i64): u64
 	return vt.sat_add_u64(vt.sat_add_u64_i64(now, offset), drift_magnitude(now, ppm as u64))
 end
 
+function clock_v2_clamp_mono(raw_ns: u64, last_mono_ns: u64): u64
+	allocations none
+	syscalls none
+	calls none
+	ensures result >= raw_ns and result >= last_mono_ns
+	ensures result == raw_ns or result == last_mono_ns
+	if raw_ns < last_mono_ns then return last_mono_ns end
+	return raw_ns
+end
+
 function reading(n: *const GengarClockV2Node, domain: u32, now: u64): u64
 	allocations none
 	syscalls none
@@ -172,8 +182,7 @@ function reading(n: *const GengarClockV2Node, domain: u32, now: u64): u64
 	if domain == CLK_DOMAIN_MONO then
 		if n.mono_frozen ~= 0 then return n.last_mono_ns end
 		local value: u64 = adjusted(now, n.mono_drift_ppm, 0)
-		if value < n.last_mono_ns then return n.last_mono_ns end
-		return value
+		return clock_v2_clamp_mono(value, n.last_mono_ns)
 	end
 	if n.wall_frozen ~= 0 then return n.frozen_wall_ns end
 	return adjusted(now, n.wall_drift_ppm, vt.sat_add_i64(n.wall_skew_ns, n.wall_jump_ns))

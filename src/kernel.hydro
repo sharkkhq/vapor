@@ -296,12 +296,49 @@ function event_heap_swap(k: *GengarKernel, pos_a: u32, pos_b: u32)
 	k.event_slots[sa].heap_pos = pos_b
 end
 
+function event_heap_parent(pos: u32): u32
+	allocations none
+	syscalls none
+	calls none
+	requires pos > 0
+	ensures result < pos and result == ((pos - 1) >> 1)
+	return (pos - 1) >> 1
+end
+
+// Child candidates can exceed u32; narrow only after checking against count.
+function event_heap_left(pos: usize): usize
+	allocations none
+	syscalls none
+	calls none
+	requires pos <= 0xFFFFFFFF
+	ensures result > pos and result == pos + pos + 1 and result <= 0x1FFFFFFFF
+	return (pos << 1) + 1
+end
+
+function event_heap_right(pos: usize): usize
+	allocations none
+	syscalls none
+	calls none
+	requires pos <= 0xFFFFFFFF
+	ensures result > pos and result == pos + pos + 2 and result <= 0x200000000
+	return (pos << 1) + 2
+end
+
+function event_heap_pos_valid(pos: usize, count: u32): bool
+	allocations none
+	syscalls none
+	calls none
+	ensures result == (pos < (count as usize))
+	ensures not result or pos < 0xFFFFFFFF
+	return pos < (count as usize)
+end
+
 function event_heap_sift_up(k: *GengarKernel, start_pos: u32)
 	allocations none
 	syscalls none
 	local pos: u32 = start_pos
 	while pos > 0 do
-		local parent: u32 = (pos - 1) >> 1
+		local parent: u32 = event_heap_parent(pos)
 		if slot_event_less(k.event_slots, k.event_heap[pos], k.event_heap[parent]) then
 			event_heap_swap(k, pos, parent)
 			pos = parent
@@ -315,15 +352,15 @@ function event_heap_sift_down(k: *GengarKernel, start_pos: u32)
 	allocations none
 	syscalls none
 	local idx: usize = start_pos as usize
-	local cnt: usize = k.event_count as usize
+	local cnt: u32 = k.event_count
 	while true do
-		local left: usize = (idx * 2) + 1
-		if left >= cnt then
+		local left: usize = event_heap_left(idx)
+		if not event_heap_pos_valid(left, cnt) then
 			break
 		end
 		local best: usize = left
-		local right: usize = left + 1
-		if right < cnt and slot_event_less(k.event_slots, k.event_heap[right], k.event_heap[left]) then
+		local right: usize = event_heap_right(idx)
+		if event_heap_pos_valid(right, cnt) and slot_event_less(k.event_slots, k.event_heap[right], k.event_heap[left]) then
 			best = right
 		end
 		if slot_event_less(k.event_slots, k.event_heap[best], k.event_heap[idx]) then
@@ -350,7 +387,24 @@ function make_event_handle(gen: u32, slot_idx: u32): u64
 	allocations none
 	syscalls none
 	calls none
+	ensures (result >> 32) == (gen as u64) and (result & 0xFFFFFFFF) == (slot_idx as u64)
 	return ((gen as u64) << 32) | (slot_idx as u64)
+end
+
+function event_handle_slot(handle: u64): u32
+	allocations none
+	syscalls none
+	calls none
+	ensures (result as u64) == (handle & 0xFFFFFFFF)
+	return (handle & 0xFFFFFFFF) as u32
+end
+
+function event_handle_gen(handle: u64): u32
+	allocations none
+	syscalls none
+	calls none
+	ensures (result as u64) == (handle >> 32)
+	return (handle >> 32) as u32
 end
 
 function event_slots_reset(k: *GengarKernel)
@@ -985,8 +1039,8 @@ export function kernel_cancel_event(k: *GengarKernel, handle: u64): i32
 	if handle == EVENT_HANDLE_INVALID then
 		return vt.GENGAR_ERR_INVALID_HANDLE
 	end
-	local slot_idx: u32 = (handle & 0xFFFFFFFF) as u32
-	local gen: u32 = (handle >> 32) as u32
+	local slot_idx: u32 = event_handle_slot(handle)
+	local gen: u32 = event_handle_gen(handle)
 	if gen == 0 or slot_idx >= k.event_cap then
 		return vt.GENGAR_ERR_INVALID_HANDLE
 	end
@@ -1000,7 +1054,7 @@ export function kernel_cancel_event(k: *GengarKernel, handle: u64): i32
 		local last_slot: u32 = k.event_heap[k.event_count]
 		k.event_heap[pos] = last_slot
 		k.event_slots[last_slot].heap_pos = pos
-		if pos > 0 and slot_event_less(k.event_slots, last_slot, k.event_heap[(pos - 1) >> 1]) then
+		if pos > 0 and slot_event_less(k.event_slots, last_slot, k.event_heap[event_heap_parent(pos)]) then
 			event_heap_sift_up(k, pos)
 		else
 			event_heap_sift_down(k, pos)

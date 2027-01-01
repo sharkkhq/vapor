@@ -389,6 +389,8 @@ export function sat_add_u32(a: u32, b: u32): u32
 	syscalls none
 	calls none
 	ensures result >= a and result >= b
+	ensures a > 0xFFFFFFFF - b or result == a + b
+	ensures a <= 0xFFFFFFFF - b or result == 0xFFFFFFFF
 	local max_u32: u32 = 0xFFFFFFFF
 	if a > max_u32 - b then
 		return max_u32
@@ -401,6 +403,8 @@ export function sat_add_u64(a: u64, b: u64): u64
 	syscalls none
 	calls none
 	ensures result >= a and result >= b
+	ensures a > 0xFFFFFFFFFFFFFFFF - b or result == a + b
+	ensures a <= 0xFFFFFFFFFFFFFFFF - b or result == 0xFFFFFFFFFFFFFFFF
 	local max_u64: u64 = 0xFFFFFFFFFFFFFFFF
 	if a > max_u64 - b then
 		return max_u64
@@ -426,6 +430,11 @@ export function sat_add_i64(a: i64, b: i64): i64
 	allocations none
 	syscalls none
 	calls none
+	ensures b < 0 or result >= a
+	ensures b > 0 or result <= a
+	ensures b <= 0 or a <= 0x7FFFFFFFFFFFFFFF - b or result == 0x7FFFFFFFFFFFFFFF
+	ensures b >= 0 or a >= (0x8000000000000000 as i64) - b or result == (0x8000000000000000 as i64)
+	ensures (b > 0 and a > 0x7FFFFFFFFFFFFFFF - b) or (b < 0 and a < (0x8000000000000000 as i64) - b) or result == a + b
 	local max_i64: i64 = 0x7FFFFFFFFFFFFFFF
 	local min_i64: i64 = (0x8000000000000000 as u64) as i64
 	if b > 0 and a > max_i64 - b then
@@ -441,6 +450,11 @@ export function sat_add_u64_i64(base: u64, delta: i64): u64
 	allocations none
 	syscalls none
 	calls none
+	ensures delta < 0 or result >= base
+	ensures delta >= 0 or result <= base
+	ensures delta < 0 or base <= 0xFFFFFFFFFFFFFFFF - (delta as u64) or result == 0xFFFFFFFFFFFFFFFF
+	ensures delta >= 0 or base >= (0 as u64) - (delta as u64) or result == 0
+	ensures (delta >= 0 and base > 0xFFFFFFFFFFFFFFFF - (delta as u64)) or (delta < 0 and base < (0 as u64) - (delta as u64)) or result == base + (delta as u64)
 	if delta >= 0 then
 		local d: u64 = delta as u64
 		local max_u64: u64 = 0xFFFFFFFFFFFFFFFF
@@ -455,6 +469,26 @@ export function sat_add_u64_i64(base: u64, delta: i64): u64
 		return 0
 	end
 	return base - mag
+end
+
+// Half-open ranges require a representable exclusive end, even for adjacent buffers.
+export function buf_range_valid(base: u64, len: u64): bool
+	allocations none
+	syscalls none
+	calls none
+	ensures result == (base + len >= base)
+	return len <= 0xFFFFFFFFFFFFFFFF - base
+end
+
+export function buf_ranges_disjoint(a_base: u64, a_len: u64, b_base: u64, b_len: u64): bool
+	allocations none
+	syscalls none
+	calls none
+	ensures result == (a_base + a_len >= a_base and b_base + b_len >= b_base and (a_len == 0 or b_len == 0 or a_base + a_len <= b_base or b_base + b_len <= a_base))
+	local a_end: u64 = a_base + a_len
+	local b_end: u64 = b_base + b_len
+	if a_end < a_base or b_end < b_base then return false end
+	return a_len == 0 or b_len == 0 or a_end <= b_base or b_end <= a_base
 end
 
 export function move_init(mv: *VaporMove)
