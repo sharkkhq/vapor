@@ -13,7 +13,7 @@ Captured prior to the Sapphire 2.0 native build migration (M1). All golden fixtu
 | Host OS / CPU | Linux `6.18.64.2-microsoft-standard-WSL2` `aarch64` (12 CPUs) |
 | Host C compiler | `cc (GCC) 14.4.1 20260724 (Red Hat 14.4.1-5)` |
 | Cross-arch runner | Native `aarch64` + `/usr/local/bin/qemu-x86_64` for `sysv_x64` |
-| Multiwire (`../multiwire`) | Not present on host (`test-multiwire` skipped; recorded separately) |
+| Multiwire (`../multiwire`) | `42c555fca343fbf5317dd0ce701a2c3e6e0d64be` (live `src/*.hydro` staged with canonical Sapphire 2.1 `std/*.hydro` imports; `../multiwire` left unmodified) |
 
 ### Reproducing the Legacy M0 Build
 
@@ -38,7 +38,7 @@ $SAP build --target sysv_x64 -S $SINC/std -o build/m0_legacy/vapor_test_x64   te
 | `lib` + `test-c` (`libvapor.a` & `libvapor.so`, C1..C6) | Build PASS (`vapor_c_x64.o`, 0 undefined syms) | PASS (static + shared, C1..C6) | N/A | 47 `STB_GLOBAL` `vapor_*` symbols identical across x64 & arm64 |
 | `cli` + `test-cli` (`self-test`, 3 examples, `shrink`) | PASS | PASS | N/A | Bit-identical outputs on all 5 commands |
 | `exe` (`vapor_smoke_*.exe`) | PASS (43,306 B) | PASS (43,306 B) | N/A | Freestanding EXE1 |
-| `test-multiwire` | SKIPPED | SKIPPED | SKIPPED | `../multiwire` not present on host |
+| `test-multiwire` (6 encrypted MWR1 tests) | PASS (`0xBA1D5603EBE6DEF6`) | PASS (`0xBA1D5603EBE6DEF6`) | PASS (static contract check only) | 288 proven, 0 violated, 0 unproven, 0 findings across all 3 ABIs; bit-identical stdout & `TRACE_HASH` (recorded in [m0_multiwire_baseline.json](file:///home/sky/projects/vapor/tests/baseline/m0_multiwire_baseline.json)) |
 
 ## 3. Contractual Behavior vs. Known M0 Defects
 

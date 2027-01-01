@@ -1,0 +1,25 @@
+{
+  "suite": "multiwire_x_vapor",
+  "multiwire_commit": "42c555fca343fbf5317dd0ce701a2c3e6e0d64be",
+  "multiwire_sources": [
+    "src/bitpack.hydro",
+    "src/pacer.hydro",
+    "src/channels.hydro",
+    "src/transport.hydro"
+  ],
+  "toolchain": "sapphire 2.1.0 (dev)",
+  "contracts": {
+    "sysv_x64": { "proven": 288, "violated": 0, "unproven": 0, "findings": 0 },
+    "aapcs64": { "proven": 288, "violated": 0, "unproven": 0, "findings": 0 },
+    "darwin_a64": { "proven": 288, "violated": 0, "unproven": 0, "findings": 0 }
+  },
+  "execution": {
+    "aapcs64_native": "PASS",
+    "sysv_x64_qemu": "PASS",
+    "darwin_a64": "CONTRACT_CHECK_ONLY",
+    "cross_arch_stdout_parity": true,
+    "tests_passed": 6,
+    "tests_failed": 0,
+    "trace_hash": "0xBA1D5603EBE6DEF6"
+  }
+}

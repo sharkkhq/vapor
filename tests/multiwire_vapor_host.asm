@@ -1,5 +1,5 @@
 // tests/multiwire_vapor_host.asm — Dual-Arch Cross-Project Multiwire (MWR1) x VAPOR Host Runner
-// Imports BOTH vapor/lib.asm AND multiwire/lib.asm (built with -I . -I ../multiwire).
+// Imports vapor/lib.asm and live Multiwire sources staged under build/multiwire_staging.
 
 if_abi darwin_a64
 	org 0x100000000
@@ -12,26 +12,26 @@ else
 end
 import "std/os/io.asm" as osio
 import "vapor/lib.asm" as vapor
-import "std/crypto/fe25519.asm" as fe25519
-import "std/crypto/x25519.asm" as x25519
-import "std/crypto/sha256.asm" as sha256
-import "std/crypto/chacha20_poly1305.asm" as aead
-import "std/crypto/blake3.asm" as blake3
-import "std/crypto/noise.asm" as noise
-import "std/compress/lz4.asm" as lz4
-import "std/compress/zstd.asm" as zstd
-import "multiwire/bitpack.asm" as mwr_bitpack
-import "multiwire/pacer.asm" as mwr_pacer
-import "multiwire/channels.asm" as mwr_channels
-import "multiwire/transport.asm" as mwr_transport
+import "std/crypto/fe25519.hydro" as fe25519
+import "std/crypto/x25519.hydro" as x25519
+import "std/crypto/sha256.hydro" as sha256
+import "std/crypto/chacha20_poly1305.hydro" as aead
+import "std/crypto/blake3.hydro" as blake3
+import "std/crypto/noise.hydro" as noise
+import "std/compress/lz4.hydro" as lz4
+import "std/compress/zstd.hydro" as zstd
+import "multiwire/bitpack.hydro" as mwr_bitpack
+import "multiwire/pacer.hydro" as mwr_pacer
+import "multiwire/channels.hydro" as mwr_channels
+import "multiwire/transport.hydro" as mwr_transport
 import "tests/multiwire_vapor_test.hydro" as mt
 
 ehdr:
-if_abi darwin_a64
-	emit mo_exe.hdr_minimal_bss(entry=_start, base=ehdr, text_end=text_end, file_end=file_end, bss_size=bss_end - bss_start)
-else
-	emit elf_exe.wx(entry=_start, text_end=text_end, mem_end=bss_end)
-end
+	if_abi darwin_a64
+		emit mo_exe.hdr_minimal_bss(entry=_start, base=ehdr, text_end=text_end, file_end=file_end, bss_size=bss_end - bss_start)
+	else
+		emit elf_exe.wx(entry=_start, text_end=text_end, mem_end=bss_end)
+	end
 
 // ---- Contracts ----
 
@@ -67,24 +67,24 @@ end
 
 align 16
 _start:
-if_abi darwin_a64
-	bl host_main
-	mov x16, dsys.SYS_EXIT
-	svc 0x80
-	brk 0
-elseif_arch aarch64
-	bl host_main
-	mov x8, lsys.SYS_EXIT_GROUP
-	svc 0
-	brk 0
-else
-	and rsp, -16
-	call host_main
-	mov rdi, rax
-	mov eax, lsys.SYS_EXIT_GROUP
-	syscall
-	ud2
-end
+	if_abi darwin_a64
+		bl host_main
+		mov x16, dsys.SYS_EXIT
+		svc 0x80
+		brk 0
+	elseif_arch aarch64
+		bl host_main
+		mov x8, lsys.SYS_EXIT_GROUP
+		svc 0
+		brk 0
+	else
+		and rsp, -16
+		call host_main
+		mov rdi, rax
+		mov eax, lsys.SYS_EXIT_GROUP
+		syscall
+		ud2
+	end
 
 // ---- Helpers ----
 
@@ -394,21 +394,21 @@ tn_6: byte "6. All 3 Declarative Example TOMLs (sandstorm_recovery, crash_recove
 tn_6_e:
 
 text_end:
-if_abi darwin_a64
-	align 0x4000
-else
-	align 0x1000
-end
+	if_abi darwin_a64
+		align 0x4000
+	else
+		align 0x1000
+	end
 file_end:
 
 region bss, address=file_end
 bss_start:
-	n_pass:         reserve u64, align=8
-	n_fail:         reserve u64, align=8
-	trace_hash_out: reserve u64, align=8
-	rc_buf:         reserve u8[8], align=8
-	hex_buf:        reserve u8[24], align=8
-	cb_table:       reserve u8[mt.MwrCbTable.SIZE], align=8
-	test_arena:     reserve u8[mt.MWR_TEST_ARENA_BYTES], align=16
+n_pass:         reserve u64, align=8
+n_fail:         reserve u64, align=8
+trace_hash_out: reserve u64, align=8
+rc_buf:         reserve u8[8], align=8
+hex_buf:        reserve u8[24], align=8
+cb_table:       reserve u8[mt.MwrCbTable.SIZE], align=8
+test_arena:     reserve u8[mt.MWR_TEST_ARENA_BYTES], align=16
 bss_end:
 end

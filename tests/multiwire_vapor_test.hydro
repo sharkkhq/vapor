@@ -6,8 +6,8 @@
 module_version 1, 0, 0
 
 import "std/mem.hydro" as smem
-import "std/crypto/x25519.asm" as x25519
-import "std/crypto/noise.asm" as noise
+import "std/crypto/x25519.hydro" as x25519
+import "std/crypto/noise.hydro" as noise
 
 import "src/types.hydro" as vt
 import "src/net.hydro" as vnet
@@ -16,9 +16,9 @@ import "src/coverage.hydro" as vcov
 import "src/engine.hydro" as veng
 import "src/scenario.hydro" as vscn
 
-import "multiwire/transport.asm" as trp
-import "multiwire/channels.asm" as chn
-import "multiwire/pacer.asm" as pcr
+import "multiwire/transport.hydro" as trp
+import "multiwire/channels.hydro" as chn
+import "multiwire/pacer.hydro" as pcr
 
 export const MWR_TEST_ARENA_BYTES: usize = 262144 // 256 KiB caller-owned BSS test arena
 export const MWR_CAP_ID:           u32   = 42

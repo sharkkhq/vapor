@@ -326,11 +326,17 @@ test-cli: cli
 	./tests/verify_parity.sh $(BUILD_DIR) --cli
 
 # Optional cross-project Multiwire (MWR1) real encrypted protocol verification
+# Builds live $(MULTIWIRE_DIR)/src/*.hydro sources (staging canonical Sapphire 2.1 std/*.hydro
+# imports into $(BUILD_DIR)/multiwire_staging/multiwire without mutating $(MULTIWIRE_DIR)).
 test-multiwire: | $(BUILD_DIR)
-	@if [ -n "$(MULTIWIRE_DIR)" ] && [ -d "$(MULTIWIRE_DIR)/multiwire" ]; then \
-		$(SAPPHIRE) check --prune -I . -I $(MULTIWIRE_DIR) --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only tests/multiwire_vapor_host.asm && \
-		$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target sysv_x64 --deps $(BUILD_DIR)/multiwire_vapor_x64.d -I . -I $(MULTIWIRE_DIR) -o $(BUILD_DIR)/multiwire_vapor_x64 tests/multiwire_vapor_host.asm && \
-		$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target aapcs64  --deps $(BUILD_DIR)/multiwire_vapor_arm64.d -I . -I $(MULTIWIRE_DIR) -o $(BUILD_DIR)/multiwire_vapor_arm64 tests/multiwire_vapor_host.asm && \
+	@if [ -n "$(MULTIWIRE_DIR)" ] && [ -d "$(MULTIWIRE_DIR)/src" ]; then \
+		mkdir -p $(BUILD_DIR)/multiwire_staging/multiwire && \
+		for f in bitpack pacer channels transport; do \
+			sed 's|import "std/\([^"]*\)\.asm"|import "std/\1.hydro"|g' "$(MULTIWIRE_DIR)/src/$${f}.hydro" > "$(BUILD_DIR)/multiwire_staging/multiwire/$${f}.hydro" || exit 1; \
+		done && \
+		$(SAPPHIRE) check --prune -I . -I $(BUILD_DIR)/multiwire_staging --target sysv_x64,aapcs64,darwin_a64 --contracts --failures-only tests/multiwire_vapor_host.asm && \
+		$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target sysv_x64 --deps $(BUILD_DIR)/multiwire_vapor_x64.d -I . -I $(BUILD_DIR)/multiwire_staging -o $(BUILD_DIR)/multiwire_vapor_x64 tests/multiwire_vapor_host.asm && \
+		$(SAPPHIRE) build $(SAPPHIRE_FLAGS) --prune --target aapcs64  --deps $(BUILD_DIR)/multiwire_vapor_arm64.d -I . -I $(BUILD_DIR)/multiwire_staging -o $(BUILD_DIR)/multiwire_vapor_arm64 tests/multiwire_vapor_host.asm && \
 		chmod +x $(BUILD_DIR)/multiwire_vapor_x64 $(BUILD_DIR)/multiwire_vapor_arm64 && \
 		if [ "$(HOST_ABI)" = "aapcs64" ]; then \
 			A64_OUT="$$(./$(BUILD_DIR)/multiwire_vapor_arm64)" && \
@@ -340,6 +346,7 @@ test-multiwire: | $(BUILD_DIR)
 			A64_OUT="$$($${QEMU_A64:-qemu-aarch64} ./$(BUILD_DIR)/multiwire_vapor_arm64)"; \
 		fi && \
 		printf '%s\n' "$$A64_OUT" && \
+		test "$$A64_OUT" = "$$X64_OUT" && \
 		X64_H="$$(printf '%s\n' "$$X64_OUT" | grep '^TRACE_HASH=')" && \
 		A64_H="$$(printf '%s\n' "$$A64_OUT" | grep '^TRACE_HASH=')" && \
 		test -n "$$X64_H" && test "$$X64_H" = "$$A64_H" && \
